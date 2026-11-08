@@ -150,9 +150,9 @@ The container obtains credentials through native helper interfaces backed by its
 
 Model-provider subscription credentials are host-held for both CLIs, and this is a v0 requirement. `ai login claude` and `ai login codex` run the native login in a short-lived login container whose staging directory only the host reads; task containers never mount it. A validated credential is written as a new owner-only generation and becomes authoritative only when a durable custody record names that generation and its SHA-256, so an interrupted login leaves the previous generation in force, and a host-side refresh publishes a new generation the same way instead of rewriting a published one. Claude's captured token is accepted only after the genuine CLI completes one request with it, and the Codex refresh binary is accepted only when its SHA-256 matches the pin for the host architecture. Claude uses a `claude setup-token` subscription token. The agent-home volumes contain only placeholder credentials, and each CLI reaches its provider through a model proxy behind the run socket, exposed on container loopback by a minimal forwarder where a CLI requires an HTTP URL. The image entrypoint starts the loopback forwarders as container root and then drops to the agent user, so the agent cannot stop them; the operator's UID maps to that agent user, so mounted sockets and agent homes are owned by it. The proxy replaces the placeholder with the real credential and performs any token refresh on the host, so a placeholder copied out of the container cannot reach the provider. The proxy fails closed: if the broker is unavailable, agents cannot reach their models. Binding a model credential to a run is audit evidence, and the proxy itself records no content. A separate wire capture wraps the proxy from the outside, on by default and turned off with `ai capture off`, and stores each request and response body exactly as the container sent and received them, so it never sees the host credential. Usage metrics come from native telemetry.
 
-Subscription authentication formats are vendor internals, not published contracts. CLI versions are pinned in the image and upgraded only after an automated compatibility check against the model proxy passes.
+Subscription authentication formats are vendor internals, not published contracts. CLI versions are pinned in the image. A version bump is adopted only after the live model-proxy compatibility check passes; this gates upgrades, not feature work.
 
-A spike precedes the model proxy. It confirms that each CLI works with placeholder credentials and host-side refresh across a CLI upgrade without forged tokens, and that substituting credentials for the genuine CLI is consistent with each vendor's current consumer terms. Each CLI that passes is a supported agent. A CLI that fails is unsupported: `ai up` refuses to launch it, its delivery is deferred until the human revisits the decision, and it never falls back to real credentials inside the container. The v0 proofs apply to every supported agent, and v0 needs at least one; if neither CLI passes, v0 stops for a decision.
+The model-proxy spike for Claude Code is complete: #120 and #123 showed it works with a placeholder credential and host-side refresh. Codex host refresh is proven by the live acceptance check, not by a spike that blocks building. Each CLI that passes live acceptance is a supported agent. A CLI that fails is unsupported: `ai up` refuses to launch it, its delivery is deferred until the human revisits the decision, and it never falls back to real credentials inside the container. v0 needs at least one supported agent; if neither CLI passes, v0 stops for a decision. Substituting credentials for the genuine CLI must stay consistent with each vendor's current consumer terms; that is a human check, not an automated one.
 
 GitHub writes never receive a write token inside the container. The v0 host gateway supports only normal append-only pushes within the run's branch prefix, by default `ai/<task>/`, draft pull-request creation or update, and comments on the bound pull request. It resolves the repository and branch itself, rejects force pushes, branch deletion, unexpected refspecs, and non-descendant history, records authorization durably, then performs the action with a host-only short-lived credential.
 
@@ -287,33 +287,42 @@ The implementation outside `internal/product` and `cmd/ai` is frozen: `.devconta
 
 The intended v0 is approximately 5,500 production Go lines across a small set of product packages, plus Containerfile and OTel Collector configuration. This is a design constraint, not a quota: exceeding it requires a concrete security or operability justification.
 
+Work merges on hermetic evidence (see Proof of alignment). Live checks are batched into one acceptance run instead of gating each change, and the implementing agent interrupts the human only for decisions: exceeding the line ceiling, vendor terms, creating provider accounts or credentials, and changes to a proof.
+
 Once the model proxy for both CLIs and telemetry have been extracted, legacy code and obsolete active documentation are removed in normal append-only commits, and mechanisms still to be extracted are taken from history. Repository history remains the archive; no history is rewritten.
 
 ## Proof of alignment
 
-The v0 foundation is complete only when automated checks demonstrate all of the following for every supported agent:
+Each proof below is tagged by what can demonstrate it.
 
-- A new project can start each supported agent through one documented path, and `ai up` refuses an unsupported agent.
-- The container cannot access host GitHub or AWS durable credentials, the operator home, host agent login state, or unrelated repositories.
-- A request on one run's socket cannot obtain credentials or act for another repository, branch prefix, or AWS role.
-- The container holds no real model-provider credential, and a placeholder copied out of the container cannot reach the provider.
-- Supported agents reach their models only through the model proxy, and model access stops when the broker is unavailable.
-- A CLI upgrade is adopted only after the model-proxy compatibility check passes.
-- GitHub reads work, direct writes fail at the provider, and the host gateway performs only recorded append-only writes within the run's branch prefix.
-- A permitted push runs no planted hook or configured program on the host, sends no credential to a redirected URL, and carries no object from a host path outside the run.
-- The gateway write credential lacks workflow permission, and a push that changes workflow definitions is rejected.
-- AWS access uses the configured role, short lifetime, run source identity, and provider-enforced maximum permissions.
-- Bypassing a wrapper or helper cannot increase provider authority.
-- Audit evidence is durable before any credential or host action is released, and an audit write failure blocks the action.
-- Native telemetry, broker audit, and container lifecycle for a run carry the same run ID and land in one run directory.
-- Each supported agent runs with every content switch on and pinned against agent and repository overrides, every stored record carries the host-stamped `ai.*` context, and Phoenix is reachable only from localhost.
-- Telemetry the run socket refuses or cannot store is counted per run and visible in `ai logs`.
-- Wire capture stores what the container sent and received byte for byte, stores no credential, never delays or changes model traffic, reports every lost or cut exchange in `ai logs`, and stores nothing while off.
-- The overall telemetry budget, recorded pruning, the free-space floor, and audit write failure follow the stated policy deterministically.
-- A run remains inspectable locally when Phoenix or the network is unavailable and appears in Phoenix when it is available.
-- Each run records its egress mode.
-- Container replacement preserves only the agent-home volumes and declared caches, starts a new run with the same task label, and lets supported agents start without re-onboarding and resume prior sessions.
-- A second task container on the same checkout is refused.
-- Supported agents remain native, upgradeable components rather than forked or reimplemented runtimes.
+- **Hermetic** proofs run on every change in CI with no human: the genuine pinned CLIs in rootless Podman, scripted model servers, real Git, and the real filesystem. v0 is **built** when every hermetic proof passes.
+- **Live** proofs need the real provider: the operator's subscriptions, a sandbox repository with its own GitHub App, and a sandbox AWS role. They run as one `make v0-acceptance` command, first once the model path works through a thin `ai up`, then when v0 is built, and again on every pinned CLI bump. Without credentials it reports each live proof as not run, never as passed. v0 is **accepted** when every live proof has passed once on the built tool.
+
+The v0 foundation is complete only when it is both built and accepted, for every supported agent:
+
+- [hermetic] A new project can start each supported agent through one documented path, and `ai up` refuses an unsupported agent.
+- [hermetic] The container cannot access host GitHub or AWS durable credentials, the operator home, host agent login state, or unrelated repositories.
+- [hermetic] A request on one run's socket cannot obtain credentials or act for another repository, branch prefix, or AWS role.
+- [hermetic] The container holds no real model-provider credential.
+- [live] A placeholder copied out of the container cannot reach the provider, and host-side refresh keeps each supported agent working.
+- [hermetic] Supported agents reach their models only through the model proxy, and model access stops when the broker is unavailable.
+- [live] A CLI upgrade is adopted only after the model-proxy compatibility check passes.
+- [live] GitHub reads work, direct writes fail at the provider, and the host gateway performs only recorded append-only writes within the run's branch prefix.
+- [hermetic] A permitted push runs no planted hook or configured program on the host, sends no credential to a redirected URL, and carries no object from a host path outside the run.
+- [live] The gateway write credential lacks workflow permission, and a push that changes workflow definitions is rejected.
+- [live] AWS access uses the configured role, short lifetime, run source identity, and provider-enforced maximum permissions.
+- [live] Bypassing a wrapper or helper cannot increase provider authority.
+- [hermetic] Audit evidence is durable before any credential or host action is released, and an audit write failure blocks the action.
+- [hermetic] Native telemetry, broker audit, and container lifecycle for a run carry the same run ID and land in one run directory.
+- [hermetic] Each supported agent runs with every content switch on and pinned against agent and repository overrides, every stored record carries the host-stamped `ai.*` context, and Phoenix is reachable only from localhost.
+- [hermetic] Telemetry the run socket refuses or cannot store is counted per run and visible in `ai logs`.
+- [hermetic] Wire capture stores what the container sent and received byte for byte, stores no credential, never delays or changes model traffic, reports every lost or cut exchange in `ai logs`, and stores nothing while off.
+- [live] Wire capture of real provider traffic carries the headers needed to join each exchange to its native telemetry record.
+- [hermetic] The overall telemetry budget, recorded pruning, the free-space floor, and audit write failure follow the stated policy deterministically.
+- [hermetic] A run remains inspectable locally when Phoenix or the network is unavailable and appears in Phoenix when it is available.
+- [hermetic] Each run records its egress mode.
+- [hermetic] Container replacement preserves only the agent-home volumes and declared caches, starts a new run with the same task label, and lets supported agents start without re-onboarding and resume prior sessions.
+- [hermetic] A second task container on the same checkout is refused.
+- [hermetic] Supported agents remain native, upgradeable components rather than forked or reimplemented runtimes.
 
 Any proposed feature that does not strengthen these proofs or build directly on their evidence is outside the current product focus.
