@@ -3,6 +3,7 @@ package securefile
 import (
 	"bytes"
 	"errors"
+	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
 	"sync"
@@ -85,6 +86,13 @@ func TestReadOwnerOnlyRejectsUnsafeFiles(t *testing.T) {
 	}
 	if _, err := ReadOwnerOnly(large, 16); err == nil {
 		t.Fatal("oversized file accepted")
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadOwnerOnly(fifo, 16); err == nil {
+		t.Fatal("FIFO accepted")
 	}
 }
 

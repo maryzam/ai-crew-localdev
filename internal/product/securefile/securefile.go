@@ -48,7 +48,7 @@ func WriteOwnerOnly(path string, data []byte) error {
 }
 
 func openOwnerOnly(path string) (*os.File, unix.Stat_t, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, unix.Stat_t{}, fmt.Errorf("open secure file: %w", err)
 	}
