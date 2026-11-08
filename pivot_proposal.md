@@ -190,7 +190,7 @@ pruning.jsonl   telemetry deletions made by the budget, recorded before each del
 runs/<run-id>/
   audit.jsonl   broker decisions and host actions, fsynced before release
   otel.jsonl    OTLP JSON with the stamped context, appended by the run socket before it acknowledges each request
-  wire/         exact model requests and responses, each distinct chunk stored once; optional and pruned with telemetry
+  wire/         exact model requests and responses, each distinct chunk stored once per recorder; optional and pruned with telemetry
   run.jsonl     container lifecycle, attach events, image, configuration, egress mode, run-socket telemetry counters
 ```
 

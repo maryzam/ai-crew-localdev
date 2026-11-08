@@ -182,3 +182,74 @@ func TestTelemetryBudgetPrunesOldestInactiveRunsAndRecordsEachDeletion(t *testin
 		t.Fatalf("an active run was pruned: %v", err)
 	}
 }
+
+func pruningRecords(t *testing.T, root *evidence.Root) []evidence.PrunedTelemetry {
+	t.Helper()
+	data, err := os.ReadFile(root.PruningPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records []evidence.PrunedTelemetry
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var record evidence.PrunedTelemetry
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, record)
+	}
+	return records
+}
+
+func TestInterruptedPrunesAreFinishedAndRecordedExactlyOnce(t *testing.T) {
+	root := newRoot(t)
+	base := time.Now().Add(-time.Hour)
+	unrecordedID, recordedID := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	setAside := writeRunFile(t, root, "run-a", ".pruned-"+unrecordedID+"-"+evidence.TelemetryFile, 300, base)
+	alreadyRecorded := writeRunFile(t, root, "run-b", ".pruned-"+recordedID+"-"+evidence.TelemetryFile, 200, base)
+	if err := os.WriteFile(root.PruningPath(), []byte(`{"id":"`+recordedID+`","run":"run-b","file":"otel.jsonl","bytes":200}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err := root.PruneTelemetry(1<<30, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pruned) != 1 || pruned[0].ID != unrecordedID || pruned[0].Run != "run-a" || pruned[0].Bytes != 300 {
+		t.Fatalf("finished prunes %+v, want only the unrecorded one", pruned)
+	}
+	for _, path := range []string{setAside, alreadyRecorded} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("%s survived recovery: %v", path, err)
+		}
+	}
+	records := pruningRecords(t, root)
+	if len(records) != 2 || records[0].ID != recordedID || records[1].ID != unrecordedID {
+		t.Fatalf("pruning records %+v, want one per interrupted prune", records)
+	}
+}
+
+func TestPruneThatCannotBeRecordedDeletesNothing(t *testing.T) {
+	root := newRoot(t)
+	telemetry := writeRunFile(t, root, "run-a", evidence.TelemetryFile, 300, time.Now().Add(-time.Hour))
+	if err := os.WriteFile(root.PruningPath(), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pruned, err := root.PruneTelemetry(0, nil); err == nil {
+		t.Fatalf("an unrecordable prune succeeded: %+v", pruned)
+	}
+	if info, err := os.Stat(telemetry); err != nil || info.Size() != 300 {
+		t.Fatalf("unrecorded telemetry was removed or hidden: %v", err)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(filepath.Dir(telemetry), ".pruned-*")); len(leftovers) != 0 {
+		t.Fatalf("an unrecorded prune left %v behind", leftovers)
+	}
+	if err := os.Chmod(root.PruningPath(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err := root.PruneTelemetry(0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(telemetry); !os.IsNotExist(err) || len(pruned) != 1 || len(pruningRecords(t, root)) != 1 {
+		t.Fatalf("prune after repair: %+v, %v", pruned, err)
+	}
+}

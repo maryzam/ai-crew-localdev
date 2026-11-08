@@ -321,7 +321,7 @@ func TestCredentialsNeverReachCapturedEvidence(t *testing.T) {
 
 func TestOversizedBodyIsForwardedWholeAndMarkedIncomplete(t *testing.T) {
 	var received int
-	w := startWire(t, wirecapture.Limits{MaxBodyBytes: 1 << 20, MaxInFlightBytes: 16 << 20}, func(w http.ResponseWriter, r *http.Request) {
+	w := startWire(t, wirecapture.Limits{MaxBodyBytes: 1 << 20, MaxInFlightBytes: 16 << 20, MaxQueued: 16}, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		received = len(body)
 		_, _ = io.WriteString(w, "ok")
@@ -349,7 +349,7 @@ func TestOversizedBodyIsForwardedWholeAndMarkedIncomplete(t *testing.T) {
 func TestInFlightBudgetLimitsCaptureNotTraffic(t *testing.T) {
 	var arrived sync.WaitGroup
 	arrived.Add(2)
-	w := startWire(t, wirecapture.Limits{MaxBodyBytes: 1 << 20, MaxInFlightBytes: 1 << 20}, func(w http.ResponseWriter, r *http.Request) {
+	w := startWire(t, wirecapture.Limits{MaxBodyBytes: 1 << 20, MaxInFlightBytes: 1 << 20, MaxQueued: 16}, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		arrived.Done()
 		arrived.Wait()
@@ -614,8 +614,8 @@ func TestHandlerThatWritesNothingRecordsTheImplicitStatus(t *testing.T) {
 	}
 }
 
-func TestShutdownCountsExchangesItCouldNotFinishAndLateRefusals(t *testing.T) {
-	w := startWire(t, wirecapture.DefaultLimits, echoUpstream)
+func holdRunLock(t *testing.T, w *wireRun) func() {
+	t.Helper()
 	dir, err := w.root.RunDir(w.run)
 	if err != nil {
 		t.Fatal(err)
@@ -624,10 +624,18 @@ func TestShutdownCountsExchangesItCouldNotFinishAndLateRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = lock.Close() }()
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
+	var once sync.Once
+	release := func() { once.Do(func() { _ = lock.Close() }) }
+	t.Cleanup(release)
+	return release
+}
+
+func TestShutdownThatCannotDrainCountsEveryLossExactlyOnce(t *testing.T) {
+	w := startWire(t, wirecapture.DefaultLimits, echoUpstream)
+	release := holdRunLock(t, w)
 	const sent = 8
 	for range sent {
 		w.post(t, []byte("{}"))
@@ -635,13 +643,82 @@ func TestShutdownCountsExchangesItCouldNotFinishAndLateRefusals(t *testing.T) {
 	if err := w.recorder.Close(); err == nil {
 		t.Fatal("a shutdown that could not drain reported success")
 	}
+	release()
 	w.post(t, []byte("{}"))
+	time.Sleep(500 * time.Millisecond)
 	summary, err := wirecapture.Summarize(w.root, w.run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.Failed < sent {
-		t.Fatalf("%d exchanges were lost, but only %d are visible", sent+1, summary.Failed)
+	if summary.Failed != sent+1 || summary.Exchanges != 0 {
+		t.Fatalf("after shutdown: %d failed and %d stored, want %d failed and none stored", summary.Failed, summary.Exchanges, sent+1)
+	}
+}
+
+func TestFullCaptureQueueCountsEveryOverflowWithoutDelayingTraffic(t *testing.T) {
+	limits := wirecapture.DefaultLimits
+	limits.MaxQueued = 2
+	w := startWire(t, limits, echoUpstream)
+	release := holdRunLock(t, w)
+	const sent = 8
+	started := time.Now()
+	for range sent {
+		if got := w.post(t, []byte("{}")); !strings.HasPrefix(got, "received") {
+			t.Fatalf("response %q", got)
+		}
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("a full capture queue delayed traffic by %s", elapsed)
+	}
+	release()
+	if err := w.recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := wirecapture.Summarize(w.root, w.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overflow := uint64(sent - limits.MaxQueued - 1)
+	if uint64(summary.Exchanges)+summary.Failed != sent || summary.Failed < overflow {
+		t.Fatalf("%d stored and %d failed of %d sent, want every exchange counted once and at least %d overflows", summary.Exchanges, summary.Failed, sent, overflow)
+	}
+}
+
+func TestForgedExtentsAreRefusedBeforeAnyAllocation(t *testing.T) {
+	w := startWire(t, wirecapture.DefaultLimits, echoUpstream)
+	w.post(t, []byte("{}"))
+	if err := w.recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := w.root.RunDir(w.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, evidence.WireDir, "exchanges.jsonl")
+	genuine, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const empty = `{"bytes":0,"stored":0,"complete":true,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}`
+	for name, request := range map[string]string{
+		"huge stored size":     `{"bytes":1,"stored":4611686018427387904,"complete":true,"sha256":"00","extents":[[0,4611686018427387904]]}`,
+		"negative offset":      `{"bytes":4,"stored":4,"complete":true,"sha256":"00","extents":[[-8,4]]}`,
+		"offset past the pack": `{"bytes":4,"stored":4,"complete":true,"sha256":"00","extents":[[9223372036854775806,4]]}`,
+		"negative length":      `{"bytes":4,"stored":4,"complete":true,"sha256":"00","extents":[[0,-4],[0,8]]}`,
+		"short extents":        `{"bytes":1000,"stored":1000,"complete":true,"sha256":"00","extents":[[0,4]]}`,
+	} {
+		forged := `{"id":"forged","request":` + request + `,"response":` + empty + "}\n"
+		if err := os.WriteFile(path, append(append([]byte(nil), genuine...), forged...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		visited := 0
+		err := wirecapture.Each(w.root, w.run, func(wirecapture.Exchange, []byte, []byte) error {
+			visited++
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "exchange forged request") || visited != 1 {
+			t.Errorf("%s: visited %d exchanges, error %v", name, visited, err)
+		}
 	}
 }
 

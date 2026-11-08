@@ -13,7 +13,7 @@ Every path is under `${XDG_DATA_HOME:-~/.local/share}/ai-crew/evidence`, and eve
 | `runs/<run>/otel.jsonl` | Everything the native CLIs emit over OpenTelemetry, with host-stamped `ai.*` context | Yes |
 | `runs/<run>/wire/` | Exact model requests and responses, when wire capture is on | Yes |
 | `runs/<run>/run.jsonl` | Telemetry and capture counters | No |
-| `pruning.jsonl` | One record for each deletion, written before the deletion | No |
+| `pruning.jsonl` | One record for each deletion, written after the data is set aside and before it is removed; an interrupted prune is finished and recorded by the next one | No |
 
 ## `ai logs`
 
@@ -51,4 +51,6 @@ Authentication headers, cookies, and URL query strings are never stored. Capture
 | One request or response body | 64 MiB | The traffic passes untouched; only the first 64 MiB is kept and the exchange is marked incomplete |
 | Bodies held in memory | About 256 MiB across running requests | The traffic passes untouched; further bytes are not kept and those exchanges are marked incomplete |
 | Evidence directory busy | 2 seconds per write | The exchange or telemetry batch is counted as failed; model traffic never waits for storage |
+| Exchanges waiting to be stored | 256 | One writer stores exchanges in order; when 256 are waiting, each further exchange is counted as failed straight away |
+| Shutdown | 10 seconds | Exchanges still waiting are counted as failed and never written later; every exchange ends up counted once, as stored or failed |
 | Stream aborted midway | None | What reached the agent is kept and the exchange is marked incomplete |

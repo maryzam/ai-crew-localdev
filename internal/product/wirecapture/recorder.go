@@ -20,14 +20,16 @@ import (
 const (
 	CaptureEvent = "wire.capture"
 	drainBudget  = 10 * time.Second
+	maxBodyBytes = 64 << 20
 )
 
 type Limits struct {
 	MaxBodyBytes     int64
 	MaxInFlightBytes int64
+	MaxQueued        int
 }
 
-var DefaultLimits = Limits{MaxBodyBytes: 64 << 20, MaxInFlightBytes: 256 << 20}
+var DefaultLimits = Limits{MaxBodyBytes: maxBodyBytes, MaxInFlightBytes: 256 << 20, MaxQueued: 256}
 
 var requestHeaders = map[string]bool{
 	"Anthropic-Beta": true, "Anthropic-Version": true, "Content-Encoding": true, "Content-Type": true, "Openai-Beta": true, "Originator": true, "Session_id": true, "User-Agent": true, "X-Claude-Code-Session-Id": true, "X-Client-Request-Id": true,
@@ -45,27 +47,39 @@ type Stats struct {
 }
 
 type snapshot struct {
-	Instance   string `json:"instance"`
-	Enabled    bool   `json:"enabled"`
-	Unfinished int64  `json:"unfinished,omitempty"`
+	Instance string `json:"instance"`
+	Enabled  bool   `json:"enabled"`
 	Stats
 }
 
+type pendingWrite struct {
+	exchange *Exchange
+	request  []byte
+	response []byte
+}
+
 type Recorder struct {
-	root     *evidence.Root
-	run      string
-	enabled  bool
-	limits   Limits
-	store    *store
-	instance string
-	inFlight atomic.Int64
-	stored   atomic.Uint64
-	failed   atomic.Uint64
-	reported atomic.Uint64
-	open     atomic.Int64
-	gate     sync.Mutex
-	closed   bool
-	pending  sync.WaitGroup
+	root      *evidence.Root
+	run       string
+	enabled   bool
+	limits    Limits
+	store     *store
+	instance  string
+	inFlight  atomic.Int64
+	stored    atomic.Uint64
+	failed    atomic.Uint64
+	reportMu  sync.Mutex
+	reported  uint64
+	gate      sync.Mutex
+	closed    bool
+	sealed    bool
+	open      int
+	idle      chan struct{}
+	queue     chan pendingWrite
+	abandon   atomic.Bool
+	writerEnd chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func Open(root *evidence.Root, run string, settings Settings, limits Limits) (*Recorder, error) {
@@ -75,17 +89,24 @@ func Open(root *evidence.Root, run string, settings Settings, limits Limits) (*R
 	if err := evidence.ValidateRun(run); err != nil {
 		return nil, err
 	}
-	if limits.MaxBodyBytes <= 0 || limits.MaxInFlightBytes <= 0 {
+	if limits.MaxBodyBytes <= 0 || limits.MaxInFlightBytes <= 0 || limits.MaxQueued <= 0 {
 		return nil, errors.New("wire capture limits must be positive")
+	}
+	if limits.MaxBodyBytes > maxBodyBytes {
+		return nil, fmt.Errorf("wire capture keeps at most %d bytes per body", maxBodyBytes)
 	}
 	instance, err := randomID()
 	if err != nil {
 		return nil, fmt.Errorf("create wire capture instance ID: %w", err)
 	}
-	recorder := &Recorder{root: root, run: run, enabled: settings.Enabled, limits: limits, store: newStore(root, run), instance: instance}
+	recorder := &Recorder{
+		root: root, run: run, enabled: settings.Enabled, limits: limits, store: newStore(root, run), instance: instance,
+		idle: make(chan struct{}), queue: make(chan pendingWrite, limits.MaxQueued), writerEnd: make(chan struct{}),
+	}
 	if err := recorder.report(); err != nil {
 		return nil, fmt.Errorf("record wire capture state: %w", err)
 	}
+	go recorder.write()
 	return recorder, nil
 }
 
@@ -94,12 +115,23 @@ func (r *Recorder) Stats() Stats {
 }
 
 func (r *Recorder) report() error {
+	r.reportMu.Lock()
+	defer r.reportMu.Unlock()
 	stats := r.Stats()
-	if err := r.root.AppendRunEvent(r.run, CaptureEvent, snapshot{Instance: r.instance, Enabled: r.enabled, Unfinished: r.open.Load(), Stats: stats}); err != nil {
+	if err := r.root.AppendRunEvent(r.run, CaptureEvent, snapshot{Instance: r.instance, Enabled: r.enabled, Stats: stats}); err != nil {
 		return err
 	}
-	r.reported.Store(stats.Failed)
+	r.reported = stats.Failed
 	return nil
+}
+
+func (r *Recorder) reportNewFailures() {
+	r.reportMu.Lock()
+	unreported := r.failed.Load() != r.reported
+	r.reportMu.Unlock()
+	if unreported {
+		_ = r.report()
+	}
 }
 
 func (r *Recorder) admit() bool {
@@ -109,26 +141,92 @@ func (r *Recorder) admit() bool {
 		r.failed.Add(1)
 		return false
 	}
-	r.pending.Add(1)
-	r.open.Add(1)
+	r.open++
 	return true
 }
 
+func (r *Recorder) handOff(item pendingWrite) {
+	r.gate.Lock()
+	defer r.gate.Unlock()
+	if r.sealed {
+		r.release(item)
+		return
+	}
+	r.open--
+	if r.closed && r.open == 0 {
+		close(r.idle)
+	}
+	select {
+	case r.queue <- item:
+	default:
+		r.release(item)
+		r.failed.Add(1)
+	}
+}
+
+func (r *Recorder) release(item pendingWrite) {
+	r.inFlight.Add(-int64(len(item.request) + len(item.response)))
+}
+
+func (r *Recorder) write() {
+	defer close(r.writerEnd)
+	for item := range r.queue {
+		switch {
+		case r.abandon.Load():
+			r.failed.Add(1)
+		case r.store.write(item.exchange, item.request, item.response) != nil:
+			r.failed.Add(1)
+		default:
+			r.stored.Add(1)
+		}
+		r.release(item)
+		if !r.abandon.Load() {
+			r.reportNewFailures()
+		}
+	}
+}
+
 func (r *Recorder) Close() error {
+	r.closeOnce.Do(func() { r.closeErr = r.shutdown() })
+	return r.closeErr
+}
+
+func (r *Recorder) shutdown() error {
 	r.gate.Lock()
 	r.closed = true
-	r.gate.Unlock()
-	drained := make(chan struct{})
-	go func() {
-		r.pending.Wait()
-		close(drained)
-	}()
-	select {
-	case <-drained:
-	case <-time.After(drainBudget):
-		return errors.Join(fmt.Errorf("wire capture did not drain within %s", drainBudget), r.report())
+	if r.open == 0 {
+		close(r.idle)
 	}
-	return r.report()
+	r.gate.Unlock()
+	deadline := time.NewTimer(drainBudget)
+	defer deadline.Stop()
+	drained := true
+	select {
+	case <-r.idle:
+	case <-deadline.C:
+		drained = false
+	}
+	r.gate.Lock()
+	r.sealed = true
+	r.failed.Add(uint64(r.open))
+	close(r.queue)
+	r.gate.Unlock()
+	if drained {
+		select {
+		case <-r.writerEnd:
+		case <-deadline.C:
+			drained = false
+		}
+	}
+	if !drained {
+		r.abandon.Store(true)
+		<-r.writerEnd
+	}
+	err := r.report()
+	if !drained {
+		return errors.Join(fmt.Errorf("wire capture did not drain within %s; the rest was counted as failed", drainBudget), err)
+	}
+	return err
 }
 
 func (r *Recorder) Middleware(agent string, next http.Handler) http.Handler {
@@ -175,19 +273,7 @@ func (r *Recorder) finish(req *http.Request, exchange *Exchange, request *tap, r
 	responseBody, responseSummary := response.tap.seal()
 	responseSummary.Complete = responseSummary.Complete && !response.hijacked
 	exchange.Request, exchange.Response = requestSummary, responseSummary
-	go func() {
-		defer r.pending.Done()
-		defer r.open.Add(-1)
-		defer r.inFlight.Add(-int64(len(requestBody) + len(responseBody)))
-		if err := r.store.write(exchange, requestBody, responseBody); err != nil {
-			r.failed.Add(1)
-		} else {
-			r.stored.Add(1)
-		}
-		if r.failed.Load() != r.reported.Load() {
-			_ = r.report()
-		}
-	}()
+	r.handOff(pendingWrite{exchange: exchange, request: requestBody, response: responseBody})
 }
 
 type tap struct {

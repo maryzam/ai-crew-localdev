@@ -17,6 +17,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
+	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
 )
@@ -45,32 +46,35 @@ func isolateHome(t *testing.T) *evidence.Root {
 func runAI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
-	root := cli.NewRoot(agents.Default(), unusedLogin{}, &out, &out)
+	root := cli.NewRoot(agents.Default(), unusedLogin{}, runevidence.New(), &out, &out)
 	root.SetArgs(args)
 	err := root.Execute()
 	return out.String(), err
 }
 
+func captureStatus(t *testing.T) (string, error) {
+	t.Helper()
+	out, err := runAI(t, "capture", "status")
+	return strings.TrimSpace(out), err
+}
+
 func TestCaptureIsOnByDefaultAndOneCommandTurnsItOff(t *testing.T) {
 	isolateHome(t)
-	settings, err := wirecapture.LoadSettings()
-	if err != nil || !settings.Enabled {
-		t.Fatalf("default settings %+v, %v", settings, err)
+	const on, off = "Wire capture is on for new runs", "Wire capture is off for new runs"
+	if out, err := captureStatus(t); err != nil || out != on {
+		t.Fatalf("default status %q, %v", out, err)
 	}
-	if out, err := runAI(t, "capture", "status"); err != nil || !strings.Contains(out, "on") {
-		t.Fatalf("status %q, %v", out, err)
-	}
-	if out, err := runAI(t, "capture", "off"); err != nil || !strings.Contains(out, "off") {
+	if out, err := runAI(t, "capture", "off"); err != nil || strings.TrimSpace(out) != off {
 		t.Fatalf("off %q, %v", out, err)
 	}
-	if settings, err := wirecapture.LoadSettings(); err != nil || settings.Enabled {
-		t.Fatalf("settings after off %+v, %v", settings, err)
+	if out, err := captureStatus(t); err != nil || out != off {
+		t.Fatalf("status after off %q, %v", out, err)
 	}
 	if _, err := runAI(t, "capture", "on"); err != nil {
 		t.Fatal(err)
 	}
-	if settings, err := wirecapture.LoadSettings(); err != nil || !settings.Enabled {
-		t.Fatalf("settings after on %+v, %v", settings, err)
+	if out, err := captureStatus(t); err != nil || out != on {
+		t.Fatalf("status after on %q, %v", out, err)
 	}
 }
 
@@ -84,12 +88,18 @@ func TestUnreadableCaptureSettingsAreRefusedRatherThanGuessed(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(config, "wire-capture.json")
-	for name, content := range map[string]string{"malformed": "{", "missing value": "{}", "unknown key": `{"enabled":true,"other":1}`} {
+	for name, content := range map[string]string{
+		"malformed":      "{",
+		"missing value":  "{}",
+		"unknown key":    `{"enabled":true,"other":1}`,
+		"trailing value": `{"enabled":false}{"enabled":true}`,
+		"trailing text":  `{"enabled":false} on`,
+	} {
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := wirecapture.LoadSettings(); err == nil {
-			t.Errorf("%s settings were accepted", name)
+		if out, err := captureStatus(t); err == nil {
+			t.Errorf("%s settings were accepted as %q", name, out)
 		}
 	}
 	if err := os.WriteFile(path, []byte(`{"enabled":false}`), 0o600); err != nil {
@@ -98,7 +108,7 @@ func TestUnreadableCaptureSettingsAreRefusedRatherThanGuessed(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wirecapture.LoadSettings(); err == nil {
+	if _, err := captureStatus(t); err == nil {
 		t.Error("group-readable settings were accepted")
 	}
 }

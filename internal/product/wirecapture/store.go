@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
@@ -55,7 +54,6 @@ type extent struct {
 type store struct {
 	root     *evidence.Root
 	run      string
-	mu       sync.Mutex
 	known    map[[sha256.Size]byte]extent
 	packSize int64
 }
@@ -67,8 +65,6 @@ func newStore(root *evidence.Root, run string) *store {
 func (s *store) write(exchange *Exchange, request, response []byte) error {
 	requestPlan := planBody(request, &exchange.Request)
 	responsePlan := planBody(response, &exchange.Response)
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.root.WithRunLock(s.run, func(dir string) error {
 		wire := filepath.Join(dir, evidence.WireDir)
 		if err := securefile.EnsureOwnerOnlyDir(wire); err != nil {

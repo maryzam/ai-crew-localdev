@@ -5,69 +5,46 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"unicode/utf8"
 
-	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
-	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
-	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
-	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
+	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
 	"github.com/spf13/cobra"
 )
 
-func openEvidence() (*evidence.Root, error) {
-	path, err := paths.Evidence()
-	if err != nil {
-		return nil, err
-	}
-	return evidence.Open(path)
+type evidenceService interface {
+	Logs(run string) (runevidence.Logs, error)
+	Export(run string, visit func(runevidence.Exchange, []byte, []byte) error) error
+	CaptureEnabled() (bool, error)
+	SetCapture(enabled bool) error
 }
 
-func newLogsCommand(out io.Writer) *cobra.Command {
+func runArgument(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
+}
+
+func newLogsCommand(service evidenceService, out io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "logs [run-id]",
 		Short: "Show a run's stored telemetry, usage, and any loss",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			root, err := openEvidence()
+			logs, err := service.Logs(runArgument(args))
 			if err != nil {
 				return err
 			}
-			run, err := selectRun(root, args)
-			if err != nil {
-				return err
-			}
-			summary, err := telemetry.Summarize(root, run)
-			if err != nil {
-				return err
-			}
-			wire, err := wirecapture.Summarize(root, run)
-			if err != nil {
-				return err
-			}
-			return renderLogs(out, summary, wire)
+			return renderLogs(out, logs)
 		},
 	}
 }
 
-func selectRun(root *evidence.Root, args []string) (string, error) {
-	if len(args) == 0 {
-		return root.LatestRun()
-	}
-	runs, err := root.Runs()
-	if err != nil {
-		return "", err
-	}
-	if !slices.Contains(runs, args[0]) {
-		return "", fmt.Errorf("no evidence for run %q", args[0])
-	}
-	return args[0], nil
-}
-
-func renderLogs(out io.Writer, summary telemetry.Summary, wire wirecapture.Summary) error {
+func renderLogs(out io.Writer, logs runevidence.Logs) error {
+	summary := logs.Telemetry
 	var report strings.Builder
 	fmt.Fprintf(&report, "Run %s\n", summary.Run)
 	fmt.Fprintf(&report, "Telemetry: %d bytes; %d logs, %d metrics, %d spans", summary.TelemetryBytes, summary.Records["logs"], summary.Records["metrics"], summary.Records["spans"])
@@ -80,7 +57,7 @@ func renderLogs(out io.Writer, summary telemetry.Summary, wire wirecapture.Summa
 	} else {
 		report.WriteString("Receiver: no counters recorded\n")
 	}
-	report.WriteString(wireLine(wire))
+	report.WriteString(wireLine(logs))
 	if len(summary.Usage) > 0 {
 		report.WriteString("\nUsage:\n")
 		table := tabwriter.NewWriter(&report, 2, 2, 2, ' ', 0)
@@ -99,7 +76,8 @@ func renderLogs(out io.Writer, summary telemetry.Summary, wire wirecapture.Summa
 	return err
 }
 
-func wireLine(wire wirecapture.Summary) string {
+func wireLine(logs runevidence.Logs) string {
+	wire := logs.Wire
 	state := "not recorded"
 	if wire.Enabled != nil {
 		state = onOff(*wire.Enabled)
@@ -153,22 +131,22 @@ func onOff(enabled bool) string {
 	return "off"
 }
 
-func newCaptureCommand(out io.Writer) *cobra.Command {
+func newCaptureCommand(service evidenceService, out io.Writer) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "capture",
 		Short: "Control full request and response capture for new runs",
 	}
 	report := func() error {
-		settings, err := wirecapture.LoadSettings()
+		enabled, err := service.CaptureEnabled()
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(out, "Wire capture is %s for new runs\n", onOff(settings.Enabled))
+		_, err = fmt.Fprintf(out, "Wire capture is %s for new runs\n", onOff(enabled))
 		return err
 	}
 	set := func(enabled bool) func(*cobra.Command, []string) error {
 		return func(*cobra.Command, []string) error {
-			if err := wirecapture.SaveSettings(wirecapture.Settings{Enabled: enabled}); err != nil {
+			if err := service.SetCapture(enabled); err != nil {
 				return err
 			}
 			return report()
@@ -179,15 +157,7 @@ func newCaptureCommand(out io.Writer) *cobra.Command {
 		&cobra.Command{Use: "on", Short: "Capture model traffic for new runs (the default)", Args: cobra.NoArgs, RunE: set(true)},
 		&cobra.Command{Use: "off", Short: "Stop capturing model traffic for new runs", Args: cobra.NoArgs, RunE: set(false)},
 		&cobra.Command{Use: "export [run-id]", Short: "Print a run's captured traffic as JSON lines", Args: cobra.MaximumNArgs(1), RunE: func(_ *cobra.Command, args []string) error {
-			root, err := openEvidence()
-			if err != nil {
-				return err
-			}
-			run, err := selectRun(root, args)
-			if err != nil {
-				return err
-			}
-			return exportWire(out, root, run)
+			return exportWire(out, service, runArgument(args))
 		}},
 	)
 	return command
@@ -198,12 +168,12 @@ type exportedBody struct {
 	Base64 *string `json:"base64,omitempty"`
 }
 
-func exportWire(out io.Writer, root *evidence.Root, run string) error {
+func exportWire(out io.Writer, service evidenceService, run string) error {
 	encoder := json.NewEncoder(out)
 	encoder.SetEscapeHTML(false)
-	return wirecapture.Each(root, run, func(exchange wirecapture.Exchange, request, response []byte) error {
+	return service.Export(run, func(exchange runevidence.Exchange, request, response []byte) error {
 		return encoder.Encode(struct {
-			wirecapture.Exchange
+			runevidence.Exchange
 			RequestBody  exportedBody `json:"request_body"`
 			ResponseBody exportedBody `json:"response_body"`
 		}{exchange, exportBody(request), exportBody(response)})
