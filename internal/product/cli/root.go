@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
@@ -68,12 +67,12 @@ func newInitCommand(out io.Writer) *cobra.Command {
 		RunE: func(*cobra.Command, []string) error {
 			checkout, err := project.Init(".", containerfile)
 			if err == nil {
-				_, err = fmt.Fprintf(out, "created %s for project %s\n", filepath.Join(checkout.Root, project.Dir), checkout.Profile.Project)
+				_, err = fmt.Fprintf(out, "project %s profile saved for %s\n", checkout.Profile.Project, checkout.Root)
 			}
 			return err
 		},
 	}
-	command.Flags().BoolVar(&containerfile, "containerfile", false, "also create a project Containerfile layered on the task image")
+	command.Flags().BoolVar(&containerfile, "containerfile", false, "create or approve .ai-crew/Containerfile, layered on the task image")
 	return command
 }
 

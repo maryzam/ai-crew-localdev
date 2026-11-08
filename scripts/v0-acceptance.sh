@@ -18,7 +18,7 @@ END {
 	if (missing || count == 0) exit 3
 }'
 statuses=("${PIPESTATUS[@]}")
-if [ "${statuses[2]}" -ne 0 ]; then
-	exit "${statuses[2]}"
+if [ "${statuses[0]}" -ne 0 ]; then
+	exit 1
 fi
-exit "${statuses[0]}"
+exit "${statuses[2]}"

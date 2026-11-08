@@ -111,6 +111,11 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 		if spec.Task != options.Task {
 			return fmt.Errorf("task %q already runs for this checkout in %s; use another clone or worktree for a second task", spec.Task, name)
 		}
+		if len(options.Command) > 0 {
+			if agent, ok := s.registry.Find(filepath.Base(options.Command[0])); ok && spec.Agents[agent.Name] == "" {
+				return fmt.Errorf("run %s has no route for %s; stop %s so the next 'ai up' starts a run with it", spec.Run, agent.Name, name)
+			}
+		}
 		if _, err := client.Register(ctx, spec); err != nil {
 			return err
 		}
@@ -119,7 +124,7 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 		}
 	} else {
 		if existing != nil {
-			if err := s.podman(ctx, nil, "rm", "--force", "--time", "10", name); err != nil {
+			if err := s.podman(ctx, nil, "rm", name); err != nil {
 				return fmt.Errorf("remove stopped task container %s: %w", name, err)
 			}
 		}
@@ -226,15 +231,17 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 }
 
 func (s *Service) inspect(ctx context.Context, name string) (*container, error) {
+	err := exec.CommandContext(ctx, "podman", "container", "exists", name).Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("check task container %s: %w", name, err)
+	}
 	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, "podman", "container", "inspect", name)
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("inspect task container: %w", err)
+	if err := s.podman(ctx, &out, "container", "inspect", name); err != nil {
+		return nil, fmt.Errorf("inspect task container %s: %w", name, err)
 	}
 	var found []container
 	if err := json.Unmarshal(out.Bytes(), &found); err != nil || len(found) != 1 {

@@ -52,20 +52,16 @@ func (s *Service) taskImage(ctx context.Context, checkout project.Checkout) (str
 	if err != nil {
 		return "", err
 	}
-	if containerfile, ok := checkout.ContainerfilePath(); ok {
-		layered := "localhost/ai-crew-project-" + checkout.ID
-		if err := s.podman(ctx, s.console.Err, "build", "--pull=never", "--build-arg", "AI_CREW_BASE="+strings.TrimPrefix(base, "sha256:"), "--file", containerfile, "--tag", layered, filepath.Dir(containerfile)); err != nil {
-			return "", fmt.Errorf("build project image from %s: %w", containerfile, err)
-		}
-		if base, err = s.imageID(ctx, layered); err != nil {
-			return "", err
+	if checkout.Containerfile != nil {
+		if base, err = s.build(ctx, "localhost/ai-crew-project-"+checkout.ID, checkout.Containerfile, nil, "AI_CREW_BASE="+strings.TrimPrefix(base, "sha256:")); err != nil {
+			return "", fmt.Errorf("build the approved project Containerfile: %w", err)
 		}
 	}
 	files, err := managedFiles()
 	if err != nil {
 		return "", err
 	}
-	managed := "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\nCOPY image/ /\nENV CLAUDE_CONFIG_DIR=/agent-home/claude CODEX_HOME=/agent-home/codex " + strings.Join(telemetry.ImageEnv(), " ") +
+	managed := "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\nCOPY . /\nENV CLAUDE_CONFIG_DIR=/agent-home/claude CODEX_HOME=/agent-home/codex " + strings.Join(telemetry.ImageEnv(), " ") +
 		"\nUSER root\nENTRYPOINT [\"" + telemetry.OTLPForwarderPath + "\"]\nCMD [\"sleep\", \"infinity\"]\n"
 	return s.build(ctx, "localhost/ai-crew-task-"+checkout.ID, []byte(managed), files, "AI_CREW_BASE="+strings.TrimPrefix(base, "sha256:"))
 }
@@ -94,7 +90,7 @@ func (s *Service) build(ctx context.Context, tag string, containerfile []byte, f
 			return "", err
 		}
 	}
-	if err := s.podman(ctx, s.console.Err, "build", "--quiet", "--pull=missing", "--build-arg", buildArg, "--tag", tag, dir); err != nil {
+	if err := s.podman(ctx, s.console.Err, "build", "--quiet", "--pull=missing", "--build-arg", buildArg, "--file", filepath.Join(dir, "Containerfile"), "--tag", tag, filepath.Join(dir, "image")); err != nil {
 		return "", fmt.Errorf("build %s: %w", tag, err)
 	}
 	return s.imageID(ctx, tag)

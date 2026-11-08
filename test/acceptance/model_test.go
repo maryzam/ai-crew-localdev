@@ -3,19 +3,23 @@
 package acceptance
 
 import (
+	"errors"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
@@ -69,6 +73,7 @@ func TestLiveModelPathThroughThinUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	startBrokerWithRealConfig(t, ai)
 	for _, live := range liveCases {
 		t.Run(live.agent, func(t *testing.T) {
 			agent, _ := agents.Default().Find(live.agent)
@@ -148,10 +153,36 @@ func TestLiveProofsNotBuiltYet(t *testing.T) {
 	}
 }
 
+func startBrokerWithRealConfig(t *testing.T, ai string) {
+	t.Helper()
+	runtimeDir, err := paths.Runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := net.Dial("unix", filepath.Join(runtimeDir, broker.ControlSocketName)); err == nil {
+		_ = conn.Close()
+		return
+	}
+	daemon := exec.Command(ai, "broker")
+	if err := daemon.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = daemon.Process.Signal(syscall.SIGTERM); _ = daemon.Wait() })
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if conn, err := net.Dial("unix", filepath.Join(runtimeDir, broker.ControlSocketName)); err == nil {
+			_ = conn.Close()
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("broker did not start")
+}
+
 func recordSupported(config, candidate string) error {
 	path := filepath.Join(config, up.SupportedFile)
 	existing, err := securefile.ReadOwnerOnly(path, 16<<10)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if slices.Contains(strings.Fields(string(existing)), candidate) {

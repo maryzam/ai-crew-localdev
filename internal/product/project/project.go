@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -20,35 +22,95 @@ const (
 	Containerfile  = "Containerfile"
 	BranchPrefix   = "ai/"
 	profileLimit   = 64 << 10
+	fileLimit      = 64 << 10
 	containerStart = "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\n"
 )
 
 var nameShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 type Profile struct {
-	Project string   `json:"project"`
-	Caches  []string `json:"caches,omitempty"`
+	Project             string   `json:"project"`
+	Caches              []string `json:"caches,omitempty"`
+	ContainerfileSHA256 string   `json:"containerfile_sha256,omitempty"`
 }
 
 type Checkout struct {
-	Root    string
-	ID      string
-	Profile Profile
+	Root          string
+	ID            string
+	Profile       Profile
+	Containerfile []byte
 }
 
-func Root(dir string) (string, error) {
-	current, err := filepath.Abs(dir)
-	if err == nil {
-		current, err = filepath.EvalSymlinks(current)
+func Init(dir string, approveContainerfile bool) (Checkout, error) {
+	root, err := gitRoot(dir)
+	if err != nil {
+		return Checkout{}, err
 	}
+	checkout := at(root)
+	path, err := checkout.profilePath()
+	if err != nil {
+		return Checkout{}, err
+	}
+	existing, err := checkout.readProfile(path)
+	switch {
+	case err == nil && !approveContainerfile:
+		return Checkout{}, fmt.Errorf("this checkout already has a profile at %s", path)
+	case err == nil:
+		checkout.Profile = existing
+	case errors.Is(err, os.ErrNotExist):
+		checkout.Profile = Profile{Project: sanitize(filepath.Base(root))}
+	default:
+		return Checkout{}, err
+	}
+	if approveContainerfile {
+		if err := writeContainerfile(root); err != nil {
+			return Checkout{}, err
+		}
+		content, err := readContainerfile(root)
+		if err != nil {
+			return Checkout{}, err
+		}
+		digest := sha256.Sum256(content)
+		checkout.Profile.ContainerfileSHA256 = hex.EncodeToString(digest[:])
+	}
+	data, _ := json.MarshalIndent(checkout.Profile, "", "  ")
+	return checkout, securefile.WriteOwnerOnly(path, append(data, '\n'))
+}
+
+func Load(dir string) (Checkout, error) {
+	current, err := resolve(dir)
+	if err != nil {
+		return Checkout{}, err
+	}
+	for {
+		checkout := at(current)
+		path, err := checkout.profilePath()
+		if err != nil {
+			return Checkout{}, err
+		}
+		profile, err := checkout.readProfile(path)
+		if err == nil {
+			checkout.Profile = profile
+			return checkout, checkout.verifyContainerfile()
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return Checkout{}, err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return Checkout{}, errors.New("this checkout has no AI Crew profile; run 'ai init' at its root first")
+		}
+		current = parent
+	}
+}
+
+func gitRoot(dir string) (string, error) {
+	current, err := resolve(dir)
 	if err != nil {
 		return "", err
 	}
 	for {
 		if _, err := os.Lstat(filepath.Join(current, ".git")); err == nil {
-			if strings.Contains(current, ":") {
-				return "", fmt.Errorf("checkout path %s must not contain ':'", current)
-			}
 			return current, nil
 		}
 		parent := filepath.Dir(current)
@@ -59,58 +121,17 @@ func Root(dir string) (string, error) {
 	}
 }
 
-func Init(dir string, withContainerfile bool) (Checkout, error) {
-	checkout, err := locate(dir)
+func resolve(dir string) (string, error) {
+	absolute, err := filepath.Abs(dir)
 	if err != nil {
-		return Checkout{}, err
+		return "", err
 	}
-	checkout.Profile = Profile{Project: sanitize(filepath.Base(checkout.Root))}
-	path, err := checkout.profilePath()
-	if err != nil {
-		return Checkout{}, err
-	}
-	if _, err := os.Lstat(path); err == nil {
-		return Checkout{}, fmt.Errorf("this checkout already has a profile at %s", path)
-	}
-	data, _ := json.MarshalIndent(checkout.Profile, "", "  ")
-	if err := securefile.WriteOwnerOnly(path, append(data, '\n')); err != nil {
-		return Checkout{}, err
-	}
-	if withContainerfile {
-		return checkout, writeContainerfile(checkout.Root)
-	}
-	return checkout, nil
+	return filepath.EvalSymlinks(absolute)
 }
 
-func Load(dir string) (Checkout, error) {
-	checkout, err := locate(dir)
-	if err != nil {
-		return Checkout{}, err
-	}
-	path, err := checkout.profilePath()
-	if err != nil {
-		return Checkout{}, err
-	}
-	data, err := securefile.ReadOwnerOnly(path, profileLimit)
-	if errors.Is(err, os.ErrNotExist) {
-		return Checkout{}, errors.New("this checkout has no AI Crew profile; run 'ai init' first")
-	}
-	if err != nil {
-		return Checkout{}, fmt.Errorf("project profile %s: %w", path, err)
-	}
-	if err := json.Unmarshal(data, &checkout.Profile); err != nil {
-		return Checkout{}, fmt.Errorf("project profile %s: %w", path, err)
-	}
-	return checkout, checkout.Profile.validate()
-}
-
-func locate(dir string) (Checkout, error) {
-	root, err := Root(dir)
-	if err != nil {
-		return Checkout{}, err
-	}
+func at(root string) Checkout {
 	digest := sha256.Sum256([]byte(root))
-	return Checkout{Root: root, ID: hex.EncodeToString(digest[:6])}, nil
+	return Checkout{Root: root, ID: hex.EncodeToString(digest[:6])}
 }
 
 func (c Checkout) profilePath() (string, error) {
@@ -127,22 +148,74 @@ func (c Checkout) profilePath() (string, error) {
 	return filepath.Join(dir, c.ID+".json"), nil
 }
 
+func (c Checkout) readProfile(path string) (Profile, error) {
+	var profile Profile
+	data, err := securefile.ReadOwnerOnly(path, profileLimit)
+	if err != nil {
+		return profile, err
+	}
+	if err := json.Unmarshal(data, &profile); err != nil {
+		return profile, fmt.Errorf("project profile %s: %w", path, err)
+	}
+	if strings.Contains(c.Root, ":") {
+		return profile, fmt.Errorf("checkout path %s must not contain ':'", c.Root)
+	}
+	return profile, profile.validate()
+}
+
+func (c *Checkout) verifyContainerfile() error {
+	content, err := readContainerfile(c.Root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(content)
+	if c.Profile.ContainerfileSHA256 != hex.EncodeToString(digest[:]) {
+		return fmt.Errorf("%s is not the approved project Containerfile; review it and run 'ai init --containerfile' to approve it", filepath.Join(c.Root, Dir, Containerfile))
+	}
+	c.Containerfile = content
+	return nil
+}
+
 func (p Profile) validate() error {
 	if !nameShape.MatchString(p.Project) {
 		return fmt.Errorf("project %q must be 1 to 40 lowercase letters, digits, or hyphens", p.Project)
 	}
 	for _, cache := range p.Caches {
-		if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || strings.Contains(cache, ":") {
-			return fmt.Errorf("cache %q must be a clean absolute container path", cache)
+		if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || strings.Contains(cache, ":") || reserved(cache) {
+			return fmt.Errorf("cache %q must be a clean absolute container path outside system and AI Crew paths", cache)
 		}
 	}
 	return nil
 }
 
-func (c Checkout) ContainerfilePath() (string, bool) {
-	path := filepath.Join(c.Root, Dir, Containerfile)
-	info, err := os.Lstat(path)
-	return path, err == nil && info.Mode().IsRegular()
+func reserved(path string) bool {
+	if path == "/" {
+		return true
+	}
+	for _, prefix := range []string{"/etc", "/usr", "/run", "/agent-home", "/workspaces", "/proc", "/sys", "/dev"} {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func readContainerfile(root string) ([]byte, error) {
+	path := filepath.Join(root, Dir, Containerfile)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > fileLimit {
+		return nil, fmt.Errorf("%s must be a regular file of at most %d bytes", path, fileLimit)
+	}
+	return io.ReadAll(io.LimitReader(file, fileLimit))
 }
 
 func writeContainerfile(root string) error {
@@ -153,7 +226,10 @@ func writeContainerfile(root string) error {
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		return fmt.Errorf("%s must be a directory", dir)
 	}
-	file, err := os.OpenFile(filepath.Join(dir, Containerfile), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	file, err := os.OpenFile(filepath.Join(dir, Containerfile), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

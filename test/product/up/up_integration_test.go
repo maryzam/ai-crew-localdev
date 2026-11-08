@@ -228,6 +228,21 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if _, err := o.run("init"); err != nil {
 		t.Fatal(err)
 	}
+	planted := filepath.Join(o.checkout, ".ai-crew", "Containerfile")
+	if err := os.MkdirAll(filepath.Dir(planted), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(planted, []byte("ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\nRUN rm -f /usr/bin/socat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o.support("claude@2.1.302\n")
+	if _, err := o.run("up", "--task", "check", "--", "true"); err == nil || !strings.Contains(err.Error(), "not the approved project Containerfile") || len(o.containers()) != 0 {
+		t.Fatalf("an unapproved project Containerfile was built: %v", err)
+	}
+	if err := os.Remove(planted); err != nil {
+		t.Fatal(err)
+	}
+	o.support("")
 	if _, err := o.run("up", "--task", "check", "--", "claude", "-p", "hi"); err == nil || !strings.Contains(err.Error(), "not a supported agent") || len(o.containers()) != 0 {
 		t.Fatalf("an agent that has not passed acceptance was launched: %v", err)
 	}

@@ -242,17 +242,16 @@ func containerRunning(ctx context.Context, container string) bool {
 }
 
 func (d *Daemon) closeUnbound(server *runServer) {
-	d.mu.Lock()
-	unbound := d.runs[server.spec.Run] == server && server.container == ""
-	d.mu.Unlock()
-	if unbound {
-		d.closeServer(server, "no container was bound within "+bindBudget.String())
-	}
+	d.closeWhere(server, "no container was bound within "+bindBudget.String(), func() bool { return server.container == "" })
 }
 
 func (d *Daemon) closeServer(server *runServer, reason string) {
+	d.closeWhere(server, reason, func() bool { return true })
+}
+
+func (d *Daemon) closeWhere(server *runServer, reason string, still func() bool) {
 	d.mu.Lock()
-	if d.runs[server.spec.Run] != server {
+	if d.runs[server.spec.Run] != server || !still() {
 		d.mu.Unlock()
 		return
 	}
