@@ -138,8 +138,7 @@ func (h *HostLogin) Refresh(rotate func(home string) error) error {
 	publication := custodyRecord{Agent: h.agent.Name, Decision: decisionPublished, Reason: reasonRefresh, BinaryHash: h.agent.Refresh.SHA256[h.arch]}
 	published, err := publishCredential(journal, h.agent, h.paths, next, publication, func(record *custodyRecord) { record.Time = h.now().UTC() }, h.arch)
 	if published.Generation != "" && err != nil {
-		_ = journal.Append(custodyJournal, custodyRecord{Time: h.now().UTC(), Agent: h.agent.Name, Decision: decisionPruneFailed, Generation: published.Generation, Reason: err.Error()})
-		return nil
+		return journal.Append(custodyJournal, custodyRecord{Time: h.now().UTC(), Agent: h.agent.Name, Decision: decisionPruneFailed, Generation: published.Generation, Reason: "prune"})
 	}
 	return err
 }
