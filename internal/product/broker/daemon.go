@@ -1,0 +1,306 @@
+package broker
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
+	"github.com/maryzam/ai-crew-localdev/internal/product/login"
+	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
+	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
+	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
+)
+
+const (
+	ControlSocketName = "broker.sock"
+	placeholderKey    = "placeholder.key"
+	specLimit         = 64 << 10
+)
+
+var defaultUpstreams = map[string]string{"claude": "https://api.anthropic.com", "codex": "https://chatgpt.com"}
+
+type Registration struct {
+	SocketDir    string            `json:"socket_dir"`
+	Placeholders map[string]string `json:"placeholders"`
+}
+
+type Daemon struct {
+	registry   agents.Registry
+	root       *evidence.Root
+	audit      *audit
+	runtimeDir string
+	configDir  string
+	stateDir   string
+	key        []byte
+	upstreams  map[string]*url.URL
+	mu         sync.Mutex
+	runs       map[string]*runServer
+	codexMu    sync.Mutex
+	codex      *modelproxy.CodexAuthSource
+}
+
+func New(registry agents.Registry) (*Daemon, error) {
+	runtimeDir, err := paths.Runtime()
+	if err != nil {
+		return nil, err
+	}
+	configDir, err := paths.Config()
+	if err != nil {
+		return nil, err
+	}
+	data, err := paths.Data()
+	if err != nil {
+		return nil, err
+	}
+	evidencePath, err := paths.Evidence()
+	if err != nil {
+		return nil, err
+	}
+	root, err := evidence.Open(evidencePath)
+	if err != nil {
+		return nil, err
+	}
+	d := &Daemon{registry: registry, root: root, audit: &audit{root: root}, runtimeDir: runtimeDir, configDir: configDir, stateDir: filepath.Join(data, "broker"), upstreams: map[string]*url.URL{}, runs: map[string]*runServer{}}
+	for agent, origin := range defaultUpstreams {
+		if override := os.Getenv("AI_CREW_" + strings.ToUpper(agent) + "_UPSTREAM"); override != "" {
+			origin = override
+		}
+		if d.upstreams[agent], err = url.Parse(origin); err != nil {
+			return nil, fmt.Errorf("%s upstream: %w", agent, err)
+		}
+	}
+	for _, dir := range []string{data, d.stateDir, runtimeDir} {
+		if err := securefile.EnsureOwnerOnlyDir(dir); err != nil {
+			return nil, err
+		}
+	}
+	d.key, err = loadOrCreateKey(filepath.Join(d.stateDir, placeholderKey))
+	return d, err
+}
+
+func (d *Daemon) Serve(ctx context.Context) error {
+	lock, err := securefile.LockDirectory(d.runtimeDir, 0)
+	if errors.Is(err, securefile.ErrBusy) {
+		return errors.New("another broker is already running")
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+	socket := filepath.Join(d.runtimeDir, ControlSocketName)
+	_ = os.Remove(socket)
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		return fmt.Errorf("listen on broker socket: %w", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /runs", d.handleRegister)
+	mux.HandleFunc("POST /runs/{run}/container", d.handleContainer)
+	mux.HandleFunc("DELETE /runs/{run}", func(w http.ResponseWriter, r *http.Request) {
+		if err := d.closeRun(r.PathValue("run"), "closed by request"); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	})
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		_ = server.Close()
+	}()
+	err = server.Serve(listener)
+	d.closeAll()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (d *Daemon) handleRegister(w http.ResponseWriter, r *http.Request) {
+	var spec RunSpec
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, specLimit)).Decode(&spec); err != nil {
+		http.Error(w, "invalid run spec: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	registration, status, err := d.register(spec)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(registration)
+}
+
+func (d *Daemon) register(spec RunSpec) (Registration, int, error) {
+	if err := evidence.ValidateRun(spec.Run); err != nil {
+		return Registration{}, http.StatusBadRequest, err
+	}
+	for agent := range spec.Agents {
+		if _, ok := d.registry.Find(agent); !ok {
+			return Registration{}, http.StatusBadRequest, fmt.Errorf("unsupported agent %q", agent)
+		}
+	}
+	if d.audit.stopped() {
+		return Registration{}, http.StatusServiceUnavailable, ErrAuditStopped
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if existing, ok := d.runs[spec.Run]; ok {
+		if !reflect.DeepEqual(existing.spec, spec) {
+			return Registration{}, http.StatusConflict, fmt.Errorf("run %s is already bound to a different context", spec.Run)
+		}
+		return d.registration(existing), 0, nil
+	}
+	if err := d.audit.run(spec.Run, "run.bound", spec); err != nil {
+		return Registration{}, http.StatusServiceUnavailable, err
+	}
+	run, err := d.openRun(spec)
+	if err != nil {
+		return Registration{}, http.StatusInternalServerError, err
+	}
+	d.runs[spec.Run] = run
+	return d.registration(run), 0, nil
+}
+
+func (d *Daemon) registration(run *runServer) Registration {
+	placeholders := map[string]string{}
+	for agent := range run.spec.Agents {
+		placeholders[agent] = d.placeholder(run.spec.Run, agent)
+	}
+	return Registration{SocketDir: run.dir, Placeholders: placeholders}
+}
+
+func (d *Daemon) placeholder(run, agent string) string {
+	mac := hmac.New(sha256.New, d.key)
+	_, _ = mac.Write([]byte(agent + "\x00" + run))
+	prefix := "ai-crew-" + agent + "-"
+	if agent == "claude" {
+		prefix = "sk-ant-oat01-ai-crew-"
+	}
+	return prefix + hex.EncodeToString(mac.Sum(nil))[:40]
+}
+
+func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Container string `json:"container"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, specLimit)).Decode(&body); err != nil || body.Container == "" || strings.HasPrefix(body.Container, "-") {
+		http.Error(w, "invalid container", http.StatusBadRequest)
+		return
+	}
+	run := r.PathValue("run")
+	d.mu.Lock()
+	server, ok := d.runs[run]
+	d.mu.Unlock()
+	if !ok {
+		http.Error(w, "unknown run", http.StatusNotFound)
+		return
+	}
+	server.watch.Do(func() {
+		go func() {
+			_ = exec.Command("podman", "wait", body.Container).Run()
+			_ = d.closeRun(run, "container stopped")
+		}()
+	})
+}
+
+func (d *Daemon) closeRun(run, reason string) error {
+	d.mu.Lock()
+	server, ok := d.runs[run]
+	delete(d.runs, run)
+	d.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return errors.Join(server.close(), d.root.AppendRunEvent(run, "run.socket_closed", map[string]string{"reason": reason}))
+}
+
+func (d *Daemon) closeAll() {
+	d.mu.Lock()
+	runs := make([]string, 0, len(d.runs))
+	for run := range d.runs {
+		runs = append(runs, run)
+	}
+	d.mu.Unlock()
+	for _, run := range runs {
+		_ = d.closeRun(run, "broker stopped")
+	}
+}
+
+func (d *Daemon) modelHandler(run, agent string) http.Handler {
+	recorder := modelAudit{audit: d.audit, run: run, agent: agent}
+	var handler http.Handler
+	var err error
+	switch agent {
+	case "claude":
+		var credential login.Credential
+		if credential, err = login.Current(d.registry, agent); err == nil {
+			var token modelproxy.Credential
+			if token, err = modelproxy.LoadClaudeSetupToken(credential.Path); err == nil {
+				handler, err = modelproxy.NewClaude(modelproxy.ClaudeConfig{Upstream: d.upstreams[agent], Placeholder: d.placeholder(run, agent), Credential: token, Recorder: recorder})
+			}
+		}
+	case "codex":
+		var source *modelproxy.CodexAuthSource
+		if source, err = d.codexSource(); err == nil {
+			handler, err = modelproxy.NewCodex(modelproxy.CodexConfig{Upstream: d.upstreams[agent], Placeholder: d.placeholder(run, agent), Auth: source, Recorder: recorder})
+		}
+	default:
+		err = fmt.Errorf("%s has no model proxy", agent)
+	}
+	if err != nil {
+		message := fmt.Sprintf("%s host login is unavailable (%v); run 'ai login %s' and restart the task", agent, err, agent)
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { refuseModel(w, http.StatusServiceUnavailable, message) })
+	}
+	return handler
+}
+
+func (d *Daemon) codexSource() (*modelproxy.CodexAuthSource, error) {
+	d.codexMu.Lock()
+	defer d.codexMu.Unlock()
+	if d.codex != nil {
+		return d.codex, nil
+	}
+	host, err := login.NewHostLogin(d.registry, "codex")
+	if err != nil {
+		return nil, err
+	}
+	source, err := modelproxy.NewCodexAuthSource(host, custodyAudit{audit: d.audit, agent: "codex"})
+	if err == nil {
+		d.codex = source
+	}
+	return source, err
+}
+
+func loadOrCreateKey(path string) ([]byte, error) {
+	key, err := securefile.ReadOwnerOnly(path, 64)
+	if err == nil && len(key) != 32 {
+		err = errors.New("must hold 32 bytes")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return nil, fmt.Errorf("placeholder key %s: %w", path, err)
+		}
+		return key, nil
+	}
+	key = make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	return key, securefile.WriteOwnerOnly(path, key)
+}

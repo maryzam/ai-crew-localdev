@@ -145,13 +145,9 @@ func (r *Root) AppendRunEvent(run, event string, data any) error {
 	if err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(data)
+	line, err := encodeRunEvent(event, data)
 	if err != nil {
-		return fmt.Errorf("encode run event: %w", err)
-	}
-	line, err := json.Marshal(RunEvent{Time: time.Now().UTC(), Event: event, Data: encoded})
-	if err != nil {
-		return fmt.Errorf("encode run event: %w", err)
+		return err
 	}
 	return AppendLine(filepath.Join(dir, RunFile), line, true)
 }
@@ -169,6 +165,26 @@ func (r *Root) RunEvents(run string, visit func(RunEvent)) (int, error) {
 		visit(event)
 		return nil
 	})
+}
+
+func (r *Root) AppendAudit(run, event string, data any) error {
+	dir, err := r.ensureRunDir(run)
+	if err != nil {
+		return err
+	}
+	line, err := encodeRunEvent(event, data)
+	if err != nil {
+		return err
+	}
+	return AppendLine(filepath.Join(dir, AuditFile), line, true)
+}
+
+func encodeRunEvent(event string, data any) ([]byte, error) {
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s: %w", event, err)
+	}
+	return json.Marshal(RunEvent{Time: time.Now().UTC(), Event: event, Data: encoded})
 }
 
 func (r *Root) AppendTelemetry(run string, line []byte) error {

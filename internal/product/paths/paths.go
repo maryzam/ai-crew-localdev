@@ -39,3 +39,17 @@ func under(variable string, fallback ...string) (string, error) {
 	}
 	return filepath.Join(base, product), nil
 }
+
+func Runtime() (string, error) {
+	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
+		if !filepath.IsAbs(base) {
+			return "", errors.New("XDG_RUNTIME_DIR must be absolute")
+		}
+		return filepath.Join(base, product), nil
+	}
+	data, err := Data()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(data, "run"), nil
+}
