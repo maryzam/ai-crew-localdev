@@ -2,93 +2,79 @@
 
 ## Decision
 
-AI Crew localdev becomes a secure local substrate for native coding agents, not another coding-agent harness.
+AI Crew localdev is a secure local environment for running native coding agents. It is not another coding-agent harness.
 
-Its core outcome is:
+The goal:
 
-> Start Claude Code or Codex in one command inside an isolated rootless Podman environment, let the agent work freely on the project, prevent durable or excessive access to external systems, and persist enough correlated evidence to understand and improve the work later.
+> Start Claude Code or Codex with one command in a rootless Podman container, let the agent work freely on the project, keep durable or excessive access to external systems out of its reach, and keep enough linked evidence to understand and improve the work later.
 
-Claude Code and Codex run unmodified and retain their native user experience, reasoning, sessions, subagents, skills, hooks, reviews, and context management. AI Crew localdev supplies the vendor-agnostic unification and durability layer around them: a common launch boundary, external capabilities, evidence, shared guidance, and later cross-agent flows and improvement analysis.
+Claude Code and Codex run unmodified, with their own interface, reasoning, sessions, subagents, skills, hooks, reviews, and context handling. AI Crew adds only what neither CLI provides on its own: one way to launch them, custody of external credentials, local evidence, and later, guidance shared between agents and flows that use more than one agent. It stays small and shrinks whenever the native CLIs take over something it does.
 
-This layer stays lean and should shrink whenever native harnesses absorb a capability. It retains only the common behavior needed to bring the harnesses to a consistent operating baseline and the cross-agent capabilities that no individual harness can own.
+## What changed
 
-## Change in intent
+The previous design was a governed workflow: agent identities, custom plans, managed runs, private workspaces, an apply step, budgets, and per-provider orchestration. The native CLIs now handle the agent loop well, so rebuilding it added latency and maintenance without making the important boundaries stronger. The new design plugs into the CLIs through their supported hooks, skills, settings, structured output, and OpenTelemetry.
 
-The previous design treated AI Crew localdev as a governed development workflow with agent identities, custom plans, managed runs, private workspaces, an apply step, budgets, and provider-specific orchestration.
+## Priorities
 
-That is no longer the product.
+Security and evidence rules are never traded away. Within them, decide competing work in this order:
 
-Native agent CLIs now provide the agent loop and extension mechanisms well enough. Recreating those features adds latency, maintenance, and cognitive load without strengthening the important boundaries. The new design composes with native CLIs through their supported hooks, skills, configuration, structured output, and OpenTelemetry interfaces.
+1. Durable, linked evidence with nothing required lost silently.
+2. Fast autonomous progress with little human attention.
+3. Simple, reliable operation with a small surface.
+4. Security matched to each project's risk, including protection from irreversible external actions.
+5. Efficient use of tokens, cache, models, and infrastructure.
+6. Measured improvement of skills, rules, and workflow.
+7. Support for more agents or older workflows.
 
-The product is now deliberately narrower:
+Backward compatibility is not a reason to keep the current architecture. A general mechanism is added only after a second real use needs it.
 
-- Rootless Podman protects the host and limits the project-visible filesystem.
-- A host capability broker holds GitHub, AWS, model-provider subscription, and future external authority and gives the container only placeholders or short-lived, provider-scoped credentials.
-- Thin write wrappers route the few supported external writes to the host, while provider-side permissions remain authoritative.
-- A local evidence pipeline correlates native telemetry, broker audit, container lifecycle, and repository state under one run ID.
-- A shared unification layer gradually adds portable skills, cross-agent flows, and measured improvement without replacing either native runtime.
+Every operational trade-off has a measurable budget, recorded evidence, and a fixed failure behavior. Security paths fail closed. Optional views may fail without stopping work, because the evidence of record stays local.
 
-## Decision priorities
+## Who owns what
 
-Within the non-negotiable security and evidence invariants, use this order to direct product investment and resolve competing improvements:
-
-1. Durable traceability with broad correlated context and no silent loss of required evidence.
-2. Fast autonomous progress toward useful outcomes with low human attention cost.
-3. Simple, reliable operation with a small understandable surface.
-4. Enforceable security appropriate to each project's risk surface, including protection from irreversible external actions.
-5. Efficient token, cache, model, and infrastructure use.
-6. Continuous, measured improvement of skills, rules, routing, and development flow.
-7. Extensibility and compatibility with additional agents or legacy workflows.
-
-Backward compatibility is not a reason to preserve the current architecture. Generality is added only after a second concrete use case proves it is needed.
-
-Every operational trade-off must have a measurable budget, emitted evidence, and deterministic failure policy. Security and governance paths fail closed; optional observability destinations may fail without stopping local work because canonical evidence remains local.
-
-## Ownership boundary
-
-| Concern | Native Claude Code and Codex | AI Crew localdev |
+| Concern | Claude Code and Codex | AI Crew |
 |---|---|---|
-| Reasoning, coding, planning, subagents, context, review | Own | Do not duplicate |
-| Interactive and non-interactive agent UX | Own | Launch unchanged |
-| Skills and project instructions | Load and execute | Curate and synchronize later |
-| Tool lifecycle integration | Expose hooks and structured events | Install thin adapters |
-| Model-provider login | Own the login flow and request format | Hold subscription credentials on the host; the container sees only placeholders |
-| Project execution isolation | Secondary native safeguards | Rootless Podman is the default boundary |
-| Network egress | Not owned | Open in v0, restricted mode in v0.5 |
-| GitHub and AWS authority | Consume short-lived capabilities | Hold durable authority and enforce maximum scope |
-| External writes | Request intent | Record, enforce scope, and execute on the host |
-| Telemetry production | Emit native OTel and structured events, with every content switch on | Stamp correlation context on arrival, persist as received without filtering, fan out |
-| Cross-agent flow and improvement | No shared ownership | Build later from measured local evidence |
+| Reasoning, coding, planning, subagents, context, review | Own | Never duplicate |
+| Interactive and scripted use | Own | Launch unchanged |
+| Skills and project instructions | Load and run | Keep in sync later |
+| Tool lifecycle | Expose hooks and events | Install thin adapters |
+| Model login | Own the login flow and request format | Keep subscription credentials on the host; the container sees only placeholders |
+| Isolation | Secondary safeguards | Rootless Podman is the main boundary |
+| Network egress | Not owned | Open in v0, restricted in v0.5 |
+| GitHub and AWS access | Use short-lived credentials | Hold long-lived credentials and enforce the maximum scope |
+| External writes | Ask | Record, check scope, and perform on the host |
+| Telemetry | Emit OpenTelemetry with every content switch on | Add run context on arrival, store as received, forward to views |
+| Cross-agent flow and improvement | Not owned | Build later from measured evidence |
 
-Native hooks improve the interaction and can rewrite or annotate tool calls, but they are not the security boundary. An agent with broad access inside its container can bypass a wrapper. External security therefore comes from host custody, provider-enforced permissions, short lifetimes, and host-mediated write actions.
+Hooks improve the experience and can rewrite or annotate tool calls, but they are not the security boundary: an agent with broad access inside its container can bypass a wrapper. External security comes from host custody, permissions the provider enforces, short credential lifetimes, and writes performed by the host.
 
-## System boundary and provisioned scope
+## Architecture
 
 ```mermaid
 flowchart TB
-    Human["Human: goal, guardrails, critical decisions"]
+    Human["Human: goals, guardrails, critical decisions"]
 
-    subgraph V1["Vendor-agnostic unification — provisioned next"]
+    subgraph Later["Later layers"]
         Skills["Shared skills and project guidance"]
-        Flow["Task and goal flow, review policy, scheduler, remote decisions"]
-        Optimizer["Deterministic analysis + selective AI diagnosis + human-approved improvements"]
+        Flow["Goals, review policy, scheduling, remote decisions"]
+        Analysis["Run analysis and human-approved improvements"]
     end
 
-    subgraph Host["Host boundary — immediate v0"]
-        CLI["Thin ai CLI: init, login, up, logs"]
-        Broker["Broker daemon: run-bound sockets, GitHub/AWS/model credential custody, write gateway, model proxy, telemetry receiver, audit-before-action"]
-        Collector["OTel Collector: view fan-out"]
-        Evidence["Per-run evidence directory: audit, raw OTel, lifecycle"]
+    subgraph Host["Host (v0)"]
+        CLI["ai CLI: init, login, up, logs, capture"]
+        Broker["Broker: one socket per run; GitHub, AWS, and model credentials; write gateway; model proxy; telemetry receiver; audit before action"]
+        Collector["OpenTelemetry Collector: forwards to views"]
+        Evidence["Per-run evidence: audit, telemetry, model traffic, lifecycle"]
     end
 
-    subgraph Task["Disposable task container — immediate v0"]
-        Agents["Native Claude Code + Codex CLIs"]
-        Adapters["Credential helpers, git push bundle and gh PR wrappers, hooks"]
-        Project["Selected project + explicit caches"]
+    subgraph Task["Disposable task container (v0)"]
+        Agents["Claude Code and Codex"]
+        Adapters["Credential helpers, git push and gh wrappers, hooks"]
+        Project["Selected project and declared caches"]
     end
 
-    Views["Phoenix (v0) · Langfuse (v0.5)<br/>rebuildable views"]
-    Providers["GitHub, AWS, Anthropic, OpenAI<br/>provider-enforced maximum authority"]
+    Views["Phoenix (v0), Langfuse (v0.5): rebuildable views"]
+    Providers["GitHub, AWS, Anthropic, OpenAI: provider-enforced limits"]
 
     Human --> CLI
     Human --> Flow
@@ -99,230 +85,226 @@ flowchart TB
     Agents --> Adapters
     Adapters --> Broker
     Broker --> Providers
-    Agents -->|"OTel, hook events"| Broker
+    Agents -->|"telemetry, hook events"| Broker
     Broker --> Evidence
     Broker -->|"stored telemetry"| Collector
     Collector --> Views
-    Evidence --> Optimizer
-    Optimizer -->|"proposed changes"| Human
+    Evidence --> Analysis
+    Analysis -->|"proposed changes"| Human
 ```
 
-The native CLIs own each agent loop. The task container is the execution boundary. The broker remains deliberately narrow: it holds external authority, applies deterministic capability policy, and durably records decisions before external actions. Shared prompts, goal shaping, review procedures, and project conventions belong in portable skills or generated native instructions rather than in broker code.
+The CLIs run each agent loop, and the container is the execution boundary. The broker stays narrow: it holds external credentials, applies fixed rules, and records each decision durably before acting. Prompts, review procedures, and project conventions belong in skills or native instructions, not in broker code.
 
-## Immediate v0
+## v0
 
-The first usable version contains only three foundations.
+v0 has three parts.
 
-### 1. Easy rootless Podman environment
-
-The initial operator surface is:
+### 1. The container environment
 
 ```text
 ai init
 ai login <claude|codex>
-ai up [--task <label>] [-- <native-command>]
+ai up [--task <label>] [-- <command>]
 ai logs [run-id]
+ai capture status|on|off|export
 ```
 
-`ai init` creates a small project profile and an optional project Containerfile. `ai up` validates its own prerequisites, builds or reuses the project image, starts or attaches to a task-scoped container, and connects the broker and telemetry endpoints. With no native command it opens a shell; for example, `ai up --task feature-a -- codex` starts Codex as the first process.
+`ai init` creates a small project profile and an optional project Containerfile. `ai up` checks its prerequisites, builds or reuses the project image, starts or attaches to the task container, and connects it to the broker. With no command it opens a shell; `ai up --task feature-a -- codex` starts Codex directly.
 
-A run is one task container's lifetime. The first `ai up --task <label>` creates the container and its run ID; later `ai up` calls with the same label attach to that container and record an attach event in the same run. Replacing the container, for example after an image change, starts a new run that shares the task label. Native session IDs nest inside the run, so Codex as primary and Claude as reviewer in one container share one run. The run ID is the only identifier AI Crew introduces: it names the broker socket, the evidence directory, the OTel resource attribute, and the AWS source identity, so it uses letters, digits, and hyphens within 64 characters.
+A run is one task container's lifetime. The first `ai up --task <label>` creates the container and its run ID; later calls with the same label attach to it and record an attach event in the same run. Replacing the container, for example after an image change, starts a new run with the same label. Native session IDs sit inside the run, so Codex and Claude working in one container share one run. The run ID is the only identifier AI Crew adds. It names the broker socket, the evidence directory, the telemetry attribute, and the AWS source identity, so it is at most 64 letters, digits, and hyphens.
 
-The task label is correlation context, not a v0 goal specification or an agent identity. Every supported native CLI is available in the same container, so Claude can later act as reviewer, advisor, or fallback for work started with Codex. V0 does not orchestrate those roles; the provisioned cross-agent flow does.
+The task label links evidence together; it is not a goal or an agent identity. Both CLIs are installed in every container, so Claude can review or take over work Codex started. v0 does not coordinate those roles.
 
-V0 allows one task container per checkout. A second task on the same checkout fails with a message to use another clone or worktree; v0 does not create or manage worktrees.
+One task container is allowed per checkout. A second fails with a message to use another clone or worktree; v0 does not create worktrees.
 
-The container mounts only the selected project at `/workspaces/<project>`, explicitly declared caches, the dedicated Claude and Codex home volumes, and its own broker socket. The project-specific mount path keeps native session histories distinct per project. Each agent-home volume is the CLI's complete native config home, selected through its config-home variable so that all native state, including Claude's home-root settings file, lands inside the volume. Volumes are mounted as directories, never as single files, because the CLIs replace their files by atomic rename. The container never mounts the operator's home, host agent login state, SSH agent, AWS configuration, GitHub configuration, or sibling repositories. Dependency and agent-home volumes survive container replacement; the container itself is disposable.
+The container mounts only the project at `/workspaces/<project>`, declared caches, a home volume for each CLI, and its own broker socket. The project-specific path keeps session histories separate per project. Each home volume is the CLI's whole config home, selected through its config-home variable, so all its state, including Claude's settings file, lands in the volume. Volumes are mounted as directories, never single files, because the CLIs save files by atomic rename. The container never mounts the operator's home, host login state, SSH agent, AWS or GitHub configuration, or other repositories. Cache and home volumes survive container replacement; the container itself is disposable. Home volumes hold settings and session history but never real model credentials.
 
-Agent-home volumes hold native settings and session history but never real model-provider credentials; section 2 defines model-provider custody.
+Egress is open in v0, and each run records that. Exposure is limited because every credential in the container is a placeholder or short-lived and read-only. v0.5 adds a restricted mode through an allowlisting host proxy.
 
-V0 egress is open, and each run records its egress mode. Exposure is bounded because every credential in the container is either a placeholder or short-lived and read-scoped. The v0.5 restricted mode replaces this with an allowlisted host proxy.
+The agent is trusted inside its container: it can install dependencies, run any project tool, and change project files without approval prompts. That trust does not reach the host or external systems.
 
-The agent has high trust inside the container and can install dependencies, run arbitrary project tools, and change project files without routine approval prompts. That trust does not extend to the host or external systems.
+### 2. External access
 
-### 2. External capability boundary
+Long-lived GitHub App keys, AWS credentials, private keys, and similar authority stay on the host in one broker daemon. `ai up` starts it as a user service when it is not running.
 
-Long-lived GitHub App keys, AWS refresh credentials, private keys, and equivalent authority remain on the host in one broker daemon, which `ai up` starts as a user service when it is absent.
+Before starting the container, `ai up` asks the broker for a socket bound to the run and mounts only that socket. The broker fixes the repository, branch prefix, and AWS role for the socket's lifetime and takes all authority from the socket a request arrives on; requests never name a repository or role. The socket is removed when the container stops. Rootless Podman maps container processes to the operator's user ID, so the caller's user ID cannot tell containers apart and is never used for authorization.
 
-`ai up` asks the broker for a run-bound socket before starting the container and mounts only that socket. The broker fixes the repository, branch prefix, and AWS role for the socket's lifetime and derives all authority from the socket a request arrives on; requests never name a repository or role. The socket is removed when the container stops. Rootless Podman maps container processes to the operator's UID, so peer credentials cannot tell containers apart and are not used for authorization.
+The container gets credentials through the tools' own helper interfaces, backed by its socket. A git credential helper and the `gh` wrapper fetch a read-only token for the run's repository on demand. AWS `credential_process` returns a short-lived STS session for the project's approved role, with the run ID as source identity, role chaining denied, and read-only access by default. Helpers refresh on expiry, so no real credential is stored on disk or in the container's environment. Provider-side permissions are the final limit even if a helper or wrapper is bypassed.
 
-The container obtains credentials through native helper interfaces backed by its socket. A git credential helper and the `gh` wrapper fetch a repository-scoped read-only GitHub token on demand, and AWS `credential_process` returns a short-lived STS session for the project-approved role. Helpers refresh on expiry, so no real credential is stored in the container's persistent environment or on disk. AWS sessions use the run ID as source identity, deny role chaining, and are read-only by default. Provider-side permissions are the final maximum authority even if a helper or wrapper is bypassed.
+**Model credentials stay on the host for both CLIs; this is required for v0.** `ai login claude` and `ai login codex` run the native login in a short-lived login container whose staging directory only the host reads. A checked credential is saved as a new owner-only generation and takes effect only once a durable record names that generation and its SHA-256. An interrupted login therefore leaves the previous generation in force, and a host-side refresh publishes a new generation instead of rewriting one. Claude uses a `claude setup-token` subscription token, accepted only after the genuine CLI completes one request with it. The Codex refresh binary is accepted only when its SHA-256 matches the pin for the host architecture.
 
-Model-provider subscription credentials are host-held for both CLIs, and this is a v0 requirement. `ai login claude` and `ai login codex` run the native login in a short-lived login container whose staging directory only the host reads; task containers never mount it. A validated credential is written as a new owner-only generation and becomes authoritative only when a durable custody record names that generation and its SHA-256, so an interrupted login leaves the previous generation in force, and a host-side refresh publishes a new generation the same way instead of rewriting a published one. Claude's captured token is accepted only after the genuine CLI completes one request with it, and the Codex refresh binary is accepted only when its SHA-256 matches the pin for the host architecture. Claude uses a `claude setup-token` subscription token. The agent-home volumes contain only placeholder credentials, and each CLI reaches its provider through a model proxy behind the run socket, exposed on container loopback by a minimal forwarder where a CLI requires an HTTP URL. The image entrypoint starts the loopback forwarders as container root and then drops to the agent user, so the agent cannot stop them; the operator's UID maps to that agent user, so mounted sockets and agent homes are owned by it. The proxy replaces the placeholder with the real credential and performs any token refresh on the host, so a placeholder copied out of the container cannot reach the provider. The proxy fails closed: if the broker is unavailable, agents cannot reach their models. Binding a model credential to a run is audit evidence, and the proxy itself records no content. A separate wire capture wraps the proxy from the outside, on by default and turned off with `ai capture off`, and stores each request and response body exactly as the container sent and received them, so it never sees the host credential. Usage metrics come from native telemetry.
+Home volumes hold only placeholder credentials. Each CLI reaches its provider through a model proxy behind the run socket, exposed on container loopback by a small forwarder where a CLI needs an HTTP URL. The image entrypoint starts the forwarders as root and then switches to the agent user, so the agent cannot stop them. The operator's user ID maps to the agent user, so the agent owns its mounted socket and home volumes. The proxy swaps the placeholder for the real credential and refreshes tokens on the host, so a placeholder copied out of the container is useless. If the broker is down, agents cannot reach their models. Binding a model credential to a run is audit evidence; the proxy stores no content.
 
-Subscription authentication formats are vendor internals, not published contracts. CLI versions are pinned in the image. A version bump is adopted only after the live model-proxy compatibility check passes; this gates upgrades, not feature work.
+Wire capture wraps the proxy from the outside and stores each request and response exactly as the container sent and received it, so it never sees the real credential. It is on by default, and `ai capture off` turns it off for new runs. Usage numbers come from native telemetry.
 
-The model-proxy spike for Claude Code is complete: #120 and #123 showed it works with a placeholder credential and host-side refresh. Codex host refresh is proven by the live acceptance check, not by a spike that blocks building. Each CLI that passes live acceptance is a supported agent. A CLI that fails is unsupported: `ai up` refuses to launch it, its delivery is deferred until the human revisits the decision, and it never falls back to real credentials inside the container. v0 needs at least one supported agent; if neither CLI passes, v0 stops for a decision. Substituting credentials for the genuine CLI must stay consistent with each vendor's current consumer terms; that is a human check, not an automated one.
+Subscription login formats are vendor internals, not published contracts. CLI versions are pinned in the image, and a version bump is adopted only after the live model-proxy check passes. This gates upgrades, not feature work.
 
-GitHub writes never receive a write token inside the container. The v0 host gateway supports only normal append-only pushes within the run's branch prefix, by default `ai/<task>/`, draft pull-request creation or update, and comments on the bound pull request. It resolves the repository and branch itself, rejects force pushes, branch deletion, unexpected refspecs, and non-descendant history, records authorization durably, then performs the action with a host-only short-lived credential.
+The Claude Code proxy was proven with a placeholder and host-side refresh in #120 and #123. Codex host refresh is proven by the live acceptance check, which does not block building. Each CLI that passes acceptance is a supported agent. A CLI that fails is unsupported: `ai up` refuses to launch it until the human decides otherwise, and it never falls back to real credentials in the container. v0 needs at least one supported agent; if neither passes, v0 stops for a decision. Whether substituting credentials for the genuine CLI fits each vendor's current consumer terms is a human check.
 
-Host-side Git never runs against the agent-writable checkout, whose repository state can redirect a push and its credential (`url.<base>.insteadOf`), run host programs (hooks, fsmonitor, filters, `gpg.program`), or pull in host objects (`objects/info/alternates`). Instead, the `git push` wrapper builds a bundle of the new commits inside the container and sends it over the run socket, refused above 100 MiB. The broker imports the bundle into a host-owned bare repository per project, refreshed from GitHub so the bundle's prerequisites exist, using the extracted hardened Git runner with its own configuration, and pushes from there after the checks above. Adversarial tests prove that a permitted push runs no planted hook or configured program, sends no credential to a redirected URL, and carries no object from a host path outside the run.
+**The container never holds a GitHub write token.** The host gateway supports only three writes: normal append-only pushes under the run's branch prefix (`ai/<task>/` by default), creating or updating a draft pull request, and commenting on that pull request. It resolves the repository and branch itself, rejects force pushes, branch deletion, unexpected refspecs, and history that does not descend from the remote branch, records the authorization durably, and then acts with a short-lived credential that exists only on the host.
 
-V0 assumes the GitHub Free tier, where private repositories have no rulesets or branch protection, so the host gateway alone enforces push scope. Provider-side push rules are deferred until evidence shows the gateway is insufficient.
+Host Git never runs against the agent-writable checkout. Settings in that repository can redirect a push and its credential (`url.<base>.insteadOf`), run host programs (hooks, fsmonitor, filters, `gpg.program`), or pull in host objects (`objects/info/alternates`). Instead, the `git push` wrapper bundles the new commits inside the container and sends the bundle over the run socket, refusing bundles over 100 MiB. The broker imports it into a host-owned bare repository per project, kept up to date from GitHub so the bundle's base commits exist, using the hardened Git runner with its own configuration, and pushes from there after the checks above.
 
-Branch-prefix limits constrain publication, not execution. A push to `ai/**` can trigger CI that runs agent-written code with repository secrets and runner access. The gateway's write credential omits GitHub's `workflows` permission, so agent pushes cannot change workflow definitions, but existing workflows still run. Each destination project must keep privileged secrets, deployment credentials, and self-hosted runners away from workflows triggered by unreviewed branches, or explicitly accept that exposure. Validating CI configuration is outside scope.
+v0 assumes the GitHub Free tier, where private repositories have no rulesets or branch protection, so the gateway alone enforces push scope. Provider-side push rules wait until evidence shows the gateway is not enough.
 
-Published history is append-only. Review corrections are follow-up or revert commits; amend, rebase of published work, hard-reset removal, force push, and administrative bypass are outside the supported path.
+The branch prefix limits what is published, not what runs. A push to `ai/**` can trigger CI that runs agent-written code with repository secrets and runners. The gateway credential lacks GitHub's `workflows` permission, so agent pushes cannot change workflow files, but existing workflows still run. Each project must keep privileged secrets, deployment credentials, and self-hosted runners away from workflows that unreviewed branches trigger, or accept that exposure. Checking CI configuration is out of scope.
 
-The `gh` wrapper injects a fresh read token into every invocation; `git push`, `gh pr create`, `gh pr edit`, and `gh pr comment` are the only calls routed to the host. Each wrapped call has one of three deterministic results: run a permitted read, submit a supported host action, or refuse with a hint naming the supported path. The wrapper always states whether the original action occurred. Native hooks may give the same guidance earlier, but neither hooks nor wrappers are enforcement: a bypassed wrapper meets a read-only token. Host-action refusals are audit evidence; attempted commands are visible through hook telemetry.
+Published history is append-only. Review fixes are new or revert commits; amending or rebasing published work, hard resets, force pushes, and admin bypass are unsupported.
 
-### 3. Durable evidence and telemetry
+The `gh` wrapper adds a fresh read token to every call. Only `git push`, `gh pr create`, `gh pr edit`, and `gh pr comment` go to the host. Every wrapped call either runs a permitted read, submits a supported host action, or refuses with a hint naming the supported path, and the wrapper always says whether the original action happened. Hooks may give the same guidance earlier, but neither hooks nor wrappers enforce anything: a bypassed wrapper meets a read-only token. Refused host actions are audit evidence, and attempted commands show up in hook telemetry.
 
-Evidence has two classes with different guarantees.
+### 3. Evidence and telemetry
 
-Audit evidence covers credential issuance, policy decisions, refusals, and host actions. The broker appends it to the run's audit file and fsyncs before releasing a credential or performing an action; if the write fails, the action fails.
+Evidence comes in two kinds with different guarantees.
 
-Telemetry covers native Claude and Codex OpenTelemetry signals and hook events. Native exporters do not wait for acknowledgement, so this class is best-effort; loss the run socket observes, including any record it cannot store, is counted per run and shown by `ai logs`, and pruning is recorded, so nothing is silently discarded. The CLIs export logs and spans every second and metrics every 10 seconds, so a killed container loses only what it produced in its last export interval.
+**Audit** covers credential issuance, policy decisions, refusals, and host actions. The broker appends it to the run's audit file and fsyncs before releasing a credential or acting; if the write fails, the action fails. An audit write failure stops the broker's audit logger, and the broker refuses further credentials and host actions until storage is fixed and the broker restarts.
 
-Telemetry collection and telemetry use are separate layers with separate responsibilities.
+**Telemetry** covers the CLIs' OpenTelemetry signals, hook events, and wire capture. It is best-effort, because native exporters do not wait for acknowledgement. Anything the run socket sees but cannot store is counted per run and shown by `ai logs`, and pruning is recorded, so nothing is dropped silently. The CLIs export logs and spans every second and metrics every 10 seconds, so a killed container loses at most its last interval.
 
-- Collection captures everything each native CLI can emit, as raw as the CLI provides it, and adds a deterministic `ai.*` correlation context stamped by the host. It never filters, redacts, samples, or reshapes on write. That content already passes between the environment and the model provider, so recording it locally adds no new exposure. Collection is responsible for completeness, correct correlation, owner-only local storage, and its storage budget.
-- Use is where content risk is decided. Each consumer, such as Phoenix, `ai logs`, or a later meta-analyser, filters or redacts on read according to its own risk. A consumer that sends evidence to an AI model or off the host applies its own read-side filter; a local-only analyser may read everything. Stored evidence is never rewritten to suit a consumer, so stricter or more permissive consumers can be added later without recollecting.
+Collecting telemetry and using it are kept apart:
 
-`ai up` therefore turns on every content switch each CLI offers, including prompts, responses, and tool input and output. Claude Code's inline raw API bodies stay off because the CLI cuts each body at about 60 KB and keeps only the oldest messages; wire capture stores those bodies whole for both CLIs. The switches, exporters, and endpoints are pinned in managed settings baked into the image, which override the agent-writable user settings, the repository's settings, the process environment, and command-line overrides, so the agent cannot turn collection off or divert it, even by starting a CLI itself. AI Crew's own hook adapters record native hook payloads as received, with the same correlation context. Every v0 destination is local: the evidence directory is owner-only and Phoenix listens only on localhost.
+- **Collection** stores everything each CLI can emit, as raw as the CLI provides it, plus run context stamped by the host. It never filters, redacts, samples, or reshapes. This content already passes between the container and the model provider, so storing it locally adds no new exposure.
+- **Use** is where content risk is decided. Each reader, such as Phoenix, `ai logs`, or a later analyser, filters on read according to its own risk; one that sends evidence off the host or to a model filters first. Stored evidence is never rewritten for a reader, so new readers can be added without collecting again.
 
-Collection is mandatory, and evidence lives in one per-user root shared by all projects, so cross-project history is always available. The initial telemetry budget is 50 GiB overall, covering native telemetry and wire capture, with no separate per-run cap. `ai up` enforces it before each run by deleting the oldest inactive runs' telemetry files and recording each deletion in the evidence root, and refuses to start a run when active runs alone exceed it; audit and run lifecycle files are never pruned automatically. `ai up` refuses to start a run when the evidence volume has less than 1 GiB free. An audit write failure latches the broker's audit logger, and the broker refuses further credentials and host actions until storage is fixed and the broker restarts. A telemetry write failure loses telemetry without stopping the agent, and the run's failure counters are shown by `ai logs`.
+`ai up` therefore turns on every content switch each CLI offers, including prompts, responses, and tool input and output. Claude Code's inline raw API bodies stay off, because the CLI cuts each body at about 60 KB and keeps only the oldest messages; wire capture stores whole bodies for both CLIs. The switches, exporters, and endpoints are pinned in managed settings baked into the image. Managed settings override user settings, repository settings, the environment, and command-line flags, so the agent cannot turn collection off or redirect it, even by starting a CLI itself. AI Crew's hook adapters record hook payloads as received, with the same run context. Everything stays local: the evidence directory is owner-only, and Phoenix listens only on localhost.
 
-Each run has one directory:
+Collection is mandatory. Evidence lives in one per-user root shared by all projects, so history across projects is always available. Telemetry and wire capture share one 50 GiB budget with no per-run cap. Before each run, `ai up` deletes the oldest finished runs' telemetry and wire capture and records each deletion; it refuses to start when active runs alone exceed the budget, or when the evidence volume has less than 1 GiB free. Audit and lifecycle files are never pruned automatically. A telemetry write failure loses telemetry but never stops the agent.
+
+Layout:
 
 ```text
-pruning.jsonl   telemetry deletions made by the budget, recorded before each deletion
+pruning.jsonl   one record per budget deletion, written after the data is set aside and before it is removed
 runs/<run-id>/
   audit.jsonl   broker decisions and host actions, fsynced before release
-  otel.jsonl    OTLP JSON with the stamped context, appended by the run socket before it acknowledges each request
-  wire/         exact model requests and responses, each distinct chunk stored once per recorder; optional and pruned with telemetry
-  run.jsonl     container lifecycle, attach events, image, configuration, egress mode, run-socket telemetry counters
+  otel.jsonl    OpenTelemetry JSON with the run context, appended before each request is acknowledged
+  wire/         exact model requests and responses, with each repeated chunk stored once per recorder; pruned with telemetry
+  run.jsonl     container lifecycle, attach events, image, configuration, egress mode, telemetry and capture counters
 ```
 
-Correlation happens on arrival. Each CLI exports OTLP to container loopback, which reaches the host only through the run socket. The host side of the run socket stamps the `ai.*` context on every request: run ID, task label, agent and its pinned version, project, repository, branch, image digest, and egress mode. The run socket writes that context onto each record's resource, replacing any value the container supplied for those attributes, and appends the record to the run's `otel.jsonl` before acknowledging the request. A process in the container therefore cannot attribute records to another run, every acknowledged record is stored, every refused or unstorable one is counted, and no later join is needed. Hook adapters receive the same context through their environment. Telemetry is stored without reshaping; mapping to a common session, turn, model, and tool shape happens at read or analysis time, so vendor schema changes never corrupt stored evidence. Mapping never invents values: an attribute a CLI did not emit stays absent rather than zero, and read-side filters are checked against stored records rather than against the names a configuration claims to cover.
+Each CLI exports to container loopback, which reaches the host only through the run socket. The host side stamps the `ai.*` context on every request: run ID, task label, agent and pinned version, project, repository, branch, image digest, and egress mode. It writes that context onto each record, replacing any value the container supplied, and appends the record before acknowledging. A process in the container therefore cannot attribute records to another run, every acknowledged record is stored, and every refused or unstorable one is counted. Records are stored as received; mapping to sessions, turns, models, and tools happens when reading, so vendor schema changes never damage stored evidence. Mapping never invents values: a value a CLI did not emit stays absent rather than zero. Read-side filters are tested against stored records, not against the field names a setting claims to cover.
 
-Native session transcripts stay in the agent-home volumes and are referenced by session ID.
+Native session transcripts stay in the home volumes and are referenced by session ID.
 
-An OTel Collector fed from the run socket fans the stored stream out to Phoenix, the v0 view. The Collector is not on the evidence path: its file exporter acknowledges buffered writes, truncates files it reopens, and keeps pruned files open, so it cannot provide the storage guarantees above. Phoenix is rebuildable and not the source of truth; a run remains inspectable through `ai logs` when Phoenix or the network is unavailable.
+An OpenTelemetry Collector fed from the run socket forwards stored telemetry to Phoenix, the v0 view. The Collector is not on the evidence path: its file exporter acknowledges before writing, truncates files it reopens, and keeps pruned files open, so it cannot give the guarantees above. Phoenix can be rebuilt and is not the record; `ai logs` still works when Phoenix or the network is down. If Phoenix needs spans a CLI does not emit, the conversion lives in Collector configuration where possible, in Go only when necessary, and only on the way to Phoenix.
 
-The native telemetry spike in `docs/spikes/native-telemetry.md` records which signals each pinned CLI emits, which settings layers can override telemetry configuration, and why the run socket rather than the CLI carries the correlation context. If Phoenix needs spans that a CLI does not emit, the conversion lives in Collector configuration where possible and in Go only when necessary, and it is applied on the way to Phoenix, never to stored evidence.
-
-The agent CLIs already expose the extension points required for this boundary: Codex provides hooks and OTel configuration, while Claude Code provides hooks and detailed OTel monitoring. These are integration contracts, not functionality for this repository to recreate.
+`docs/spikes/native-telemetry.md` records what each pinned CLI emits, which settings can override telemetry, and why the run socket rather than the CLI adds the run context.
 
 ## Accepted v0 risks
 
 - Project content can leave the container through open egress.
 - While a run is live, a compromised agent can spend subscription quota through the model proxy.
-- A compromised agent can use its read-only GitHub token and AWS read session for their lifetime.
-- A vendor change to subscription authentication can stop a CLI until the proxy is updated; pinned versions bound this to upgrades.
-- CI triggered by `ai/**` pushes runs agent-written code with whatever authority the destination project's workflows grant.
-- Telemetry can be lost before it reaches the host; loss the run socket observes is counted, not prevented.
-- Telemetry and wire capture hold the full content exchanged with model providers, including command input and output and any secrets they carry. They stay on the owner-only local disk alongside the native transcripts; consumers that send them elsewhere filter on read.
+- A compromised agent can use its read-only GitHub token and AWS read session until they expire.
+- A vendor change to subscription login can stop a CLI until the proxy is updated; pinned versions limit this to upgrades.
+- CI triggered by `ai/**` pushes runs agent-written code with whatever authority the project's workflows grant.
+- Telemetry can be lost before it reaches the host; loss the run socket sees is counted, not prevented.
+- Telemetry and wire capture hold everything exchanged with model providers, including command output and any secrets in it. It stays on the owner-only local disk next to the native transcripts, and readers that send it elsewhere filter first.
 
 ## Alternatives considered
 
-| Decision | Chosen | Alternatives and why not now |
+| Decision | Chosen | Why not the alternatives |
 |---|---|---|
-| Run identity | Container lifetime | Per launch splits one task's agents across runs. Per task label is not unique and spans replaced containers. |
-| Broker authorization | One host daemon, one socket per container, authority from the socket | A shared socket with a bearer token puts a reusable secret in the container. A per-run broker process has no supervisor for detached containers. Peer credentials cannot distinguish rootless containers. |
-| Model logins | Host custody with placeholder credentials and a run-socket model proxy | Real tokens in agent-home volumes expose durable account credentials and account standing to any compromised agent. Injecting a scoped token as an environment variable still places a long-lived token in the container. Per-project volumes add logins without reducing exposure. API-key billing is out of scope. |
-| Egress | Open in v0, allowlisted proxy in v0.5 | Restricting from day one blocks dependency installs before the allowlist is learned from evidence. A logging-only proxy is incomplete because tools can ignore proxy settings. |
-| GitHub writes | Host gateway only | Rulesets are unavailable for private repositories on the Free tier and are deferred until proven needed. A write token in the container would also permit arbitrary pull-request and comment writes. |
-| Host Git publication | Bundle imported into a host-owned bare repository | Hardened Git on the mounted checkout cannot neutralize agent-written repository configuration or object indirection. A broker `git receive-pack` endpoint works but exposes a larger protocol surface. |
-| Telemetry filtering | None on write; collection is complete and each consumer filters on read | Turning content off at the source or filtering in the Collector discards evidence that a later local-only analyser could use and ties stored evidence to one consumer's risk. Reusing the legacy Go relay adds a second ingest path; the run socket already terminates OTLP, so it stores records itself and the Collector keeps the configuration-only fan-out to views. |
-| Telemetry storage | The run socket appends stamped OTLP JSON before acknowledging | The pinned Collector file exporter acknowledges buffered writes and ignores flush errors, truncates a file it reopens unless append is set, cannot combine append with unbuffered writes, and keeps pruned files open, so acknowledged records could disappear. |
-| Full request and response bodies | Optional wire capture around the model proxy, stored as deduplicated chunks | Claude's inline bodies keep only the oldest messages and lose the system prompt, tools, and cache markers. Claude's `file:` mode is exact but holds about 7 GiB per three weeks of one operator's use, is writable by the agent, and has no Codex equivalent. Native transcripts use an undocumented format, and exact requests could not be rebuilt from them. |
-| Views | Phoenix in v0, Langfuse in v0.5 | Both in v0 adds a six-service Langfuse deployment to `ai up` and a second span mapping before the first is stable. |
+| Run identity | Container lifetime | Per launch splits one task's agents across runs. A task label is not unique and spans replaced containers. |
+| Broker authorization | One host daemon, one socket per container, authority from the socket | A shared socket with a bearer token puts a reusable secret in the container. A broker per run has no supervisor for detached containers. The caller's user ID cannot tell rootless containers apart. |
+| Model logins | Host custody, placeholders, and a model proxy | Real tokens in home volumes expose the account to any compromised agent. A scoped token in an environment variable still puts a long-lived token in the container. Per-project volumes add logins without reducing exposure. API-key billing is out of scope. |
+| Egress | Open in v0, allowlisting proxy in v0.5 | Restricting from day one blocks dependency installs before the allowlist is learned. A logging-only proxy misses tools that ignore proxy settings. |
+| GitHub writes | Host gateway only | Free-tier private repositories have no rulesets. A write token in the container would also allow arbitrary pull-request and comment writes. |
+| Host Git publication | Bundle imported into a host-owned bare repository | Hardened Git on the mounted checkout cannot neutralize agent-written repository settings or object redirection. A broker `git receive-pack` endpoint works but exposes much more protocol. |
+| Telemetry filtering | None when storing; each reader filters | Filtering at the source or in the Collector throws away evidence a local analyser could use and ties storage to one reader's risk. |
+| Telemetry storage | The run socket appends before acknowledging | The Collector's file exporter can lose acknowledged records: it acknowledges buffered writes, ignores flush errors, and truncates files it reopens. |
+| Full request and response bodies | Wire capture around the proxy, with repeated chunks stored once | Claude's inline bodies keep only the oldest messages. Claude's `file:` mode is exact but uses about 7 GiB per three weeks, is writable by the agent, and has no Codex equivalent. Exact requests could not be rebuilt from native transcripts. |
+| Views | Phoenix in v0, Langfuse in v0.5 | Both in v0 adds a six-service Langfuse deployment and a second span mapping before the first is stable. |
 
-## v0.5
+## After v0
 
-v0.5 follows once v0 passes its proofs and adds only what v0 evidence shows is missing:
+### v0.5
 
-- Langfuse as a second Collector destination, after the span mapping is stable against Phoenix.
-- A SQLite index rebuilt from run directories, for search and correlation across runs.
-- Restricted egress: an internal Podman network whose only route out is a host proxy with a profile allowlist and a per-run destination log.
-- Wrapper rewrites and project-declared safe alternatives, as explicit argv arrays in host policy, if refusal evidence shows agents repeatedly need them.
+v0.5 starts after v0 is accepted and adds only what v0 evidence shows is missing:
 
-## v0 exclusions
+- Langfuse as a second view, once the span mapping is stable against Phoenix.
+- A SQLite index rebuilt from run directories, for searching across runs.
+- Restricted egress: a Podman network whose only way out is a host proxy with an allowlist and a per-run destination log.
+- Wrapper rewrites and project-declared safe alternatives, as explicit argument lists in host policy, if refusal evidence shows agents keep needing them.
 
-The following are intentionally not part of the first foundation:
+### Not in v0
 
-- Langfuse, the SQLite index, restricted egress, and wrapper rewrites, which are v0.5.
-- Goal or specification workflow.
+- Everything listed for v0.5.
+- Goal or specification workflows.
 - Cross-model or adversarial review orchestration.
-- Scheduler, rate-limit recovery, or unattended continuation.
+- Scheduling, rate-limit recovery, or unattended continuation.
 - Mobile approvals or Telegram integration.
-- Meta-optimizer, retrospectives, findings experiments, or automatic skill updates.
-- AWS write operations.
-- Provider-side push rules such as GitHub rulesets or branch protection.
-- Hard token or cost budgets; legacy enforcement is not extracted into greenfield v0 and is reconsidered only after limit-reset continuation is proven, if it remains a slim broker-side mechanism.
-- Per-agent identity.
-- Gemini support.
-- Private checkout and apply workflow.
-- Worktree policy or other prescribed development methodology.
-- Devcontainer overlay generation, Docker compatibility, or general environment orchestration.
-- Generic provider, plugin, or policy frameworks without a proven second implementation.
+- Automatic analysis, retrospectives, or automatic skill updates.
+- AWS writes.
+- GitHub rulesets or branch protection.
+- Hard token or cost budgets. The legacy mechanism is not carried over; it is reconsidered only after continuing past a limit reset works, and only if it stays a small broker-side check.
+- Per-agent identities.
+- Gemini.
+- A private checkout and apply step.
+- Worktree policy or any prescribed development method.
+- Devcontainer generation, Docker support, or general environment orchestration.
+- Generic provider, plugin, or policy frameworks without a second real implementation.
 
-Evidence uses an open `ai.*` attribute namespace, so later layers add attributes such as goal, skill, or review identifiers without a schema redesign.
+Evidence attributes use the open `ai.*` namespace, so later layers can add goal, skill, or review identifiers without redesigning storage.
 
-## Provisioned v1 direction
+### Later layers
 
-These layers are built on measured usage and remain outside the broker and native agent loops. Each starts only when run evidence shows its trigger.
+Each starts only when run evidence shows its trigger, and none widens the container's access or replaces a native agent loop.
 
-1. A small shared source of skills and project guidance synchronized into native Claude and Codex extension points, including lightweight goal shaping, project setup, quality checks, and review procedures. Trigger: the same guidance is maintained separately for each CLI.
-2. Lightweight iterative goals based on a short JTBD statement, explicit constraints, the next testable slice, and recorded goal pulses rather than an exhaustive initial specification. Trigger: runs abandoned or redirected because the goal was unclear.
-3. Cross-agent orchestration that can assign a primary agent and use another as reviewer, advisor, or rate-limit fallback while keeping the task and evidence continuous. Trigger: measured rate-limit stalls or repeated manual cross-agent review.
-4. Review depth selected by risk and prior attempts, with a hard stop after three unsuccessful review rounds. At that point an advanced model performs an architecture-level meta-review and sends the human a concise informational report; another rejected round or an inconclusive meta-review stops autonomous work and requests a human decision. Trigger: runs with repeated review rounds.
-5. Shared limit recovery, cancellable scheduling, and concise remote human decisions that interrupt only for blocked or critical choices. Trigger: human wait time dominates run duration.
-6. A meta-optimizer that combines deterministic aggregation and anomaly detection with selective AI diagnosis and human-approved skill, rule, and routing experiments. Trigger: deterministic aggregation shows recurring failure patterns across runs.
+1. One shared source of skills and project guidance, synced into both CLIs. Trigger: the same guidance is maintained twice.
+2. Short goals: one sentence on the job to be done, constraints, the next testable step, and recorded check-ins instead of a full specification. Trigger: runs abandoned or redirected because the goal was unclear.
+3. One agent as primary and another as reviewer, advisor, or rate-limit fallback, in the same task and evidence. Trigger: measured rate-limit stalls or repeated manual cross-agent review.
+4. Review depth set by risk, stopping after three failed review rounds for an architecture-level review by a stronger model and a short report to the human; another failure stops work for a human decision. Trigger: runs with repeated review rounds.
+5. Recovery from usage limits, cancellable scheduling, and short remote decisions that interrupt only when blocked or critical. Trigger: human wait time dominates run time.
+6. Analysis across runs that finds recurring failures and proposes human-approved changes to skills, rules, and routing. Trigger: the same failure patterns recur across runs.
 
-These layers consume the foundation; they do not expand the authority of the container or replace native agent loops.
+## How v0 is built
 
-## Implementation strategy
+v0 is new code in this repository. Everything outside `internal/product` and `cmd/ai` is frozen, including `.devcontainer`, `cmd/ai-agent`, and packages added after the pivot such as `internal/modelproxy`, `internal/evidence`, `internal/runtelemetry`, `internal/phoenix`, and `internal/platform`. `scripts/check-legacy-freeze.sh` rejects changes to the frozen tree, and the dependency check rejects imports from it. Proven mechanisms are copied into `internal/product` one at a time after review, with their focused tests:
 
-The v0 implementation starts greenfield inside this repository. The current implementation is frozen as a source of tested primitives and security lessons, not refactored into the new shape.
-
-The implementation outside `internal/product` and `cmd/ai` is frozen: `.devcontainer`, `cmd/ai-agent`, and every other `internal` package, including packages added after the pivot such as `internal/modelproxy`, `internal/evidence`, `internal/runtelemetry`, `internal/phoenix`, and `internal/platform`. `scripts/check-legacy-freeze.sh` rejects any change to the frozen tree in local verification and CI, and the dependency check rejects any greenfield import from it. Proven mechanisms are extracted step by step into `internal/product` after focused review, together with their focused tests, rather than rebuilt or called in place:
-
-- Git hardening: the hardened runner and environment in `internal/runtime/workspace/git.go` and the metadata-indirection checks in `internal/runtime/workspace/workspace.go`, with `TestCheckpointAndApplyIgnoreAgentControlledGitConfiguration`, `TestApplyDoesNotRunSourceHooks`, and `TestCheckpointRejectsGitMetadataEscapesBeforeGitRuns`.
-- Durable audit: `FileAuditLogger` in `internal/broker/core/fileaudit.go` and `internal/platform/securefile`, with the persist-before-return, failure-latching, and unsafe-target tests.
+- Git hardening: the hardened runner in `internal/runtime/workspace/git.go` and the checks in `internal/runtime/workspace/workspace.go`, with `TestCheckpointAndApplyIgnoreAgentControlledGitConfiguration`, `TestApplyDoesNotRunSourceHooks`, and `TestCheckpointRejectsGitMetadataEscapesBeforeGitRuns`.
+- Durable audit: `FileAuditLogger` in `internal/broker/core/fileaudit.go`, with its persist-before-return, failure-latching, and unsafe-target tests.
 - GitHub App signing and permission-subset logic in `internal/providers/github`.
-- The post-pivot v0 mechanisms: the model proxy in `internal/modelproxy`, the native telemetry receiver in `internal/runtelemetry` with its evidence root in `internal/evidence`, and the Phoenix view in `internal/phoenix`, with their focused and compatibility tests.
-- Shared-guidance installation in `internal/app/agentdefaults`, with its tests, held for the v1 shared-guidance layer rather than v0.
+- The model proxy in `internal/modelproxy`, with its compatibility tests.
+- The Phoenix view in `internal/phoenix`. The telemetry receiver and evidence root are copied in by #125.
+- Shared-guidance installation in `internal/app/agentdefaults`, kept for the shared-guidance layer rather than v0.
 
-The intended v0 is approximately 5,500 production Go lines across a small set of product packages, plus Containerfile and OTel Collector configuration. This is a design constraint, not a quota: exceeding it requires a concrete security or operability justification.
+v0 should be about 5,500 lines of production Go, plus Containerfile and Collector configuration. Going over needs a concrete security or operability reason.
 
-Work merges on hermetic evidence (see Proof of alignment). Live checks are batched into one acceptance run instead of gating each change, and the implementing agent interrupts the human only for decisions: exceeding the line ceiling, vendor terms, creating provider accounts or credentials, and changes to a proof.
+Changes merge on hermetic evidence (see below). Live checks are batched into one acceptance run instead of gating each change. The implementing agent interrupts the human only for decisions: going over the line budget, vendor terms, creating provider accounts or credentials, and changing a proof.
 
-Once the model proxy for both CLIs and telemetry have been extracted, legacy code and obsolete active documentation are removed in normal append-only commits, and mechanisms still to be extracted are taken from history. Repository history remains the archive; no history is rewritten.
+Once the model proxy for both CLIs and telemetry have been copied in, legacy code and outdated documents are deleted in normal commits; anything still to be copied is taken from history. History is never rewritten.
 
-## Proof of alignment
+## What v0 must prove
 
-Each proof below is tagged by what can demonstrate it.
+Each proof is tagged by what can demonstrate it:
 
 - **Hermetic** proofs run on every change in CI with no human: the genuine pinned CLIs in rootless Podman, scripted model servers, real Git, and the real filesystem. v0 is **built** when every hermetic proof passes.
-- **Live** proofs need the real provider: the operator's subscriptions, a sandbox repository with its own GitHub App, and a sandbox AWS role. They run as one `make v0-acceptance` command, first once the model path works through a thin `ai up`, then when v0 is built, and again on every pinned CLI bump. Without credentials it reports each live proof as not run, never as passed. v0 is **accepted** when every live proof has passed once on the built tool.
+- **Live** proofs need real providers: the operator's subscriptions, a sandbox repository with its own GitHub App, and a sandbox AWS role. They run as one `make v0-acceptance` command: first as soon as the model path works through a thin `ai up`, then when v0 is built, and again on every pinned CLI bump. Without credentials it reports each live proof as not run, never as passed. v0 is **accepted** when every live proof has passed once on the built tool.
 
-The v0 foundation is complete only when it is both built and accepted, for every supported agent:
+v0 is done when it is built and accepted for every supported agent:
 
-- [hermetic] A new project can start each supported agent through one documented path, and `ai up` refuses an unsupported agent.
-- [hermetic] The container cannot access host GitHub or AWS durable credentials, the operator home, host agent login state, or unrelated repositories.
-- [hermetic] A request on one run's socket cannot obtain credentials or act for another repository, branch prefix, or AWS role.
-- [hermetic] The container holds no real model-provider credential.
-- [live] A placeholder copied out of the container cannot reach the provider, and host-side refresh keeps each supported agent working.
-- [hermetic] Supported agents reach their models only through the model proxy, and model access stops when the broker is unavailable.
-- [live] A CLI upgrade is adopted only after the model-proxy compatibility check passes.
-- [live] GitHub reads work, direct writes fail at the provider, and the host gateway performs only recorded append-only writes within the run's branch prefix.
+- [hermetic] A new project starts each supported agent through one documented path, and `ai up` refuses an unsupported agent.
+- [hermetic] The container cannot reach host GitHub or AWS credentials, the operator's home, host login state, or other repositories.
+- [hermetic] A request on one run's socket cannot get credentials or act for another repository, branch prefix, or AWS role.
+- [hermetic] The container holds no real model credential.
+- [live] A placeholder copied out of the container cannot reach the provider, and host-side refresh keeps each supported agent working without forged tokens.
+- [hermetic] Agents reach their models only through the model proxy, and model access stops when the broker is down.
+- [live] A CLI version bump is adopted only after the model-proxy check passes.
+- [live] GitHub reads work, direct writes fail at GitHub, and the gateway performs only recorded append-only writes under the run's branch prefix.
 - [hermetic] A permitted push runs no planted hook or configured program on the host, sends no credential to a redirected URL, and carries no object from a host path outside the run.
-- [live] The gateway write credential lacks workflow permission, and a push that changes workflow definitions is rejected.
-- [live] AWS access uses the configured role, short lifetime, run source identity, and provider-enforced maximum permissions.
-- [live] Bypassing a wrapper or helper cannot increase provider authority.
+- [live] The gateway credential lacks workflow permission, and a push that changes workflow files is rejected.
+- [live] AWS access uses the configured role, a short lifetime, the run ID as source identity, and provider-enforced maximum permissions.
+- [live] Bypassing a wrapper or helper cannot increase provider access.
 - [hermetic] Audit evidence is durable before any credential or host action is released, and an audit write failure blocks the action.
-- [hermetic] Native telemetry, broker audit, and container lifecycle for a run carry the same run ID and land in one run directory.
-- [hermetic] Each supported agent runs with every content switch on and pinned against agent and repository overrides, every stored record carries the host-stamped `ai.*` context, and Phoenix is reachable only from localhost.
-- [hermetic] Telemetry the run socket refuses or cannot store is counted per run and visible in `ai logs`.
-- [hermetic] Wire capture stores what the container sent and received byte for byte, stores no credential, never delays or changes model traffic, reports every lost or cut exchange in `ai logs`, and stores nothing while off.
-- [live] Wire capture of real provider traffic carries the headers needed to join each exchange to its native telemetry record.
-- [hermetic] The overall telemetry budget, recorded pruning, the free-space floor, and audit write failure follow the stated policy deterministically.
-- [hermetic] A run remains inspectable locally when Phoenix or the network is unavailable and appears in Phoenix when it is available.
+- [hermetic] Telemetry, audit, and container lifecycle for a run carry the same run ID and land in one run directory.
+- [hermetic] Each agent runs with every content switch on and pinned against agent and repository overrides, every stored record carries the host-stamped `ai.*` context, and Phoenix is reachable only from localhost.
+- [hermetic] Telemetry the run socket refuses or cannot store is counted per run and shown by `ai logs`.
+- [hermetic] Wire capture stores traffic byte for byte, stores no credential, never delays or changes model traffic, reports every lost or cut exchange in `ai logs`, and stores nothing while off.
+- [live] Captured real provider traffic carries the headers needed to match each exchange to its telemetry record.
+- [hermetic] The telemetry budget, recorded pruning, the free-space floor, and audit write failure behave exactly as stated.
+- [hermetic] A run stays readable locally when Phoenix or the network is down, and appears in Phoenix when it is up.
 - [hermetic] Each run records its egress mode.
-- [hermetic] Container replacement preserves only the agent-home volumes and declared caches, starts a new run with the same task label, and lets supported agents start without re-onboarding and resume prior sessions.
+- [hermetic] Container replacement keeps only the home volumes and declared caches, starts a new run with the same task label, and lets agents start without logging in again and resume earlier sessions.
 - [hermetic] A second task container on the same checkout is refused.
-- [hermetic] Supported agents remain native, upgradeable components rather than forked or reimplemented runtimes.
+- [hermetic] Agents stay native, upgradeable CLIs, not forked or reimplemented.
 
-Any proposed feature that does not strengthen these proofs or build directly on their evidence is outside the current product focus.
+A proposed feature that does not strengthen these proofs or build directly on their evidence is out of scope.
