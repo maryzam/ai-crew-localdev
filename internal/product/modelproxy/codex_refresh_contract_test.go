@@ -41,7 +41,7 @@ func fixtureDir() string {
 
 func runRefreshFixture() int {
 	home, dir := os.Getenv("CODEX_HOME"), fixtureDir()
-	if home == "" || home != os.Getenv("HOME") || dir == "" {
+	if home == "" || home != os.Getenv("HOME") || dir == "" || !slices.Contains(os.Args, `cli_auth_credentials_store="file"`) {
 		return 2
 	}
 	config, err := os.ReadFile(filepath.Join(dir, "fixture.json"))
@@ -161,7 +161,7 @@ func (l *fileLogin) RefreshBinary() (string, string, error) {
 	return l.binary, l.hash, nil
 }
 
-func (l *fileLogin) Refresh(rotate func(string) ([]byte, error)) error {
+func (l *fileLogin) Refresh(rotate func(string) error) error {
 	if l.busy {
 		return errors.New("login in progress")
 	}
@@ -177,7 +177,10 @@ func (l *fileLogin) Refresh(rotate func(string) ([]byte, error)) error {
 	if err := securefile.WriteOwnerOnly(filepath.Join(home, "auth.json"), base); err != nil {
 		return err
 	}
-	next, err := rotate(home)
+	if err := rotate(home); err != nil {
+		return err
+	}
+	next, err := securefile.ReadOwnerOnly(filepath.Join(home, "auth.json"), codexAuthLimit)
 	if err != nil {
 		return err
 	}

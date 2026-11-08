@@ -26,13 +26,13 @@ func TestHostRefreshPublishesNewGenerationThroughCustody(t *testing.T) {
 	if err := os.Mkdir(stale, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	refreshed := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"rotated"}}`)
-	err = host.Refresh(func(home string) ([]byte, error) {
+	refreshed := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"x.eyJleHAiOjQxMDI0NDQ4MDB9.y","refresh_token":"rotated","account_id":"account"}}`)
+	err = host.Refresh(func(home string) error {
 		staged, err := securefile.ReadOwnerOnly(filepath.Join(home, "auth.json"), 1<<20)
 		if err != nil || !bytes.Equal(staged, base) {
 			t.Errorf("staged login %q, %v", staged, err)
 		}
-		return refreshed, nil
+		return os.WriteFile(filepath.Join(home, "auth.json"), refreshed, 0o600)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestHostRefreshDefersDuringLoginWithoutRotating(t *testing.T) {
 	mustLogin(t, registry, "codex")
 	mustLogin(t, registry, "claude")
 	claude, _ := NewHostLogin(registry, "claude")
-	if err := claude.Refresh(func(string) ([]byte, error) { return nil, nil }); err == nil {
+	if err := claude.Refresh(func(string) error { return nil }); err == nil {
 		t.Fatal("a Claude login was refreshed on the host")
 	}
 	host, _ := NewHostLogin(registry, "codex")
@@ -77,7 +77,7 @@ func TestHostRefreshDefersDuringLoginWithoutRotating(t *testing.T) {
 	defer func() { _ = lock.Close() }()
 	before, _ := Current(registry, "codex")
 	rotated := false
-	err = host.Refresh(func(string) ([]byte, error) { rotated = true; return []byte(`{}`), nil })
+	err = host.Refresh(func(string) error { rotated = true; return nil })
 	if !errors.Is(err, ErrLoginBusy) || rotated {
 		t.Fatalf("refresh ran during a login: %v, rotated %t", err, rotated)
 	}
@@ -96,5 +96,21 @@ func TestHostLoadRefusesBytesThatDoNotMatchCustody(t *testing.T) {
 	host, _ := NewHostLogin(registry, "codex")
 	if _, err := host.Load(); err == nil {
 		t.Fatal("rewritten credential bytes were loaded")
+	}
+}
+
+func TestHostRefreshPublishesOnlyACheckedLogin(t *testing.T) {
+	podman := installFakePodman(t)
+	registry := pinnedRegistry(podman.refreshBinary)
+	before := mustLogin(t, registry, "codex")
+	host, _ := NewHostLogin(registry, "codex")
+	err := host.Refresh(func(home string) error {
+		return os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"auth_mode":"chatgpt","tokens":{}}`), 0o600)
+	})
+	if err == nil {
+		t.Fatal("an incomplete refreshed login was published")
+	}
+	if after, _ := Current(registry, "codex"); after != before {
+		t.Fatal("rejected refresh changed the published login")
 	}
 }

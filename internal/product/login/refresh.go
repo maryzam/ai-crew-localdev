@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	reasonRefresh  = "host_refresh"
-	refreshStaging = ".refresh-"
+	reasonRefresh       = "host_refresh"
+	decisionPruneFailed = "prune_failed"
+	refreshStaging      = ".refresh-"
 )
 
 var ErrLoginBusy = errors.New("a login is in progress; the host refresh was deferred")
@@ -92,7 +93,7 @@ func (h *HostLogin) Load() ([]byte, error) {
 	return bytes.Clone(data), nil
 }
 
-func (h *HostLogin) Refresh(rotate func(home string) ([]byte, error)) error {
+func (h *HostLogin) Refresh(rotate func(home string) error) error {
 	if h.agent.Refresh == nil {
 		return fmt.Errorf("%s logins are not refreshed on the host", h.agent.Name)
 	}
@@ -123,9 +124,12 @@ func (h *HostLogin) Refresh(rotate func(home string) ([]byte, error)) error {
 	if err := securefile.WriteOwnerOnly(filepath.Join(home, h.agent.CredentialFile), base); err != nil {
 		return fmt.Errorf("stage %s login for refresh: %w", h.agent.Name, err)
 	}
-	next, err := rotate(home)
-	if err != nil {
+	if err := rotate(home); err != nil {
 		return err
+	}
+	next, err := codexCredential(filepath.Join(home, h.agent.CredentialFile), h.agent.CredentialLimit, h.now())
+	if err != nil {
+		return fmt.Errorf("refreshed %s login is incomplete: %w", h.agent.Name, err)
 	}
 	journal, err := evidence.Open(h.paths.Evidence)
 	if err != nil {
@@ -133,7 +137,8 @@ func (h *HostLogin) Refresh(rotate func(home string) ([]byte, error)) error {
 	}
 	publication := custodyRecord{Agent: h.agent.Name, Decision: decisionPublished, Reason: reasonRefresh, BinaryHash: h.agent.Refresh.SHA256[h.arch]}
 	published, err := publishCredential(journal, h.agent, h.paths, next, publication, func(record *custodyRecord) { record.Time = h.now().UTC() }, h.arch)
-	if published.Generation != "" {
+	if published.Generation != "" && err != nil {
+		_ = journal.Append(custodyJournal, custodyRecord{Time: h.now().UTC(), Agent: h.agent.Name, Decision: decisionPruneFailed, Generation: published.Generation, Reason: err.Error()})
 		return nil
 	}
 	return err
@@ -150,6 +155,9 @@ func (h *HostLogin) latest() (custodyRecord, error) {
 func (h *HostLogin) readGeneration(record custodyRecord) ([]byte, error) {
 	if !generationName.MatchString(record.Generation) {
 		return nil, fmt.Errorf("published %s generation %q is invalid", h.agent.Name, record.Generation)
+	}
+	if err := securefile.RequireOwnerOnlyDir(filepath.Join(h.paths.AgentRoot, record.Generation)); err != nil {
+		return nil, fmt.Errorf("published %s generation: %w", h.agent.Name, err)
 	}
 	data, err := securefile.ReadOwnerOnly(filepath.Join(h.paths.AgentRoot, record.Generation, h.agent.CredentialFile), h.agent.CredentialLimit)
 	if err != nil {

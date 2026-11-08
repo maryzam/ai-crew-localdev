@@ -36,7 +36,7 @@ type refreshAttempt struct {
 type CodexLogin interface {
 	Load() ([]byte, error)
 	RefreshBinary() (path string, sha256 string, err error)
-	Refresh(rotate func(home string) ([]byte, error)) error
+	Refresh(rotate func(home string) error) error
 }
 
 type CodexAuthSource struct {
@@ -56,6 +56,7 @@ type CodexAuthSource struct {
 
 const (
 	codexAuthLimit       = 256 << 10
+	codexBinaryLimit     = 512 << 20
 	codexRefreshTimeout  = 20 * time.Second
 	codexRefreshInterval = time.Minute
 	codexRefreshWindow   = time.Hour
@@ -214,32 +215,32 @@ func (s *CodexAuthSource) runRefresh(parent context.Context, before codexAuthSta
 	defer cancel()
 	var nativeErr error
 	var rotated, changed bool
-	err := s.login.Refresh(func(home string) ([]byte, error) {
+	err := s.login.Refresh(func(home string) error {
 		binary, pin, err := s.pinnedBinary()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		path := filepath.Join(home, "auth.json")
 		base, err := readStagedAuth(path)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		nativeErr = s.refresh(ctx, home, binary, pin)
 		after, err := readStagedAuth(path)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		accessChanged := after.credential.accessToken != base.credential.accessToken
 		refreshChanged := after.refreshHash != base.refreshHash
 		changed = accessChanged || refreshChanged
 		rotated = accessChanged && refreshChanged && after.credential.accountID == base.credential.accountID && after.expires.After(s.now().Add(time.Minute))
 		if rotated {
-			return after.raw, nil
+			return nil
 		}
 		if nativeErr != nil && !changed {
-			return nil, nativeErr
+			return nativeErr
 		}
-		return nil, errors.New("native Codex refresh did not persist both tokens for the same account")
+		return errors.New("native Codex refresh did not persist both tokens for the same account")
 	})
 	s.mu.Lock()
 	if err != nil && changed {
@@ -414,7 +415,7 @@ func openPinnedBinary(path string, pin [sha256.Size]byte) (*os.File, error) {
 	}
 	file := os.NewFile(uintptr(fd), path)
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || info.Mode().Perm()&0o111 == 0 || info.Size() > 200<<20 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || info.Mode().Perm()&0o111 == 0 || info.Size() > codexBinaryLimit {
 		_ = file.Close()
 		return nil, errors.New("pinned Codex binary is unsafe")
 	}
