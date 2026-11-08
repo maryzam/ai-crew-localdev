@@ -5,20 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "app-server" {
+	if slices.Contains(os.Args[1:], "app-server") {
 		os.Exit(runRefreshFixture())
 	}
 	if len(os.Args) > 1 && os.Args[1] == "fixture-stdout-child" {
@@ -141,20 +143,51 @@ func testRefreshBinary(t *testing.T, dir string) (string, string) {
 }
 
 type fileLogin struct {
-	path      string
-	mu        sync.Mutex
-	published int
+	path       string
+	binary     string
+	hash       string
+	staging    string
+	busy       bool
+	publishErr error
+	mu         sync.Mutex
+	published  int
 }
 
 func (l *fileLogin) Load() ([]byte, error) {
 	return securefile.ReadOwnerOnly(l.path, codexAuthLimit)
 }
 
-func (l *fileLogin) Publish(data []byte) error {
+func (l *fileLogin) RefreshBinary() (string, string, error) {
+	return l.binary, l.hash, nil
+}
+
+func (l *fileLogin) Refresh(rotate func(string) ([]byte, error)) error {
+	if l.busy {
+		return errors.New("login in progress")
+	}
+	base, err := l.Load()
+	if err != nil {
+		return err
+	}
+	home, err := os.MkdirTemp(l.staging, ".refresh-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(home) }()
+	if err := securefile.WriteOwnerOnly(filepath.Join(home, "auth.json"), base); err != nil {
+		return err
+	}
+	next, err := rotate(home)
+	if err != nil {
+		return err
+	}
+	if l.publishErr != nil {
+		return l.publishErr
+	}
 	l.mu.Lock()
 	l.published++
 	l.mu.Unlock()
-	return securefile.WriteOwnerOnly(l.path, data)
+	return securefile.WriteOwnerOnly(l.path, next)
 }
 
 func (l *fileLogin) publications() int {
@@ -163,11 +196,16 @@ func (l *fileLogin) publications() int {
 	return l.published
 }
 
-func testCodexSource(t *testing.T, path string, recorder Recorder) (*CodexAuthSource, *fileLogin) {
+func newFileLogin(t *testing.T, path string) *fileLogin {
 	t.Helper()
 	binary, hash := testRefreshBinary(t, filepath.Dir(path))
-	login := &fileLogin{path: path}
-	source, err := NewCodexAuthSource(CodexRefreshConfig{Login: login, StagingRoot: t.TempDir(), Binary: binary, BinarySHA256: hash, Recorder: recorder})
+	return &fileLogin{path: path, binary: binary, hash: hash, staging: t.TempDir()}
+}
+
+func testCodexSource(t *testing.T, path string, recorder Recorder) (*CodexAuthSource, *fileLogin) {
+	t.Helper()
+	login := newFileLogin(t, path)
+	source, err := NewCodexAuthSource(login, recorder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,24 +516,56 @@ func TestCodexProactiveRefreshFailureKeepsValidLogin(t *testing.T) {
 	}
 }
 
-func TestCodexRefreshPublishesThroughCustodyAndLeavesNoStaging(t *testing.T) {
+func TestCodexRefreshPublishesThroughLoginAndLeavesNoStaging(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auth.json")
 	newAccess := testCodexJWT(time.Now().Add(time.Hour))
 	writeCodexAuth(t, path, testCodexJWT(time.Now().Add(time.Minute)), 0o600)
 	setRefreshFixture(t, path, "success", newAccess)
-	staging := t.TempDir()
-	binary, hash := testRefreshBinary(t, filepath.Dir(path))
-	login := &fileLogin{path: path}
-	source, err := NewCodexAuthSource(CodexRefreshConfig{Login: login, StagingRoot: staging, Binary: binary, BinarySHA256: hash, Recorder: newRecorder()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	source, login := testCodexSource(t, path, newRecorder())
 	credential, err := source.Resolve(context.Background())
 	if err != nil || credential.accessToken != newAccess || login.publications() != 1 {
-		t.Fatalf("refresh was not published through custody: %v", err)
+		t.Fatalf("refresh was not published through the login: %v", err)
 	}
-	if entries, err := os.ReadDir(staging); err != nil || len(entries) != 0 {
+	if entries, err := os.ReadDir(login.staging); err != nil || len(entries) != 0 {
 		t.Fatal("refresh staging outlived the refresh")
+	}
+}
+
+func TestCodexRefreshWaitsForLoginWithoutContactingProvider(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	access := testCodexJWT(time.Now().Add(4 * time.Minute))
+	writeCodexAuth(t, path, access, 0o600)
+	setRefreshFixture(t, path, "success", testCodexJWT(time.Now().Add(time.Hour)))
+	recorder := newRecorder()
+	source, login := testCodexSource(t, path, recorder)
+	login.busy = true
+	credential, err := source.Resolve(context.Background())
+	if err != nil || credential.accessToken != access || fixtureAttempts(t, path) != 0 {
+		t.Fatalf("busy login was not deferred with the valid token: %v", err)
+	}
+	source.Invalidate(access)
+	if _, err := source.Resolve(context.Background()); err == nil || fixtureAttempts(t, path) != 0 {
+		t.Fatal("rejected token was released or the provider was contacted during a login")
+	}
+}
+
+func TestCodexPublishFailureAfterRotationLatchesClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	writeCodexAuth(t, path, testCodexJWT(time.Now().Add(time.Minute)), 0o600)
+	setRefreshFixture(t, path, "success", testCodexJWT(time.Now().Add(time.Hour)))
+	recorder := newRecorder()
+	source, login := testCodexSource(t, path, recorder)
+	login.publishErr = errors.New("disk full")
+	for i := 0; i < 2; i++ {
+		if _, err := source.Resolve(context.Background()); err == nil {
+			t.Fatal("unpublished rotation released a credential")
+		}
+	}
+	if fixtureAttempts(t, path) != 1 {
+		t.Fatal("a rotation that could not be published was retried")
+	}
+	if events := recorder.waitAttempts(t, 2); events[1].Decision != RefreshFailed {
+		t.Fatalf("publication failure evidence %+v", decisions(events))
 	}
 }
 
@@ -503,22 +573,24 @@ func TestCodexPinRejectsChangedBinary(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auth.json")
 	access := testCodexJWT(time.Now().Add(time.Hour))
 	writeCodexAuth(t, path, access, 0o600)
-	binary, hash := testRefreshBinary(t, filepath.Dir(path))
-	login := &fileLogin{path: path}
-	if _, err := NewCodexAuthSource(CodexRefreshConfig{Login: login, StagingRoot: t.TempDir(), Binary: binary, Recorder: newRecorder()}); err == nil {
+	login := newFileLogin(t, path)
+	pin := login.hash
+	login.hash = ""
+	if _, err := NewCodexAuthSource(login, newRecorder()); err == nil {
 		t.Fatal("unpinned refresh binary was accepted")
 	}
-	source, err := NewCodexAuthSource(CodexRefreshConfig{Login: login, StagingRoot: t.TempDir(), Binary: binary, BinarySHA256: hash, Recorder: newRecorder()})
+	login.hash = pin
+	source, err := NewCodexAuthSource(login, newRecorder())
 	if err != nil {
 		t.Fatal(err)
 	}
 	setRefreshFixture(t, path, "success", testCodexJWT(time.Now().Add(2*time.Hour)))
-	data, err := os.ReadFile(binary)
+	data, err := os.ReadFile(login.binary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	data[len(data)-1] ^= 1
-	if err := os.WriteFile(binary, data, 0o700); err != nil {
+	if err := os.WriteFile(login.binary, data, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	source.Invalidate(access)

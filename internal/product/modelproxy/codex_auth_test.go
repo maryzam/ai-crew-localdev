@@ -81,7 +81,7 @@ func TestCodexRefreshBudgetStopsRepeatedProviderFailures(t *testing.T) {
 	now := time.Now()
 	source.now = func() time.Time { return now }
 	called := 0
-	source.refresh = func(context.Context, string) error {
+	source.refresh = func(context.Context, string, string, [sha256.Size]byte) error {
 		called++
 		return errors.New("provider unavailable")
 	}

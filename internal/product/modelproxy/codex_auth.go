@@ -35,24 +35,14 @@ type refreshAttempt struct {
 
 type CodexLogin interface {
 	Load() ([]byte, error)
-	Publish([]byte) error
-}
-
-type CodexRefreshConfig struct {
-	Login        CodexLogin
-	StagingRoot  string
-	Binary       string
-	BinarySHA256 string
-	Recorder     Recorder
+	RefreshBinary() (path string, sha256 string, err error)
+	Refresh(rotate func(home string) ([]byte, error)) error
 }
 
 type CodexAuthSource struct {
 	login          CodexLogin
-	stagingRoot    string
-	binary         string
-	binaryHash     [sha256.Size]byte
 	recorder       Recorder
-	refresh        func(context.Context, string) error
+	refresh        func(ctx context.Context, home, binary string, pin [sha256.Size]byte) error
 	refreshTimeout time.Duration
 	now            func() time.Time
 	mu             sync.Mutex
@@ -72,26 +62,37 @@ const (
 	codexRefreshLimit    = 3
 )
 
-func NewCodexAuthSource(cfg CodexRefreshConfig) (*CodexAuthSource, error) {
-	if cfg.Login == nil || cfg.Recorder == nil || !filepath.IsAbs(cfg.StagingRoot) || !filepath.IsAbs(cfg.Binary) {
-		return nil, errors.New("codex auth needs a host login, a private staging root, an absolute binary path, and an evidence recorder")
+func NewCodexAuthSource(login CodexLogin, recorder Recorder) (*CodexAuthSource, error) {
+	if login == nil || recorder == nil {
+		return nil, errors.New("codex auth needs a host login and an evidence recorder")
 	}
-	digest, err := hex.DecodeString(cfg.BinarySHA256)
-	if err != nil || len(digest) != sha256.Size {
-		return nil, errors.New("codex refresh needs a pinned binary SHA-256")
-	}
-	s := &CodexAuthSource{login: cfg.Login, stagingRoot: cfg.StagingRoot, binary: cfg.Binary, recorder: cfg.Recorder, now: time.Now, refreshTimeout: codexRefreshTimeout, invalidated: make(map[string]struct{})}
-	copy(s.binaryHash[:], digest)
+	s := &CodexAuthSource{login: login, recorder: recorder, now: time.Now, refreshTimeout: codexRefreshTimeout, invalidated: make(map[string]struct{}), refresh: refreshWithNativeCLI}
 	if _, err := s.load(); err != nil {
 		return nil, err
 	}
-	file, err := s.openPinnedBinary()
+	binary, pin, err := s.pinnedBinary()
 	if err != nil {
 		return nil, err
 	}
-	_ = file.Close()
-	s.refresh = s.refreshWithNativeCLI
-	return s, nil
+	file, err := openPinnedBinary(binary, pin)
+	if err != nil {
+		return nil, err
+	}
+	return s, file.Close()
+}
+
+func (s *CodexAuthSource) pinnedBinary() (string, [sha256.Size]byte, error) {
+	var pin [sha256.Size]byte
+	binary, hash, err := s.login.RefreshBinary()
+	if err != nil {
+		return "", pin, err
+	}
+	digest, err := hex.DecodeString(hash)
+	if err != nil || len(digest) != sha256.Size || !filepath.IsAbs(binary) {
+		return "", pin, errors.New("codex refresh needs an absolute pinned binary and its SHA-256")
+	}
+	copy(pin[:], digest)
+	return binary, pin, nil
 }
 
 func (s *CodexAuthSource) load() (codexAuthState, error) {
@@ -211,21 +212,37 @@ func (s *CodexAuthSource) runRefresh(parent context.Context, before codexAuthSta
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(parent, s.refreshTimeout)
 	defer cancel()
-	outcome := s.refreshInStaging(ctx, before)
-	nativeErr, after, readErr := outcome.nativeErr, outcome.after, outcome.readErr
-	err := nativeErr
-	accessChanged := readErr == nil && after.credential.accessToken != before.credential.accessToken
-	refreshChanged := readErr == nil && after.refreshHash != before.refreshHash
-	rotated := accessChanged && refreshChanged && after.credential.accountID == before.credential.accountID && after.expires.After(s.now().Add(time.Minute))
-	if rotated {
-		err = s.login.Publish(after.raw)
-	} else if readErr != nil {
-		err = readErr
-	} else if accessChanged || refreshChanged || err == nil {
-		err = errors.New("native Codex refresh did not persist both tokens for the same account")
-	}
+	var nativeErr error
+	var rotated, changed bool
+	err := s.login.Refresh(func(home string) ([]byte, error) {
+		binary, pin, err := s.pinnedBinary()
+		if err != nil {
+			return nil, err
+		}
+		path := filepath.Join(home, "auth.json")
+		base, err := readStagedAuth(path)
+		if err != nil {
+			return nil, err
+		}
+		nativeErr = s.refresh(ctx, home, binary, pin)
+		after, err := readStagedAuth(path)
+		if err != nil {
+			return nil, err
+		}
+		accessChanged := after.credential.accessToken != base.credential.accessToken
+		refreshChanged := after.refreshHash != base.refreshHash
+		changed = accessChanged || refreshChanged
+		rotated = accessChanged && refreshChanged && after.credential.accountID == base.credential.accountID && after.expires.After(s.now().Add(time.Minute))
+		if rotated {
+			return after.raw, nil
+		}
+		if nativeErr != nil && !changed {
+			return nil, nativeErr
+		}
+		return nil, errors.New("native Codex refresh did not persist both tokens for the same account")
+	})
 	s.mu.Lock()
-	if err != nil && (accessChanged || refreshChanged) {
+	if err != nil && changed {
 		s.unusable = true
 	}
 	decision := RefreshRotated
@@ -233,7 +250,7 @@ func (s *CodexAuthSource) runRefresh(parent context.Context, before codexAuthSta
 		decision = RefreshFailed
 	}
 	event := Event{Decision: decision, Method: "AUTH", Path: "codex", DurationMS: time.Since(started).Milliseconds()}
-	if rotated && nativeErr != nil {
+	if err == nil && rotated && nativeErr != nil {
 		event.Reason = "native refresh process stopped after token rotation"
 	}
 	if recordErr := s.record(event); recordErr != nil {
@@ -299,13 +316,13 @@ func codexJWTExpiry(token string) (time.Time, error) {
 	return time.Unix(claims.Expires, 0), nil
 }
 
-func (s *CodexAuthSource) refreshWithNativeCLI(ctx context.Context, home string) error {
-	binary, err := s.openPinnedBinary()
+func refreshWithNativeCLI(ctx context.Context, home, path string, pin [sha256.Size]byte) error {
+	binary, err := openPinnedBinary(path, pin)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = binary.Close() }()
-	cmd := exec.CommandContext(ctx, "/proc/self/fd/3", "app-server")
+	cmd := exec.CommandContext(ctx, "/proc/self/fd/3", "-c", `cli_auth_credentials_store="file"`, "app-server")
 	cmd.ExtraFiles = []*os.File{binary}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
@@ -390,12 +407,12 @@ func (s *CodexAuthSource) refreshWithNativeCLI(ctx context.Context, home string)
 	return errors.New("native Codex refresh ended without a result")
 }
 
-func (s *CodexAuthSource) openPinnedBinary() (*os.File, error) {
-	fd, err := syscall.Open(s.binary, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+func openPinnedBinary(path string, pin [sha256.Size]byte) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, errors.New("cannot open pinned Codex binary")
 	}
-	file := os.NewFile(uintptr(fd), s.binary)
+	file := os.NewFile(uintptr(fd), path)
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || info.Mode().Perm()&0o111 == 0 || info.Size() > 200<<20 {
 		_ = file.Close()
@@ -407,34 +424,17 @@ func (s *CodexAuthSource) openPinnedBinary() (*os.File, error) {
 		return nil, errors.New("pinned Codex binary has an untrusted owner")
 	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil || subtle.ConstantTimeCompare(hash.Sum(nil), s.binaryHash[:]) != 1 {
+	if _, err := io.Copy(hash, file); err != nil || subtle.ConstantTimeCompare(hash.Sum(nil), pin[:]) != 1 {
 		_ = file.Close()
 		return nil, errors.New("pinned Codex binary changed")
 	}
 	return file, nil
 }
 
-type stagedRefresh struct {
-	after     codexAuthState
-	nativeErr error
-	readErr   error
-}
-
-func (s *CodexAuthSource) refreshInStaging(ctx context.Context, before codexAuthState) stagedRefresh {
-	home, err := os.MkdirTemp(s.stagingRoot, ".codex-refresh-")
-	if err != nil {
-		return stagedRefresh{readErr: errors.New("cannot create Codex refresh staging")}
-	}
-	defer func() { _ = os.RemoveAll(home) }()
-	path := filepath.Join(home, "auth.json")
-	if err := os.Chmod(home, 0o700); err != nil || securefile.WriteOwnerOnly(path, before.raw) != nil {
-		return stagedRefresh{readErr: errors.New("cannot stage Codex login for refresh")}
-	}
-	result := stagedRefresh{nativeErr: s.refresh(ctx, home)}
+func readStagedAuth(path string) (codexAuthState, error) {
 	data, err := securefile.ReadOwnerOnly(path, codexAuthLimit)
-	if err == nil {
-		result.after, err = parseCodexAuth(data)
+	if err != nil {
+		return codexAuthState{}, err
 	}
-	result.readErr = err
-	return result
+	return parseCodexAuth(data)
 }
