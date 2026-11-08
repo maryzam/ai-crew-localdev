@@ -46,7 +46,7 @@ func isolateHome(t *testing.T) *evidence.Root {
 func runAI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
-	root := cli.NewRoot(agents.Default(), unusedLogin{}, runevidence.New(), &out, &out)
+	root := cli.NewRoot(agents.Default(), unusedLogin{}, nil, runevidence.New(), &out, &out)
 	root.SetArgs(args)
 	err := root.Execute()
 	return out.String(), err

@@ -1,0 +1,284 @@
+//go:build integration
+
+package up_test
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	hostToken   = "sk-ant-oat01-host-only-credential-0123456789abcdef"
+	modelAnswer = "AI_CREW_MODEL_OK"
+)
+
+type scriptedModel struct {
+	server *httptest.Server
+	mu     sync.Mutex
+	auth   []string
+}
+
+func (m *scriptedModel) calls() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.auth...)
+}
+
+func newScriptedModel(t *testing.T) *scriptedModel {
+	model := &scriptedModel{}
+	model.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model.mu.Lock()
+		model.auth = append(model.auth, r.Header.Get("Authorization"))
+		model.mu.Unlock()
+		body, _ := io.ReadAll(r.Body)
+		if !strings.HasSuffix(r.URL.Path, "/v1/messages") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"input_tokens":1,"data":[]}`)
+			return
+		}
+		usage := map[string]any{"input_tokens": 12, "output_tokens": 6, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+		if !bytes.Contains(body, []byte(`"stream":true`)) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "msg_up", "type": "message", "role": "assistant", "model": "scripted", "content": []any{map[string]any{"type": "text", "text": modelAnswer}}, "stop_reason": "end_turn", "usage": usage})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		event := func(name string, payload any) {
+			data, _ := json.Marshal(payload)
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data)
+		}
+		event("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_up", "type": "message", "role": "assistant", "model": "scripted", "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": usage}})
+		event("content_block_start", map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
+		event("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": modelAnswer}})
+		event("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+		event("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil}, "usage": map[string]any{"output_tokens": 6}})
+		event("message_stop", map[string]any{"type": "message_stop"})
+	}))
+	t.Cleanup(model.server.Close)
+	return model
+}
+
+type operator struct {
+	t        *testing.T
+	ai       string
+	env      []string
+	data     string
+	config   string
+	evidence string
+	checkout string
+	model    *scriptedModel
+}
+
+func newOperator(t *testing.T) *operator {
+	t.Helper()
+	if _, err := exec.LookPath("podman"); err != nil {
+		t.Skip("podman not available")
+	}
+	base, err := os.MkdirTemp("", "aiup-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec.Command("podman", "unshare", "rm", "-rf", base).Run(); _ = os.RemoveAll(base) })
+	o := &operator{t: t, ai: filepath.Join(base, "bin", "ai"), data: filepath.Join(base, "data"), checkout: filepath.Join(base, "demo"), model: newScriptedModel(t)}
+	o.evidence = filepath.Join(o.data, "ai-crew", "evidence")
+	o.config = filepath.Join(base, "config")
+	if out, err := exec.Command("go", "build", "-o", o.ai, "../../../cmd/ai").CombinedOutput(); err != nil {
+		t.Fatalf("build ai: %v\n%s", err, out)
+	}
+	podman, err := exec.LookPath("podman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restore []string
+	for _, name := range []string{"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"} {
+		if value, ok := os.LookupEnv(name); ok {
+			restore = append(restore, name+"="+value)
+		} else {
+			restore = append(restore, "-u", name)
+		}
+	}
+	wrapper := "#!/bin/sh\nexec env " + strings.Join(restore, " ") + " " + podman + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(base, "bin", "podman"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	certificate := filepath.Join(base, "model.pem")
+	if err := os.WriteFile(certificate, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: o.model.server.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{o.data, filepath.Join(base, "config"), filepath.Join(base, "rt"), o.checkout} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o.env = append(os.Environ(), "XDG_DATA_HOME="+o.data, "XDG_CONFIG_HOME="+filepath.Join(base, "config"), "XDG_RUNTIME_DIR="+filepath.Join(base, "rt"),
+		"PATH="+filepath.Join(base, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate)
+	o.publishClaudeLogin()
+	if out, err := exec.Command("git", "init", "-q", o.checkout).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	t.Cleanup(o.cleanup)
+	return o
+}
+
+func (o *operator) run(args ...string) (string, error) {
+	cmd := exec.Command(o.ai, args...)
+	cmd.Dir, cmd.Env = o.checkout, o.env
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err := cmd.Run()
+	if err != nil {
+		return out.String(), fmt.Errorf("%v: %s", err, errOut.String())
+	}
+	return out.String(), nil
+}
+
+func (o *operator) publishClaudeLogin() {
+	o.t.Helper()
+	value := make([]byte, 8)
+	_, _ = rand.Read(value)
+	generation := hex.EncodeToString(value)
+	dir := filepath.Join(o.data, "ai-crew", "broker", "login", "claude", generation)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		o.t.Fatal(err)
+	}
+	for current := dir; current != o.data; current = filepath.Dir(current) {
+		_ = os.Chmod(current, 0o700)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "token"), []byte(hostToken+"\n"), 0o600); err != nil {
+		o.t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte(hostToken + "\n"))
+	_ = os.MkdirAll(o.evidence, 0o700)
+	record, _ := json.Marshal(map[string]any{"time": time.Now().UTC(), "agent": "claude", "decision": "credential_published", "generation": generation, "credential_sha256": hex.EncodeToString(digest[:]), "duration_ms": 0})
+	if err := os.WriteFile(filepath.Join(o.evidence, "custody.jsonl"), append(record, '\n'), 0o600); err != nil {
+		o.t.Fatal(err)
+	}
+}
+
+func (o *operator) containers() []string {
+	out, _ := exec.Command("podman", "ps", "--all", "--filter", "label=ai-crew.checkout="+o.checkout, "--format", "{{.Names}}").Output()
+	return strings.Fields(string(out))
+}
+
+func (o *operator) cleanup() {
+	for _, name := range o.containers() {
+		_ = exec.Command("podman", "rm", "--force", "--time", "0", name).Run()
+	}
+	digest := sha256.Sum256([]byte(filepath.Join(o.data, "ai-crew")))
+	namespace := "ai-crew-" + hex.EncodeToString(digest[:4])
+	for _, agent := range []string{"claude", "codex"} {
+		_ = exec.Command("podman", "volume", "rm", "--force", namespace+"-home-"+agent).Run()
+	}
+	if broker, err := os.ReadFile(filepath.Join(o.data, "ai-crew", "broker", "broker.log")); err == nil && o.t.Failed() {
+		o.t.Logf("broker log:\n%s", broker)
+	}
+	_ = exec.Command("pkill", "-f", o.ai+" broker").Run()
+}
+
+func runDirs(t *testing.T, evidence string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(evidence, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runs []string
+	for _, entry := range entries {
+		runs = append(runs, entry.Name())
+	}
+	return runs
+}
+
+func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
+	o := newOperator(t)
+	if _, err := o.run("init"); err != nil {
+		t.Fatal(err)
+	}
+	unsupported := filepath.Join(o.config, "ai-crew", "unsupported-agents")
+	if err := os.MkdirAll(filepath.Dir(unsupported), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unsupported, []byte("claude@2.1.302\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.run("up", "--task", "check", "--", "claude", "-p", "hi"); err == nil || !strings.Contains(err.Error(), "unsupported") || len(o.containers()) != 0 {
+		t.Fatalf("an unsupported agent was launched: %v", err)
+	}
+	if err := os.Remove(unsupported); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.run("up", "--task", "check", "--", "codex", "exec", "hi"); err == nil || !strings.Contains(err.Error(), "host login") {
+		t.Fatalf("an agent without a host login was launched: %v", err)
+	}
+	out, err := o.run("up", "--task", "check", "--", "claude", "-p", "Reply with the marker.", "--output-format", "text")
+	if err != nil {
+		t.Fatalf("ai up: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, modelAnswer) {
+		t.Fatalf("claude did not return the scripted answer: %q", out)
+	}
+	calls := o.model.calls()
+	if len(calls) == 0 {
+		t.Fatal("the model was never reached")
+	}
+	for _, auth := range calls {
+		if auth != "Bearer "+hostToken {
+			t.Fatalf("the provider received %q instead of the host credential", auth)
+		}
+	}
+	names := o.containers()
+	if len(names) != 1 {
+		t.Fatalf("task containers = %v", names)
+	}
+	inspect, err := exec.Command("podman", "inspect", names[0]).Output()
+	if err != nil || bytes.Contains(inspect, []byte(hostToken)) {
+		t.Fatalf("the task container holds the host credential or cannot be inspected: %v", err)
+	}
+	if _, err := o.run("up", "--task", "other", "--", "true"); err == nil || !strings.Contains(err.Error(), "already runs for this checkout") {
+		t.Fatalf("a second task container on the checkout was not refused: %v", err)
+	}
+	if out, err := o.run("up", "--task", "check", "--", "claude", "-p", "Again.", "--output-format", "text"); err != nil || !strings.Contains(out, modelAnswer) {
+		t.Fatalf("attaching to the running task failed: %v %q", err, out)
+	}
+	runs := runDirs(t, o.evidence)
+	if len(runs) != 1 {
+		t.Fatalf("runs = %v", runs)
+	}
+	dir := filepath.Join(o.evidence, "runs", runs[0])
+	for file, want := range map[string][]string{
+		"audit.jsonl": {`"run.bound"`, `"model.claude"`, `"forwarded"`},
+		"run.jsonl":   {`"run.started"`, `"run.attached"`, `"egress_mode":"open"`},
+		"otel.jsonl":  {`"ai.run.id"`, `"stringValue":"` + runs[0] + `"`},
+	} {
+		data, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		for _, marker := range want {
+			if !bytes.Contains(data, []byte(marker)) {
+				t.Fatalf("%s lacks %s", file, marker)
+			}
+		}
+		if bytes.Contains(data, []byte(hostToken)) {
+			t.Fatalf("%s stores the host credential", file)
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(dir, "wire")); err != nil || len(entries) == 0 {
+		t.Fatalf("wire capture stored nothing: %v", err)
+	}
+}
