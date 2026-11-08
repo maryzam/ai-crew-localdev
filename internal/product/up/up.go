@@ -14,8 +14,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
+	"strings"
+	"syscall"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
@@ -23,18 +24,18 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
+	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 )
 
 const (
-	EgressOpen      = "open"
-	labelCheckout   = "ai-crew.checkout"
-	labelRun        = "ai-crew.run"
-	labelTask       = "ai-crew.task"
-	unsupportedFile = "unsupported-agents"
-	labelSpec       = "ai-crew.spec"
-	containerHome   = "/agent-home/"
-	workspacesRoot  = "/workspaces/"
+	EgressOpen     = "open"
+	SupportedFile  = "supported-agents"
+	labelRun       = "ai-crew.run"
+	labelSpec      = "ai-crew.spec"
+	containerHome  = "/agent-home/"
+	workspacesRoot = "/workspaces/"
+	supportedLimit = 16 << 10
 )
 
 var taskShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
@@ -65,17 +66,21 @@ func New(registry agents.Registry, console Console) *Service {
 	return &Service{registry: registry, console: console}
 }
 
-type taskContainer struct {
-	Name   string            `json:"Names"`
-	State  string            `json:"State"`
-	Labels map[string]string `json:"Labels"`
+type container struct {
+	State struct {
+		Running bool `json:"Running"`
+	} `json:"State"`
+	Config struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
 }
 
 func (s *Service) Up(ctx context.Context, options Options) error {
 	if !taskShape.MatchString(options.Task) {
 		return fmt.Errorf("task label %q must be 1 to 40 lowercase letters, digits, or hyphens", options.Task)
 	}
-	if err := s.requireSupported(options.Command); err != nil {
+	supported, err := s.supportedAgents(options.Command)
+	if err != nil {
 		return err
 	}
 	checkout, err := project.Load(options.Dir)
@@ -93,36 +98,32 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	if err := client.Ensure(ctx); err != nil {
 		return err
 	}
-	existing, err := s.containers(ctx, checkout.Root)
+	name := "ai-crew-" + checkout.ID
+	var spec broker.RunSpec
+	existing, err := s.inspect(ctx, name)
 	if err != nil {
 		return err
 	}
-	var name string
-	var spec broker.RunSpec
-	for _, container := range existing {
-		if container.State != "running" {
-			if err := s.podman(ctx, nil, "rm", "--force", "--ignore", container.Name); err != nil {
-				return err
-			}
-			continue
+	if existing != nil && existing.State.Running {
+		if err := json.Unmarshal([]byte(existing.Config.Labels[labelSpec]), &spec); err != nil {
+			return fmt.Errorf("container %s has no readable run context: %w", name, err)
 		}
-		if container.Labels[labelTask] != options.Task {
-			return fmt.Errorf("task %q already runs for this checkout in %s; use another clone or worktree for a second task", container.Labels[labelTask], container.Name)
+		if spec.Task != options.Task {
+			return fmt.Errorf("task %q already runs for this checkout in %s; use another clone or worktree for a second task", spec.Task, name)
 		}
-		if err := json.Unmarshal([]byte(container.Labels[labelSpec]), &spec); err != nil {
-			return fmt.Errorf("container %s has no readable run context: %w", container.Name, err)
-		}
-		name = container.Name
-	}
-	if name == "" {
-		if name, spec, err = s.start(ctx, client, root, checkout, options.Task); err != nil {
-			return err
-		}
-	} else {
 		if _, err := client.Register(ctx, spec); err != nil {
 			return err
 		}
 		if err := root.AppendRunEvent(spec.Run, "run.attached", map[string]any{"container": name, "command": options.Command}); err != nil {
+			return err
+		}
+	} else {
+		if existing != nil {
+			if err := s.podman(ctx, nil, "rm", "--force", "--time", "10", name); err != nil {
+				return fmt.Errorf("remove stopped task container %s: %w", name, err)
+			}
+		}
+		if spec, err = s.start(ctx, client, root, checkout, name, options.Task, supported); err != nil {
 			return err
 		}
 	}
@@ -132,108 +133,114 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	return s.exec(ctx, name, workspacesRoot+checkout.Profile.Project, options.Command)
 }
 
-func (s *Service) requireSupported(command []string) error {
-	if len(command) == 0 {
-		return nil
-	}
-	agent, ok := s.registry.Find(command[0])
-	if !ok {
-		return nil
-	}
-	unsupported, err := unsupportedAgents()
+func (s *Service) supportedAgents(command []string) (map[string]string, error) {
+	config, err := paths.Config()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if unsupported[agent.PackageSpec()] || unsupported[agent.Name+"@"+agent.Version] {
-		return fmt.Errorf("%s %s is marked unsupported in %s because it has not passed the live model-proxy check", agent.Name, agent.Version, unsupportedFile)
+	data, err := securefile.ReadOwnerOnly(filepath.Join(config, SupportedFile), supportedLimit)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("supported agents: %w", err)
 	}
-	if _, err := login.Current(s.registry, agent.Name); err != nil {
-		return fmt.Errorf("%s needs a host login: %w", agent.Name, err)
+	listed := map[string]bool{}
+	for _, entry := range strings.Fields(string(data)) {
+		listed[entry] = true
 	}
-	return nil
+	supported := map[string]string{}
+	for _, agent := range s.registry.All() {
+		if !listed[agent.Name+"@"+agent.Version] {
+			continue
+		}
+		if _, err := login.Current(s.registry, agent.Name); err == nil {
+			supported[agent.Name] = agent.Version
+		}
+	}
+	if len(command) > 0 {
+		if agent, ok := s.registry.Find(filepath.Base(command[0])); ok && supported[agent.Name] == "" {
+			return nil, fmt.Errorf("%s %s is not a supported agent here: it needs 'ai login %s' and a passing 'make v0-acceptance' recorded in %s", agent.Name, agent.Version, agent.Name, SupportedFile)
+		}
+	}
+	if len(supported) == 0 {
+		return nil, fmt.Errorf("no supported agent: log in with 'ai login <agent>' and record a passing 'make v0-acceptance' in %s", SupportedFile)
+	}
+	return supported, nil
 }
 
-func (s *Service) start(ctx context.Context, client *broker.Client, root *evidence.Root, checkout project.Checkout, task string) (string, broker.RunSpec, error) {
+func (s *Service) start(ctx context.Context, client *broker.Client, root *evidence.Root, checkout project.Checkout, name, task string, supported map[string]string) (broker.RunSpec, error) {
 	if err := root.RequireFreeSpace(evidence.MinFreeBytes); err != nil {
-		return "", broker.RunSpec{}, fmt.Errorf("refusing to start: %w", err)
+		return broker.RunSpec{}, fmt.Errorf("refusing to start: %w", err)
 	}
 	active, err := s.activeRuns(ctx)
 	if err != nil {
-		return "", broker.RunSpec{}, err
+		return broker.RunSpec{}, err
 	}
 	if _, err := root.PruneTelemetry(evidence.DefaultTelemetryBudget, active); err != nil {
-		return "", broker.RunSpec{}, fmt.Errorf("refusing to start: %w", err)
+		return broker.RunSpec{}, fmt.Errorf("refusing to start: %w", err)
 	}
-	ref, digest, err := s.taskImage(ctx, checkout)
+	image, err := s.taskImage(ctx, checkout)
 	if err != nil {
-		return "", broker.RunSpec{}, err
+		return broker.RunSpec{}, err
 	}
 	suffix := make([]byte, 4)
 	if _, err := rand.Read(suffix); err != nil {
-		return "", broker.RunSpec{}, err
+		return broker.RunSpec{}, err
 	}
-	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Repository: checkout.Profile.Repository, Branch: checkout.Profile.BranchPrefix + task + "/", ImageDigest: digest, EgressMode: EgressOpen, Agents: map[string]string{}}
-	for _, agent := range s.registry.All() {
-		spec.Agents[agent.Name] = agent.Version
-	}
+	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported}
 	registration, err := client.Register(ctx, spec)
 	if err != nil {
-		return "", broker.RunSpec{}, err
+		return broker.RunSpec{}, err
 	}
 	encoded, err := json.Marshal(spec)
 	if err != nil {
-		return "", broker.RunSpec{}, err
+		return broker.RunSpec{}, err
 	}
-	name := "ai-crew-" + spec.Run
-	args := []string{"run", "--detach", "--init", "--name", name, "--pull=never",
-		"--label", labelCheckout + "=" + checkout.Root, "--label", labelSpec + "=" + string(encoded),
-		"--label", labelRun + "=" + spec.Run, "--label", labelTask + "=" + task,
-		"--userns", "keep-id:uid=" + strconv.Itoa(telemetry.ContainerAgentUID) + ",gid=" + strconv.Itoa(telemetry.ContainerAgentUID),
-		"--user", "0:0", "--security-opt", "no-new-privileges",
-		"--volume", checkout.Root + ":" + workspacesRoot + checkout.Profile.Project + ":Z",
-		"--volume", registration.SocketDir + ":" + "/run/ai-crew:Z",
-		"--env", "CLAUDE_CODE_OAUTH_TOKEN=" + registration.Placeholders["claude"],
-		"--env", CodexPlaceholderEnv + "=" + registration.Placeholders["codex"],
-		"--env", "AI_CREW_RUN=" + spec.Run,
-		"--workdir", workspacesRoot + checkout.Profile.Project}
 	namespace, err := volumeNamespace()
 	if err != nil {
-		return "", broker.RunSpec{}, err
+		return broker.RunSpec{}, err
 	}
-	for agent := range spec.Agents {
+	workspace := workspacesRoot + checkout.Profile.Project
+	args := []string{"run", "--detach", "--init", "--name", name, "--pull=never",
+		"--label", labelSpec + "=" + string(encoded), "--label", labelRun + "=" + spec.Run,
+		"--userns", "keep-id:uid=" + strconv.Itoa(telemetry.ContainerAgentUID) + ",gid=" + strconv.Itoa(telemetry.ContainerAgentUID),
+		"--user", "0:0", "--security-opt", "no-new-privileges",
+		"--volume", checkout.Root + ":" + workspace + ":Z",
+		"--volume", registration.SocketDir + ":/run/ai-crew:ro,Z",
+		"--env", "AI_CREW_RUN=" + spec.Run, "--workdir", workspace}
+	for agent := range supported {
 		args = append(args, "--volume", namespace+"-home-"+agent+":"+containerHome+agent)
 	}
+	if placeholder := registration.Placeholders["claude"]; placeholder != "" {
+		args = append(args, "--env", "CLAUDE_CODE_OAUTH_TOKEN="+placeholder)
+	}
+	if placeholder := registration.Placeholders["codex"]; placeholder != "" {
+		args = append(args, "--env", CodexPlaceholderEnv+"="+placeholder)
+	}
 	for index, cache := range checkout.Profile.Caches {
-		args = append(args, "--volume", namespace+"-cache-"+checkout.Profile.Project+"-"+strconv.Itoa(index)+":"+cache)
+		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+strconv.Itoa(index)+":"+cache)
 	}
-	if err := s.podman(ctx, s.console.Err, append(args, ref)...); err != nil {
-		return "", broker.RunSpec{}, fmt.Errorf("start task container: %w", err)
+	if err := s.podman(ctx, s.console.Err, append(args, strings.TrimPrefix(image, "sha256:"))...); err != nil {
+		return broker.RunSpec{}, fmt.Errorf("start task container: %w", err)
 	}
-	event := map[string]any{"container": name, "image": ref, "image_digest": digest, "egress_mode": EgressOpen, "checkout": checkout.Root, "spec": spec}
-	return name, spec, root.AppendRunEvent(spec.Run, "run.started", event)
+	event := map[string]any{"container": name, "image_digest": image, "egress_mode": EgressOpen, "checkout": checkout.Root, "spec": spec}
+	return spec, root.AppendRunEvent(spec.Run, "run.started", event)
 }
 
-func (s *Service) containers(ctx context.Context, checkout string) ([]taskContainer, error) {
+func (s *Service) inspect(ctx context.Context, name string) (*container, error) {
 	var out bytes.Buffer
-	if err := s.podman(ctx, &out, "ps", "--all", "--filter", "label="+labelCheckout+"="+checkout, "--format", "{{json .}}"); err != nil {
-		return nil, fmt.Errorf("list task containers: %w", err)
+	cmd := exec.CommandContext(ctx, "podman", "container", "inspect", name)
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("inspect task container: %w", err)
 	}
-	var containers []taskContainer
-	decoder := json.NewDecoder(&out)
-	for decoder.More() {
-		var raw struct {
-			Names  []string          `json:"Names"`
-			State  string            `json:"State"`
-			Labels map[string]string `json:"Labels"`
-		}
-		if err := decoder.Decode(&raw); err != nil {
-			return nil, fmt.Errorf("read task containers: %w", err)
-		}
-		if len(raw.Names) > 0 && raw.Labels[labelCheckout] == checkout {
-			containers = append(containers, taskContainer{Name: raw.Names[0], State: raw.State, Labels: raw.Labels})
-		}
+	var found []container
+	if err := json.Unmarshal(out.Bytes(), &found); err != nil || len(found) != 1 {
+		return nil, fmt.Errorf("inspect task container %s: unexpected output", name)
 	}
-	return containers, nil
+	return &found[0], nil
 }
 
 func (s *Service) activeRuns(ctx context.Context) (map[string]bool, error) {
@@ -242,8 +249,8 @@ func (s *Service) activeRuns(ctx context.Context) (map[string]bool, error) {
 		return nil, fmt.Errorf("list active runs: %w", err)
 	}
 	active := map[string]bool{}
-	for _, run := range bytes.Fields(out.Bytes()) {
-		active[string(run)] = true
+	for _, run := range strings.Fields(out.String()) {
+		active[run] = true
 	}
 	return active, nil
 }
@@ -260,10 +267,13 @@ func (s *Service) exec(ctx context.Context, name, workdir string, command []stri
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.console.In, s.console.Out, s.console.Err
 	err := cmd.Run()
 	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return ExitError{Code: exit.ExitCode()}
+	if !errors.As(err, &exit) {
+		return err
 	}
-	return err
+	if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return ExitError{Code: 128 + int(status.Signal())}
+	}
+	return ExitError{Code: exit.ExitCode()}
 }
 
 func (s *Service) podman(ctx context.Context, out io.Writer, args ...string) error {
@@ -271,9 +281,6 @@ func (s *Service) podman(ctx context.Context, out io.Writer, args ...string) err
 	cmd.Stdout, cmd.Stderr = out, s.console.Err
 	if out == nil {
 		cmd.Stdout = io.Discard
-	}
-	if slices.Contains(args, "exists") {
-		cmd.Stderr = io.Discard
 	}
 	return cmd.Run()
 }
@@ -293,23 +300,4 @@ func openEvidence() (*evidence.Root, error) {
 		return nil, err
 	}
 	return evidence.Open(path)
-}
-
-func unsupportedAgents() (map[string]bool, error) {
-	config, err := paths.Config()
-	if err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(filepath.Join(config, unsupportedFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]bool{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	marked := map[string]bool{}
-	for _, line := range bytes.Fields(data) {
-		marked[string(line)] = true
-	}
-	return marked, nil
 }

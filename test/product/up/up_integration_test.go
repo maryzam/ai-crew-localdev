@@ -172,8 +172,16 @@ func (o *operator) publishClaudeLogin() {
 }
 
 func (o *operator) containers() []string {
-	out, _ := exec.Command("podman", "ps", "--all", "--filter", "label=ai-crew.checkout="+o.checkout, "--format", "{{.Names}}").Output()
-	return strings.Fields(string(out))
+	root, err := filepath.EvalSymlinks(o.checkout)
+	if err != nil {
+		root = o.checkout
+	}
+	digest := sha256.Sum256([]byte(root))
+	name := "ai-crew-" + hex.EncodeToString(digest[:6])
+	if exec.Command("podman", "container", "exists", name).Run() != nil {
+		return nil
+	}
+	return []string{name}
 }
 
 func (o *operator) cleanup() {
@@ -204,25 +212,27 @@ func runDirs(t *testing.T, evidence string) []string {
 	return runs
 }
 
+func (o *operator) support(entries string) {
+	o.t.Helper()
+	dir := filepath.Join(o.config, "ai-crew")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		o.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "supported-agents"), []byte(entries), 0o600); err != nil {
+		o.t.Fatal(err)
+	}
+}
+
 func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	o := newOperator(t)
 	if _, err := o.run("init"); err != nil {
 		t.Fatal(err)
 	}
-	unsupported := filepath.Join(o.config, "ai-crew", "unsupported-agents")
-	if err := os.MkdirAll(filepath.Dir(unsupported), 0o700); err != nil {
-		t.Fatal(err)
+	if _, err := o.run("up", "--task", "check", "--", "claude", "-p", "hi"); err == nil || !strings.Contains(err.Error(), "not a supported agent") || len(o.containers()) != 0 {
+		t.Fatalf("an agent that has not passed acceptance was launched: %v", err)
 	}
-	if err := os.WriteFile(unsupported, []byte("claude@2.1.302\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := o.run("up", "--task", "check", "--", "claude", "-p", "hi"); err == nil || !strings.Contains(err.Error(), "unsupported") || len(o.containers()) != 0 {
-		t.Fatalf("an unsupported agent was launched: %v", err)
-	}
-	if err := os.Remove(unsupported); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := o.run("up", "--task", "check", "--", "codex", "exec", "hi"); err == nil || !strings.Contains(err.Error(), "host login") {
+	o.support("claude@2.1.302\ncodex@0.163.0\n")
+	if _, err := o.run("up", "--task", "check", "--", "codex", "exec", "hi"); err == nil || !strings.Contains(err.Error(), "not a supported agent") {
 		t.Fatalf("an agent without a host login was launched: %v", err)
 	}
 	out, err := o.run("up", "--task", "check", "--", "claude", "-p", "Reply with the marker.", "--output-format", "text")
@@ -249,6 +259,10 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if err != nil || bytes.Contains(inspect, []byte(hostToken)) {
 		t.Fatalf("the task container holds the host credential or cannot be inspected: %v", err)
 	}
+	inside, err := o.run("up", "--task", "check", "--", "sh", "-c", "env; cat /proc/1/environ; grep -rs . /agent-home /etc/claude-code /etc/codex; echo kept >/agent-home/claude/replacement-marker")
+	if err != nil || strings.Contains(inside, hostToken) || strings.Contains(inside, hostToken[:20]) {
+		t.Fatalf("the agent can see the host credential: %v", err)
+	}
 	if _, err := o.run("up", "--task", "other", "--", "true"); err == nil || !strings.Contains(err.Error(), "already runs for this checkout") {
 		t.Fatalf("a second task container on the checkout was not refused: %v", err)
 	}
@@ -262,7 +276,7 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	dir := filepath.Join(o.evidence, "runs", runs[0])
 	for file, want := range map[string][]string{
 		"audit.jsonl": {`"run.bound"`, `"model.claude"`, `"forwarded"`},
-		"run.jsonl":   {`"run.started"`, `"run.attached"`, `"egress_mode":"open"`},
+		"run.jsonl":   {`"run.started"`, `"run.attached"`, `"run.container_bound"`, `"egress_mode":"open"`},
 		"otel.jsonl":  {`"ai.run.id"`, `"stringValue":"` + runs[0] + `"`},
 	} {
 		data, err := os.ReadFile(filepath.Join(dir, file))
@@ -280,5 +294,21 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(filepath.Join(dir, "wire")); err != nil || len(entries) == 0 {
 		t.Fatalf("wire capture stored nothing: %v", err)
+	}
+	if out, err := exec.Command("podman", "stop", "--time", "0", names[0]).CombinedOutput(); err != nil {
+		t.Fatalf("stop: %v %s", err, out)
+	}
+	replaced, err := o.run("up", "--task", "check", "--", "cat", "/agent-home/claude/replacement-marker")
+	if err != nil || strings.TrimSpace(replaced) != "kept" {
+		t.Fatalf("the replacement container lost the home volume: %v %q", err, replaced)
+	}
+	after := runDirs(t, o.evidence)
+	if len(after) != 2 {
+		t.Fatalf("replacing the container did not start a new run: %v", after)
+	}
+	for _, run := range after {
+		if !strings.HasPrefix(run, "check-") {
+			t.Fatalf("run %s lost the task label", run)
+		}
 	}
 }

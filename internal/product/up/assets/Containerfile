@@ -7,7 +7,3 @@ RUN test -n "${AGENT_PACKAGES}" \
  && npm install -g ${AGENT_PACKAGES} \
  && npm cache clean --force \
  && install -d -o node -g node -m 0700 /agent-home /agent-home/claude /agent-home/codex
-COPY image/ /
-ENV CLAUDE_CONFIG_DIR=/agent-home/claude CODEX_HOME=/agent-home/codex
-ENTRYPOINT ["/usr/local/bin/ai-crew-otlp-forward"]
-CMD ["sleep", "infinity"]

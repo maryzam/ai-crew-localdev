@@ -32,6 +32,7 @@ const (
 	ControlSocketName = "broker.sock"
 	placeholderKey    = "placeholder.key"
 	specLimit         = 64 << 10
+	bindBudget        = 2 * time.Minute
 )
 
 var defaultUpstreams = map[string]string{"claude": "https://api.anthropic.com", "codex": "https://chatgpt.com"}
@@ -174,6 +175,7 @@ func (d *Daemon) register(spec RunSpec) (Registration, int, error) {
 		return Registration{}, http.StatusInternalServerError, err
 	}
 	d.runs[spec.Run] = run
+	time.AfterFunc(bindBudget, func() { d.closeUnbound(run) })
 	return d.registration(run), 0, nil
 }
 
@@ -237,6 +239,15 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 func containerRunning(ctx context.Context, container string) bool {
 	out, err := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.State.Running}}", container).Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+func (d *Daemon) closeUnbound(server *runServer) {
+	d.mu.Lock()
+	unbound := d.runs[server.spec.Run] == server && server.container == ""
+	d.mu.Unlock()
+	if unbound {
+		d.closeServer(server, "no container was bound within "+bindBudget.String())
+	}
 }
 
 func (d *Daemon) closeServer(server *runServer, reason string) {

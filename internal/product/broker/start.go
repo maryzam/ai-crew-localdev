@@ -66,7 +66,7 @@ func (c *Client) start() error {
 	}
 	defer func() { _ = log.Close() }()
 	command := exec.Command(executable, "broker")
-	command.Stdout, command.Stderr = log, log
+	command.Stdout, command.Stderr, command.Dir = log, log, data
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := command.Start(); err != nil {
 		return fmt.Errorf("start broker: %w", err)

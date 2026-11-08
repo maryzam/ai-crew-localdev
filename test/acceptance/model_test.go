@@ -4,16 +4,22 @@ package acceptance
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
+	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
+	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
+	"github.com/maryzam/ai-crew-localdev/internal/product/up"
 )
 
 type liveCase struct {
@@ -59,15 +65,29 @@ var liveCases = []liveCase{
 
 func TestLiveModelPathThroughThinUp(t *testing.T) {
 	ai := buildAI(t)
+	realConfig, err := paths.Config()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, live := range liveCases {
 		t.Run(live.agent, func(t *testing.T) {
+			agent, _ := agents.Default().Find(live.agent)
 			if _, err := login.Current(agents.Default(), live.agent); err != nil {
 				t.Skipf("not run: no %s host login (%v); run 'ai login %s'", live.agent, err, live.agent)
+			}
+			candidate := agent.Name + "@" + agent.Version
+			config := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(config, "ai-crew"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(config, "ai-crew", up.SupportedFile), []byte(candidate+"\n"), 0o600); err != nil {
+				t.Fatal(err)
 			}
 			checkout := t.TempDir()
 			run := func(args ...string) (string, error) {
 				cmd := exec.Command(ai, args...)
 				cmd.Dir = checkout
+				cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+config)
 				var out, errOut bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &out, &errOut
 				err := cmd.Run()
@@ -105,6 +125,9 @@ func TestLiveModelPathThroughThinUp(t *testing.T) {
 			if response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden {
 				t.Fatalf("a placeholder copied out of the container got status %d from the provider", response.StatusCode)
 			}
+			if err := recordSupported(realConfig, candidate); err != nil {
+				t.Fatalf("record %s as supported: %v", candidate, err)
+			}
 		})
 	}
 }
@@ -125,6 +148,21 @@ func TestLiveProofsNotBuiltYet(t *testing.T) {
 	}
 }
 
+func recordSupported(config, candidate string) error {
+	path := filepath.Join(config, up.SupportedFile)
+	existing, err := securefile.ReadOwnerOnly(path, 16<<10)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if slices.Contains(strings.Fields(string(existing)), candidate) {
+		return nil
+	}
+	if err := securefile.EnsureOwnerOnlyDir(config); err != nil {
+		return err
+	}
+	return securefile.WriteOwnerOnly(path, append(existing, []byte(candidate+"\n")...))
+}
+
 func buildAI(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "ai")
@@ -139,9 +177,7 @@ func removeContainers(checkout string) {
 	if err != nil {
 		resolved = checkout
 	}
-	out, _ := exec.Command("podman", "ps", "--all", "--filter", "label=ai-crew.checkout="+resolved, "--format", "{{.Names}}").Output()
-	for _, name := range strings.Fields(string(out)) {
-		_ = exec.Command("podman", "rm", "--force", "--time", "0", name).Run()
-	}
+	digest := sha256.Sum256([]byte(resolved))
+	_ = exec.Command("podman", "rm", "--force", "--time", "0", "ai-crew-"+hex.EncodeToString(digest[:6])).Run()
 	_ = os.RemoveAll(checkout)
 }
