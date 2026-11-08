@@ -114,3 +114,53 @@ func TestHostRefreshPublishesOnlyACheckedLogin(t *testing.T) {
 		t.Fatal("rejected refresh changed the published login")
 	}
 }
+
+func TestHostRefreshKeepsPublicationWhenPruneFails(t *testing.T) {
+	podman := installFakePodman(t)
+	registry := pinnedRegistry(podman.refreshBinary)
+	mustLogin(t, registry, "codex")
+	host, _ := NewHostLogin(registry, "codex")
+	stuck := filepath.Join(host.paths.AgentRoot, "stuck")
+	if err := os.Mkdir(stuck, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stuck, "held"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stuck, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stuck, 0o700) })
+	refreshed := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"x.eyJleHAiOjQxMDI0NDQ4MDB9.y","refresh_token":"rotated","account_id":"account"}}`)
+	err := host.Refresh(func(home string) error {
+		return os.WriteFile(filepath.Join(home, "auth.json"), refreshed, 0o600)
+	})
+	if err != nil {
+		t.Fatalf("a published refresh failed because pruning failed: %v", err)
+	}
+	current, err := Current(registry, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := host.Load(); err != nil || !bytes.Equal(loaded, refreshed) {
+		t.Fatalf("loaded %q, %v", loaded, err)
+	}
+	records := custodyRecords(t, host.paths)
+	last := records[len(records)-1]
+	if last.Decision != decisionPruneFailed || last.Generation != current.Generation {
+		t.Fatalf("prune failure evidence = %#v", last)
+	}
+}
+
+func TestHostLoadRefusesASharedGenerationDirectory(t *testing.T) {
+	podman := installFakePodman(t)
+	registry := pinnedRegistry(podman.refreshBinary)
+	current := mustLogin(t, registry, "codex")
+	if err := os.Chmod(filepath.Dir(current.Path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	host, _ := NewHostLogin(registry, "codex")
+	if _, err := host.Load(); err == nil {
+		t.Fatal("a login in a shared directory was loaded")
+	}
+}
