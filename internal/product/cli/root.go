@@ -10,6 +10,7 @@ import (
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
+	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
 )
@@ -20,12 +21,12 @@ type loginService interface {
 	Login(context.Context, string) (login.Credential, error)
 }
 
-func NewRoot(registry agents.Registry, service loginService, out, errOut io.Writer) *cobra.Command {
+func NewRoot(registry agents.Registry, service loginService, evidence evidenceService, out, errOut io.Writer) *cobra.Command {
 	root := &cobra.Command{Use: "ai", Short: "Run native coding agents in a governed Podman environment", Version: Version, SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetOut(out)
 	root.SetErr(errOut)
-	root.AddCommand(newLoginCommand(registry, service, out))
+	root.AddCommand(newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out))
 	return root
 }
 
@@ -55,7 +56,7 @@ func Execute() error {
 	defer stop()
 	registry := agents.Default()
 	console := login.Console{In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Terminal: isTerminal(os.Stdin) && isTerminal(os.Stdout)}
-	root := NewRoot(registry, login.New(registry, console), os.Stdout, os.Stderr)
+	root := NewRoot(registry, login.New(registry, console), runevidence.New(), os.Stdout, os.Stderr)
 	root.SetContext(ctx)
 	return root.Execute()
 }
