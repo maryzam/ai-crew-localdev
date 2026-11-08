@@ -221,6 +221,10 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	server.container = body.Container
+	if err := d.root.AppendRunEvent(server.spec.Run, "run.container_bound", map[string]string{"container": body.Container}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	go func() {
 		reason := "container stopped"
 		if err := exec.CommandContext(server.watching, "podman", "wait", server.container).Run(); err != nil {
@@ -244,7 +248,7 @@ func (d *Daemon) closeServer(server *runServer, reason string) {
 	delete(d.runs, server.spec.Run)
 	server.detach()
 	d.mu.Unlock()
-	err := errors.Join(server.drain(), d.root.AppendRunEvent(server.spec.Run, "run.socket_closed", map[string]string{"reason": reason}))
+	err := errors.Join(server.drain(), d.root.AppendRunEvent(server.spec.Run, "run.socket_closed", map[string]string{"reason": reason, "container": server.container}))
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "close run %s: %v\n", server.spec.Run, err)
 	}
@@ -263,34 +267,38 @@ func (d *Daemon) closeAll() {
 }
 
 func (d *Daemon) modelHandler(run, agent string) (http.Handler, string) {
-	recorder := modelAudit{audit: d.audit, run: run, agent: agent}
-	var handler http.Handler
-	var bound string
-	var err error
-	switch agent {
-	case "claude":
-		var credential login.Credential
-		if credential, err = login.Current(d.registry, agent); err == nil {
-			var token modelproxy.Credential
-			if token, err = modelproxy.LoadClaudeSetupToken(credential.Path); err == nil {
-				bound = "generation " + credential.Generation + " sha256 " + credential.SHA256
-				handler, err = modelproxy.NewClaude(modelproxy.ClaudeConfig{Upstream: d.upstreams[agent], Placeholder: d.placeholder(run, agent), Credential: token, Recorder: recorder})
-			}
-		}
-	case "codex":
-		var source *modelproxy.CodexAuthSource
-		if source, err = d.codexSource(); err == nil {
-			bound = "host refresh source"
-			handler, err = modelproxy.NewCodex(modelproxy.CodexConfig{Upstream: d.upstreams[agent], Placeholder: d.placeholder(run, agent), Auth: source, Recorder: recorder})
-		}
-	default:
-		err = fmt.Errorf("%s has no model proxy", agent)
-	}
+	handler, bound, err := d.buildModelHandler(run, agent)
 	if err != nil {
 		message := fmt.Sprintf("%s host login is unavailable (%v); run 'ai login %s' and restart the task", agent, err, agent)
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { refuseModel(w, http.StatusServiceUnavailable, message) }), "unavailable"
 	}
 	return handler, bound
+}
+
+func (d *Daemon) buildModelHandler(run, agent string) (http.Handler, string, error) {
+	recorder := modelAudit{audit: d.audit, run: run, agent: agent}
+	placeholder := d.placeholder(run, agent)
+	switch agent {
+	case "claude":
+		credential, err := login.Current(d.registry, agent)
+		if err != nil {
+			return nil, "", err
+		}
+		token, err := modelproxy.LoadClaudeSetupToken(credential.Path)
+		if err != nil {
+			return nil, "", err
+		}
+		handler, err := modelproxy.NewClaude(modelproxy.ClaudeConfig{Upstream: d.upstreams[agent], Placeholder: placeholder, Credential: token, Recorder: recorder})
+		return handler, "generation " + credential.Generation + " sha256 " + credential.SHA256, err
+	case "codex":
+		source, err := d.codexSource()
+		if err != nil {
+			return nil, "", err
+		}
+		handler, err := modelproxy.NewCodex(modelproxy.CodexConfig{Upstream: d.upstreams[agent], Placeholder: placeholder, Auth: source, Recorder: recorder})
+		return handler, "host refresh source", err
+	}
+	return nil, "", fmt.Errorf("%s has no model proxy", agent)
 }
 
 func (d *Daemon) codexSource() (*modelproxy.CodexAuthSource, error) {
@@ -325,5 +333,16 @@ func loadOrCreateKey(path string) ([]byte, error) {
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	return key, securefile.WriteOwnerOnly(path, key)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return loadOrCreateKey(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_, err = file.Write(key)
+	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
+		return nil, errors.Join(err, os.Remove(path))
+	}
+	return key, securefile.SyncDirectory(filepath.Dir(path))
 }
