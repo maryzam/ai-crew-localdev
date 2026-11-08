@@ -359,8 +359,22 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 	if _, err := os.Stat(socket); !os.IsNotExist(err) {
 		t.Fatal("run socket outlived its container")
 	}
-	if lifecycle := events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.RunFile)); !strings.Contains(eventNames(lifecycle), "run.socket_closed") {
-		t.Fatalf("lifecycle = %s", eventNames(lifecycle))
+	deadline = time.Now().Add(5 * time.Second)
+	var lifecycle []evidence.RunEvent
+	for time.Now().Before(deadline) {
+		if lifecycle = events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.RunFile)); strings.Contains(eventNames(lifecycle), "run.socket_closed") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var container []evidence.RunEvent
+	for _, event := range lifecycle {
+		if event.Event == "run.container_bound" || event.Event == "run.socket_closed" {
+			container = append(container, event)
+		}
+	}
+	if eventNames(container) != "run.container_bound,run.socket_closed" || !strings.Contains(string(container[0].Data), `"container-a"`) || !strings.Contains(string(container[1].Data), `"container-a"`) {
+		t.Fatalf("lifecycle does not tie the container to the run: %s", eventNames(lifecycle))
 	}
 	h.stop()
 	if status, _ := post(t, runClient(b), "/model/claude/v1/messages", b.Placeholders["claude"], "application/json", `{}`); status != 0 {

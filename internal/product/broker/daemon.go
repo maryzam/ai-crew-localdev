@@ -220,11 +220,11 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	server.container = body.Container
 	if err := d.root.AppendRunEvent(server.spec.Run, "run.container_bound", map[string]string{"container": body.Container}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	server.container = body.Container
 	go func() {
 		reason := "container stopped"
 		if err := exec.CommandContext(server.watching, "podman", "wait", server.container).Run(); err != nil {
