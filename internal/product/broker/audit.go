@@ -9,7 +9,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
 )
 
-const custodyJournal = "custody.jsonl"
+const refreshJournal = "refresh.jsonl"
 
 var ErrAuditStopped = errors.New("audit storage failed; fix the evidence volume and restart the broker")
 
@@ -36,12 +36,6 @@ func (a *audit) run(run, event string, data any) error {
 	return a.write(func() error { return a.root.AppendAudit(run, event, data) })
 }
 
-func (a *audit) stopped() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.broken
-}
-
 type modelAudit struct {
 	audit *audit
 	run   string
@@ -52,12 +46,12 @@ func (m modelAudit) Record(event modelproxy.Event) error {
 	return m.audit.run(m.run, "model."+m.agent, event)
 }
 
-type custodyAudit struct {
+type refreshAudit struct {
 	audit *audit
 	agent string
 }
 
-type custodyEvent struct {
+type refreshEvent struct {
 	Time       time.Time `json:"time"`
 	Agent      string    `json:"agent"`
 	Decision   string    `json:"decision"`
@@ -65,7 +59,7 @@ type custodyEvent struct {
 	DurationMS int64     `json:"duration_ms,omitempty"`
 }
 
-func (c custodyAudit) Record(event modelproxy.Event) error {
-	record := custodyEvent{Time: time.Now().UTC(), Agent: c.agent, Decision: string(event.Decision), Reason: event.Reason, DurationMS: event.DurationMS}
-	return c.audit.write(func() error { return c.audit.root.Append(custodyJournal, record) })
+func (c refreshAudit) Record(event modelproxy.Event) error {
+	record := refreshEvent{Time: time.Now().UTC(), Agent: c.agent, Decision: string(event.Decision), Reason: event.Reason, DurationMS: event.DurationMS}
+	return c.audit.write(func() error { return c.audit.root.Append(refreshJournal, record) })
 }

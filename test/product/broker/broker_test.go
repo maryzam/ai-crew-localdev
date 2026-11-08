@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -100,7 +101,10 @@ func startHost(t *testing.T) *host {
 	if err := os.WriteFile(certificate, pemBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\n[ \"$1\" = wait ] || exit 2\nwhile [ ! -e \"" + base + "/stopped-$2\" ]; do sleep 0.05; done\n"
+	script := "#!/bin/sh\ncase \"$1\" in\n" +
+		"container) case \"$5\" in missing*) exit 1 ;; esac; echo true ;;\n" +
+		"wait) while [ ! -e \"" + base + "/stopped-$2\" ]; do sleep 0.05; done ;;\n" +
+		"*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -334,18 +338,25 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 	h := startHost(t)
 	a := h.register("run-a")
 	b := h.register("run-b")
+	if err := h.client.BindContainer(context.Background(), "run-a", "missing-a"); err == nil {
+		t.Fatal("a run was bound to a container that is not running")
+	}
 	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.client.BindContainer(context.Background(), "run-a", "container-other"); err == nil {
+		t.Fatal("a bound run was rebound to another container")
+	}
 	h.stopContainer("container-a")
+	socket := filepath.Join(a.SocketDir, broker.RunSocketName)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(a.SocketDir); os.IsNotExist(err) {
+		if _, err := os.Stat(socket); os.IsNotExist(err) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if _, err := os.Stat(a.SocketDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(socket); !os.IsNotExist(err) {
 		t.Fatal("run socket outlived its container")
 	}
 	if lifecycle := events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.RunFile)); !strings.Contains(eventNames(lifecycle), "run.socket_closed") {
@@ -357,5 +368,46 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 	}
 	if len(h.provider.calls()) != 0 {
 		t.Fatal("provider was reached with the broker down")
+	}
+}
+
+func TestRestartedBrokerReattachesTheMountedSocketWithTheSameContext(t *testing.T) {
+	h := startHost(t)
+	before := h.register("run-a")
+	info, err := os.Stat(before.SocketDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.daemon.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.daemon.Wait()
+	if _, err := os.Stat(filepath.Join(before.SocketDir, broker.RunSocketName)); !os.IsNotExist(err) {
+		t.Fatal("a stopped broker left its run socket")
+	}
+	h.start()
+	changed := spec("run-a")
+	changed.Branch = "ai/elsewhere/"
+	if _, err := h.client.Register(context.Background(), changed); err == nil {
+		t.Fatal("a restarted broker rebound a run to another branch")
+	}
+	after := h.register("run-a")
+	again, err := os.Stat(after.SocketDir)
+	if err != nil || !os.SameFile(info, again) || after.Placeholders["claude"] != before.Placeholders["claude"] {
+		t.Fatal("restart changed the mounted socket directory or the run's placeholder")
+	}
+	if status, body := post(t, runClient(after), "/model/claude/v1/messages", before.Placeholders["claude"], "application/json", `{}`); status != http.StatusOK {
+		t.Fatalf("re-attached run returned %d %s", status, body)
+	}
+	if status, body := post(t, runClient(after), "/model/codex/backend-api/codex/responses", after.Placeholders["codex"], "application/json", `{}`); status != http.StatusServiceUnavailable || !strings.Contains(body, "ai login codex") {
+		t.Fatalf("codex without a host login returned %d %s", status, body)
+	}
+	audit := events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile))
+	var bound struct {
+		Upstreams   map[string]string `json:"upstreams"`
+		Credentials map[string]string `json:"credentials"`
+	}
+	if err := json.Unmarshal(audit[0].Data, &bound); err != nil || bound.Upstreams["claude"] != h.provider.server.URL || !strings.HasPrefix(bound.Credentials["claude"], "generation ") || bound.Credentials["codex"] != "unavailable" {
+		t.Fatalf("run.bound does not name the upstream and credential binding: %s", audit[0].Data)
 	}
 }

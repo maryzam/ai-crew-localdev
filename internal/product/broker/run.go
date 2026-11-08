@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
+	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
 )
@@ -43,14 +43,31 @@ func (s RunSpec) telemetryContext() telemetry.Context {
 type runServer struct {
 	spec      RunSpec
 	dir       string
+	listener  net.Listener
 	server    *http.Server
 	recorder  *wirecapture.Recorder
 	stopStats context.CancelFunc
 	statsDone chan error
-	watch     sync.Once
+	watching  context.Context
+	stopWatch context.CancelFunc
+	container string
 }
 
-func (d *Daemon) openRun(spec RunSpec) (*runServer, error) {
+type binding struct {
+	Spec        RunSpec           `json:"spec"`
+	Upstreams   map[string]string `json:"upstreams"`
+	Credentials map[string]string `json:"credentials"`
+}
+
+func (d *Daemon) socketDir(spec RunSpec) (string, error) {
+	dir := filepath.Join(d.runtimeDir, "runs", spec.Run)
+	if socket := filepath.Join(dir, RunSocketName); len(socket) > maxSocketPath {
+		return "", fmt.Errorf("run socket path %s exceeds %d bytes; set a shorter XDG_RUNTIME_DIR", socket, maxSocketPath)
+	}
+	return dir, spec.telemetryContext().Validate()
+}
+
+func (d *Daemon) openRun(spec RunSpec, dir string) (*runServer, error) {
 	receiver, err := telemetry.NewReceiver(spec.telemetryContext(), d.root)
 	if err != nil {
 		return nil, err
@@ -59,14 +76,19 @@ func (d *Daemon) openRun(spec RunSpec) (*runServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(d.runtimeDir, "runs", spec.Run)
-	socket := filepath.Join(dir, RunSocketName)
-	if len(socket) > maxSocketPath {
-		return nil, fmt.Errorf("run socket path %s exceeds %d bytes; set a shorter XDG_RUNTIME_DIR", socket, maxSocketPath)
+	bound := binding{Spec: spec, Upstreams: map[string]string{}, Credentials: map[string]string{}}
+	handlers := map[string]http.Handler{}
+	for agent := range spec.Agents {
+		bound.Upstreams[agent] = d.upstreams[agent].String()
+		handlers[agent], bound.Credentials[agent] = d.modelHandler(spec.Run, agent)
+	}
+	if err := d.audit.run(spec.Run, "run.bound", bound); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create run socket directory: %w", err)
 	}
+	socket := filepath.Join(dir, RunSocketName)
 	_ = os.Remove(socket)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
@@ -79,19 +101,25 @@ func (d *Daemon) openRun(spec RunSpec) (*runServer, error) {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/otlp/", receiver)
-	for agent := range spec.Agents {
+	for agent, handler := range handlers {
 		prefix := modelRoutePrefix + agent
-		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, d.modelHandler(spec.Run, agent))))
+		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, handler)))
 	}
 	statsCtx, stopStats := context.WithCancel(context.Background())
-	run := &runServer{spec: spec, dir: dir, recorder: recorder, stopStats: stopStats, statsDone: make(chan error, 1),
+	watching, stopWatch := context.WithCancel(context.Background())
+	run := &runServer{spec: spec, dir: dir, listener: listener, recorder: recorder, stopStats: stopStats, statsDone: make(chan error, 1), watching: watching, stopWatch: stopWatch,
 		server: &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: runSocketHeaderMax}}
 	go func() { run.statsDone <- receiver.RecordStats(statsCtx, statsInterval) }()
 	go func() { _ = run.server.Serve(listener) }()
 	return run, nil
 }
 
-func (r *runServer) close() error {
+func (r *runServer) detach() {
+	r.stopWatch()
+	_ = r.listener.Close()
+}
+
+func (r *runServer) drain() error {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownBudget)
 	defer cancel()
 	err := r.server.Shutdown(ctx)
@@ -99,7 +127,24 @@ func (r *runServer) close() error {
 		err = r.server.Close()
 	}
 	r.stopStats()
-	return errors.Join(err, <-r.statsDone, r.recorder.Close(), os.RemoveAll(r.dir))
+	return errors.Join(err, <-r.statsDone, r.recorder.Close())
+}
+
+func (d *Daemon) lastBinding(run string) (*RunSpec, error) {
+	dir, err := d.root.RunDir(run)
+	if err != nil {
+		return nil, err
+	}
+	var last *RunSpec
+	_, err = evidence.EachLine(filepath.Join(dir, evidence.AuditFile), func(line []byte) error {
+		var event evidence.RunEvent
+		var bound binding
+		if json.Unmarshal(line, &event) == nil && event.Event == "run.bound" && json.Unmarshal(event.Data, &bound) == nil {
+			last = &bound.Spec
+		}
+		return nil
+	})
+	return last, err
 }
 
 func refuseModel(w http.ResponseWriter, status int, message string) {

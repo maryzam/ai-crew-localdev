@@ -113,11 +113,6 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /runs", d.handleRegister)
 	mux.HandleFunc("POST /runs/{run}/container", d.handleContainer)
-	mux.HandleFunc("DELETE /runs/{run}", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.closeRun(r.PathValue("run"), "closed by request"); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -147,16 +142,14 @@ func (d *Daemon) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) register(spec RunSpec) (Registration, int, error) {
-	if err := evidence.ValidateRun(spec.Run); err != nil {
-		return Registration{}, http.StatusBadRequest, err
-	}
 	for agent := range spec.Agents {
 		if _, ok := d.registry.Find(agent); !ok {
 			return Registration{}, http.StatusBadRequest, fmt.Errorf("unsupported agent %q", agent)
 		}
 	}
-	if d.audit.stopped() {
-		return Registration{}, http.StatusServiceUnavailable, ErrAuditStopped
+	dir, err := d.socketDir(spec)
+	if err != nil {
+		return Registration{}, http.StatusBadRequest, err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -166,10 +159,17 @@ func (d *Daemon) register(spec RunSpec) (Registration, int, error) {
 		}
 		return d.registration(existing), 0, nil
 	}
-	if err := d.audit.run(spec.Run, "run.bound", spec); err != nil {
+	previous, err := d.lastBinding(spec.Run)
+	if err != nil {
+		return Registration{}, http.StatusInternalServerError, err
+	}
+	if previous != nil && !reflect.DeepEqual(*previous, spec) {
+		return Registration{}, http.StatusConflict, fmt.Errorf("run %s was bound to a different context", spec.Run)
+	}
+	run, err := d.openRun(spec, dir)
+	if errors.Is(err, ErrAuditStopped) {
 		return Registration{}, http.StatusServiceUnavailable, err
 	}
-	run, err := d.openRun(spec)
 	if err != nil {
 		return Registration{}, http.StatusInternalServerError, err
 	}
@@ -203,48 +203,69 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid container", http.StatusBadRequest)
 		return
 	}
-	run := r.PathValue("run")
+	if !containerRunning(r.Context(), body.Container) {
+		http.Error(w, "container "+body.Container+" is not running", http.StatusConflict)
+		return
+	}
 	d.mu.Lock()
-	server, ok := d.runs[run]
-	d.mu.Unlock()
+	defer d.mu.Unlock()
+	server, ok := d.runs[r.PathValue("run")]
 	if !ok {
 		http.Error(w, "unknown run", http.StatusNotFound)
 		return
 	}
-	server.watch.Do(func() {
-		go func() {
-			_ = exec.Command("podman", "wait", body.Container).Run()
-			_ = d.closeRun(run, "container stopped")
-		}()
-	})
+	if server.container != "" {
+		if server.container != body.Container {
+			http.Error(w, "run is bound to container "+server.container, http.StatusConflict)
+		}
+		return
+	}
+	server.container = body.Container
+	go func() {
+		reason := "container stopped"
+		if err := exec.CommandContext(server.watching, "podman", "wait", server.container).Run(); err != nil {
+			reason = "container wait failed: " + err.Error()
+		}
+		d.closeServer(server, reason)
+	}()
 }
 
-func (d *Daemon) closeRun(run, reason string) error {
+func containerRunning(ctx context.Context, container string) bool {
+	out, err := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.State.Running}}", container).Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+func (d *Daemon) closeServer(server *runServer, reason string) {
 	d.mu.Lock()
-	server, ok := d.runs[run]
-	delete(d.runs, run)
-	d.mu.Unlock()
-	if !ok {
-		return nil
+	if d.runs[server.spec.Run] != server {
+		d.mu.Unlock()
+		return
 	}
-	return errors.Join(server.close(), d.root.AppendRunEvent(run, "run.socket_closed", map[string]string{"reason": reason}))
+	delete(d.runs, server.spec.Run)
+	server.detach()
+	d.mu.Unlock()
+	err := errors.Join(server.drain(), d.root.AppendRunEvent(server.spec.Run, "run.socket_closed", map[string]string{"reason": reason}))
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "close run %s: %v\n", server.spec.Run, err)
+	}
 }
 
 func (d *Daemon) closeAll() {
 	d.mu.Lock()
-	runs := make([]string, 0, len(d.runs))
-	for run := range d.runs {
-		runs = append(runs, run)
+	servers := make([]*runServer, 0, len(d.runs))
+	for _, server := range d.runs {
+		servers = append(servers, server)
 	}
 	d.mu.Unlock()
-	for _, run := range runs {
-		_ = d.closeRun(run, "broker stopped")
+	for _, server := range servers {
+		d.closeServer(server, "broker stopped")
 	}
 }
 
-func (d *Daemon) modelHandler(run, agent string) http.Handler {
+func (d *Daemon) modelHandler(run, agent string) (http.Handler, string) {
 	recorder := modelAudit{audit: d.audit, run: run, agent: agent}
 	var handler http.Handler
+	var bound string
 	var err error
 	switch agent {
 	case "claude":
@@ -252,12 +273,14 @@ func (d *Daemon) modelHandler(run, agent string) http.Handler {
 		if credential, err = login.Current(d.registry, agent); err == nil {
 			var token modelproxy.Credential
 			if token, err = modelproxy.LoadClaudeSetupToken(credential.Path); err == nil {
+				bound = "generation " + credential.Generation + " sha256 " + credential.SHA256
 				handler, err = modelproxy.NewClaude(modelproxy.ClaudeConfig{Upstream: d.upstreams[agent], Placeholder: d.placeholder(run, agent), Credential: token, Recorder: recorder})
 			}
 		}
 	case "codex":
 		var source *modelproxy.CodexAuthSource
 		if source, err = d.codexSource(); err == nil {
+			bound = "host refresh source"
 			handler, err = modelproxy.NewCodex(modelproxy.CodexConfig{Upstream: d.upstreams[agent], Placeholder: d.placeholder(run, agent), Auth: source, Recorder: recorder})
 		}
 	default:
@@ -265,9 +288,9 @@ func (d *Daemon) modelHandler(run, agent string) http.Handler {
 	}
 	if err != nil {
 		message := fmt.Sprintf("%s host login is unavailable (%v); run 'ai login %s' and restart the task", agent, err, agent)
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { refuseModel(w, http.StatusServiceUnavailable, message) })
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { refuseModel(w, http.StatusServiceUnavailable, message) }), "unavailable"
 	}
-	return handler
+	return handler, bound
 }
 
 func (d *Daemon) codexSource() (*modelproxy.CodexAuthSource, error) {
@@ -280,7 +303,7 @@ func (d *Daemon) codexSource() (*modelproxy.CodexAuthSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	source, err := modelproxy.NewCodexAuthSource(host, custodyAudit{audit: d.audit, agent: "codex"})
+	source, err := modelproxy.NewCodexAuthSource(host, refreshAudit{audit: d.audit, agent: "codex"})
 	if err == nil {
 		d.codex = source
 	}

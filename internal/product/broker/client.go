@@ -9,19 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 )
 
 const (
-	startBudget   = 5 * time.Second
 	requestBudget = 30 * time.Second
-	logLimit      = 0o600
 )
 
 type Client struct {
@@ -39,62 +34,6 @@ func Dial() (*Client, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}
 	return &Client{socket: socket, http: &http.Client{Transport: transport, Timeout: requestBudget}}, nil
-}
-
-func (c *Client) Ensure(ctx context.Context) error {
-	if c.alive() {
-		return nil
-	}
-	if err := c.start(); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(startBudget)
-	for time.Now().Before(deadline) {
-		if c.alive() {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-	return fmt.Errorf("broker did not start within %s; see its log under the ai-crew data directory", startBudget)
-}
-
-func (c *Client) alive() bool {
-	conn, err := net.DialTimeout("unix", c.socket, time.Second)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
-func (c *Client) start() error {
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	data, err := paths.Data()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Join(data, "broker"), 0o700); err != nil {
-		return err
-	}
-	log, err := os.OpenFile(filepath.Join(data, "broker", "broker.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, logLimit)
-	if err != nil {
-		return fmt.Errorf("open broker log: %w", err)
-	}
-	defer func() { _ = log.Close() }()
-	command := exec.Command(executable, "broker")
-	command.Stdout, command.Stderr = log, log
-	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := command.Start(); err != nil {
-		return fmt.Errorf("start broker: %w", err)
-	}
-	return command.Process.Release()
 }
 
 func (c *Client) Register(ctx context.Context, spec RunSpec) (Registration, error) {
