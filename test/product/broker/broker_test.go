@@ -102,7 +102,7 @@ func startHost(t *testing.T) *host {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\ncase \"$1\" in\n" +
-		"container) case \"$5\" in missing*) exit 1 ;; esac; echo true ;;\n" +
+		"container) case \"$5\" in missing*) exit 1 ;; esac; echo \"id-$5-$(cat \"" + base + "/instance-$5\" 2>/dev/null) true\" ;;\n" +
 		"wait) while [ ! -e \"" + base + "/stopped-$2\" ]; do sleep 0.05; done ;;\n" +
 		"*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
@@ -125,7 +125,21 @@ func startHost(t *testing.T) *host {
 
 func (h *host) stopContainer(container string) {
 	h.t.Helper()
-	if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), "stopped-"+container), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), "stopped-id-"+container+"-"), nil, 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *host) replaceContainer(container string) {
+	h.t.Helper()
+	if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), "instance-"+container), []byte("recreated"), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *host) restoreContainer(container string) {
+	h.t.Helper()
+	if err := os.Remove(filepath.Join(filepath.Dir(h.podman), "instance-"+container)); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -385,7 +399,7 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 			container = append(container, event)
 		}
 	}
-	if eventNames(container) != "run.container_bound,run.socket_closed" || !strings.Contains(string(container[0].Data), `"container-a"`) || !strings.Contains(string(container[1].Data), `"container-a"`) {
+	if eventNames(container) != "run.container_bound,run.socket_closed" || !strings.Contains(string(container[0].Data), `"container":"container-a","id":"id-container-a-"`) || !strings.Contains(string(container[1].Data), `"id":"id-container-a-"`) {
 		t.Fatalf("lifecycle does not tie the container to the run: %s", eventNames(lifecycle))
 	}
 	if _, err := h.client.Attach(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "ended") {
@@ -433,6 +447,11 @@ func TestRestartedBrokerReattachesTheMountedSocketWithTheSameContext(t *testing.
 	if err := h.client.BindContainer(context.Background(), "run-a", "container-b"); err == nil {
 		t.Fatal("a re-attached run was bound to another container")
 	}
+	h.replaceContainer("container-a")
+	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err == nil {
+		t.Fatal("a re-attached run was bound to a new container that reuses the old name")
+	}
+	h.restoreContainer("container-a")
 	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err != nil {
 		t.Fatalf("a re-attached run refused its own container: %v", err)
 	}
