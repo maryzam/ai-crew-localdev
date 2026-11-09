@@ -38,9 +38,9 @@ type Registration struct {
 
 func Placeholder(agent string) string {
 	if agent == "claude" {
-		return "sk-ant-oat01-ai-crew-placeholder"
+		return "sk-ant-oat01-ai-crew-placeholder-not-a-credential"
 	}
-	return "ai-crew-" + agent + "-placeholder"
+	return "ai-crew-" + agent + "-placeholder-not-a-credential"
 }
 
 type Daemon struct {

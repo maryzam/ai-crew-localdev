@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
 )
@@ -135,5 +137,39 @@ func TestCodexHostRefreshPublishesThroughLoginCustody(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(paths.AgentRoot, generation)); !os.IsNotExist(err) {
 		t.Fatal("superseded generation kept")
+	}
+}
+
+type unusedCodexSource struct{}
+
+func (unusedCodexSource) Resolve(context.Context) (modelproxy.CodexCredential, error) {
+	return modelproxy.CodexCredential{}, fmt.Errorf("unused")
+}
+
+func (unusedCodexSource) Invalidate(string) {}
+
+func TestEveryAgentPlaceholderIsAcceptedByItsModelProxy(t *testing.T) {
+	upstream, _ := url.Parse("https://provider.example")
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("sk-ant-oat01-host-credential-for-the-placeholder-check\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credential, err := modelproxy.LoadClaudeSetupToken(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &custodyRecorder{}
+	for _, agent := range agents.Default().All() {
+		switch agent.Name {
+		case "claude":
+			_, err = modelproxy.NewClaude(modelproxy.ClaudeConfig{Upstream: upstream, Placeholder: broker.Placeholder(agent.Name), Credential: credential, Recorder: recorder})
+		case "codex":
+			_, err = modelproxy.NewCodex(modelproxy.CodexConfig{Upstream: upstream, Placeholder: broker.Placeholder(agent.Name), Auth: unusedCodexSource{}, Recorder: recorder})
+		default:
+			err = fmt.Errorf("no model proxy check for %s", agent.Name)
+		}
+		if err != nil {
+			t.Fatalf("%s placeholder %q is refused by its model proxy: %v", agent.Name, broker.Placeholder(agent.Name), err)
+		}
 	}
 }
