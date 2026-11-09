@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
+	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
 )
@@ -49,7 +52,12 @@ type runServer struct {
 	statsDone chan error
 	watching  context.Context
 	stopWatch context.CancelFunc
-	container string
+	container containerBinding
+}
+
+type containerBinding struct {
+	Container string `json:"container"`
+	ID        string `json:"id"`
 }
 
 type binding struct {
@@ -66,7 +74,7 @@ func (d *Daemon) socketDir(spec RunSpec) (string, error) {
 	return dir, spec.telemetryContext().Validate()
 }
 
-func (d *Daemon) openRun(spec RunSpec, dir string) (*runServer, error) {
+func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	receiver, err := telemetry.NewReceiver(spec.telemetryContext(), d.root)
 	if err != nil {
 		return nil, err
@@ -81,7 +89,7 @@ func (d *Daemon) openRun(spec RunSpec, dir string) (*runServer, error) {
 		bound.Upstreams[agent] = d.upstreams[agent].String()
 		handlers[agent], bound.Credentials[agent] = d.modelHandler(spec.Run, agent)
 	}
-	if err := d.audit.run(spec.Run, "run.bound", bound); err != nil {
+	if err := d.audit.run(spec.Run, event, bound); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -127,6 +135,67 @@ func (r *runServer) drain() error {
 	}
 	r.stopStats()
 	return errors.Join(err, <-r.statsDone, r.recorder.Close())
+}
+
+type history struct {
+	spec       RunSpec
+	bindings   int
+	containers int
+	container  containerBinding
+	ended      bool
+	malformed  int
+}
+
+func (d *Daemon) replay(dir string) (history, error) {
+	var past history
+	d.audit.mu.Lock()
+	defer d.audit.mu.Unlock()
+	malformed, err := evidence.EachLine(filepath.Join(dir, evidence.AuditFile), past.apply)
+	past.malformed = malformed
+	return past, err
+}
+
+func (h *history) apply(line []byte) error {
+	var event evidence.RunEvent
+	if err := json.Unmarshal(line, &event); err != nil {
+		return err
+	}
+	switch event.Event {
+	case "run.bound":
+		var bound binding
+		if err := json.Unmarshal(event.Data, &bound); err != nil {
+			return err
+		}
+		h.bindings++
+		h.spec = bound.Spec
+	case "run.container_bound":
+		var bound containerBinding
+		if err := json.Unmarshal(event.Data, &bound); err != nil || bound.Container == "" || bound.ID == "" {
+			return errors.New("unreadable container binding")
+		}
+		h.containers++
+		h.container = bound
+	case "run.ended":
+		h.ended = true
+	}
+	return nil
+}
+
+func (h history) refusal(spec RunSpec, registry agents.Registry) string {
+	switch {
+	case h.malformed > 0:
+		return fmt.Sprintf("its audit has %d unreadable records", h.malformed)
+	case h.bindings != 1 || h.containers != 1:
+		return "its audit does not hold exactly one run binding and one container binding"
+	case !reflect.DeepEqual(h.spec, spec):
+		return "the requested context differs from the recorded binding"
+	}
+	for agent, version := range spec.Agents {
+		if known, ok := registry.Find(agent); !ok || known.Version != version {
+			return agent + " " + version + " is no longer the accepted version"
+		}
+	}
+	return ""
 }
 
 func refuseModel(w http.ResponseWriter, status int, message string) {
