@@ -54,6 +54,7 @@ type Daemon struct {
 	upstreams  map[string]*url.URL
 	mu         sync.Mutex
 	runs       map[string]*runServer
+	stopping   bool
 	codexMu    sync.Mutex
 	codex      *modelproxy.CodexAuthSource
 }
@@ -176,6 +177,9 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.stopping {
+		return Registration{}, http.StatusServiceUnavailable, errors.New("the broker is stopping")
+	}
 	if existing, ok := d.runs[spec.Run]; ok {
 		if create {
 			return Registration{}, http.StatusConflict, fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run)
@@ -198,23 +202,25 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 }
 
 type observation struct {
-	container containerBinding
-	id        string
-	running   bool
-	err       error
+	recorded containerBinding
+	current  containerBinding
+	running  bool
+	err      error
 }
 
 func (d *Daemon) observe(evidenceDir string) observation {
-	past, err := d.replay(evidenceDir)
+	past, err := replay(evidenceDir)
 	if err != nil || past.containers != 1 {
 		return observation{err: errors.Join(err, errors.New("no single container binding"))}
 	}
-	id, running, err := inspectContainer(past.container.Container)
-	return observation{container: past.container, id: id, running: running, err: err}
+	current, running, err := inspectContainer(past.container.Container)
+	return observation{recorded: past.container, current: current, running: running, err: err}
 }
 
 func (d *Daemon) rebind(spec RunSpec, dir, evidenceDir string, seen observation) (Registration, int, error) {
-	past, err := d.replay(evidenceDir)
+	d.audit.mu.Lock()
+	past, err := replay(evidenceDir)
+	d.audit.mu.Unlock()
 	if err != nil {
 		return Registration{}, http.StatusInternalServerError, err
 	}
@@ -222,10 +228,10 @@ func (d *Daemon) rebind(spec RunSpec, dir, evidenceDir string, seen observation)
 		return Registration{}, http.StatusGone, fmt.Errorf("run %s has ended; start a new run", spec.Run)
 	}
 	reason := past.refusal(spec, d.registry)
-	if reason == "" && (seen.err != nil || seen.container != past.container) {
+	if reason == "" && (seen.err != nil || seen.recorded != past.container) {
 		return Registration{}, http.StatusServiceUnavailable, fmt.Errorf("cannot confirm the container of run %s; try again: %v", spec.Run, seen.err)
 	}
-	if reason == "" && (!seen.running || seen.id != past.container.ID) {
+	if reason == "" && (!seen.running || seen.current != past.container) {
 		reason = "container " + past.container.Container + " is no longer the running instance the run was bound to"
 	}
 	if reason == "" {
@@ -264,7 +270,7 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid container", http.StatusBadRequest)
 		return
 	}
-	id, running, err := inspectContainer(body.Container)
+	current, running, err := inspectContainer(body.Container)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -281,17 +287,16 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if server.container.ID != "" {
-		if server.container.ID != id {
+		if server.container != current {
 			http.Error(w, "run is bound to another container instance than "+body.Container, http.StatusConflict)
 		}
 		return
 	}
-	bound := containerBinding{Container: body.Container, ID: id}
-	if err := d.audit.run(server.spec.Run, "run.container_bound", bound); err != nil {
+	if err := d.audit.run(server.spec.Run, "run.container_bound", current); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	d.watch(server, bound)
+	d.watch(server, current)
 }
 
 func (d *Daemon) watch(server *runServer, bound containerBinding) {
@@ -301,7 +306,7 @@ func (d *Daemon) watch(server *runServer, bound containerBinding) {
 		if server.watching.Err() != nil {
 			return
 		}
-		if id, running, err := inspectContainer(bound.Container); err != nil || (running && id == bound.ID) {
+		if current, running, err := inspectContainer(bound.Container); err != nil || (running && current == bound) {
 			d.closeServer(server, "run.broker_disconnected", "the container watch failed while the container still runs")
 			return
 		}
@@ -309,21 +314,21 @@ func (d *Daemon) watch(server *runServer, bound containerBinding) {
 	}()
 }
 
-func inspectContainer(container string) (string, bool, error) {
+func inspectContainer(container string) (containerBinding, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), inspectBudget)
 	defer cancel()
 	var stderr bytes.Buffer
-	inspect := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.Id}} {{.State.Running}}", "--", container)
+	inspect := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.Id}} {{.State.Running}} {{.State.StartedAt.UnixNano}}", "--", container)
 	inspect.Stderr = &stderr
 	out, err := inspect.Output()
 	if err != nil && strings.Contains(stderr.String(), "no such container") {
-		return "", false, nil
+		return containerBinding{}, false, nil
 	}
 	fields := strings.Fields(string(out))
-	if err != nil || len(fields) != 2 {
-		return "", false, fmt.Errorf("inspect container %s: %v %s", container, err, bytes.TrimSpace(stderr.Bytes()))
+	if err != nil || len(fields) != 3 {
+		return containerBinding{}, false, fmt.Errorf("inspect container %s: %v %s", container, err, bytes.TrimSpace(stderr.Bytes()))
 	}
-	return fields[0], fields[1] == "true", nil
+	return containerBinding{Container: container, ID: fields[0], Started: fields[2]}, fields[1] == "true", nil
 }
 
 func (d *Daemon) closeServer(server *runServer, event, reason string) {
@@ -343,6 +348,7 @@ func (d *Daemon) closeServer(server *runServer, event, reason string) {
 
 func (d *Daemon) closeAll() {
 	d.mu.Lock()
+	d.stopping = true
 	servers := make([]*runServer, 0, len(d.runs))
 	for _, server := range d.runs {
 		servers = append(servers, server)

@@ -59,6 +59,7 @@ type runServer struct {
 type containerBinding struct {
 	Container string `json:"container"`
 	ID        string `json:"id"`
+	Started   string `json:"started"`
 }
 
 type binding struct {
@@ -147,10 +148,8 @@ type history struct {
 	malformed  int
 }
 
-func (d *Daemon) replay(dir string) (history, error) {
+func replay(dir string) (history, error) {
 	var past history
-	d.audit.mu.Lock()
-	defer d.audit.mu.Unlock()
 	malformed, err := evidence.EachLine(filepath.Join(dir, evidence.AuditFile), past.apply)
 	past.malformed = malformed
 	return past, err
@@ -171,7 +170,7 @@ func (h *history) apply(line []byte) error {
 		h.spec = bound.Spec
 	case "run.container_bound":
 		var bound containerBinding
-		if err := json.Unmarshal(event.Data, &bound); err != nil || bound.Container == "" || strings.HasPrefix(bound.Container, "-") || bound.ID == "" {
+		if err := json.Unmarshal(event.Data, &bound); err != nil || bound.Container == "" || strings.HasPrefix(bound.Container, "-") || bound.ID == "" || bound.Started == "" {
 			return errors.New("unreadable container binding")
 		}
 		h.containers++
