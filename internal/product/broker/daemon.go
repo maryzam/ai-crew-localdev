@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 const (
 	ControlSocketName = "broker.sock"
 	specLimit         = 64 << 10
+	inspectBudget     = 10 * time.Second
 )
 
 var defaultUpstreams = map[string]string{"claude": "https://api.anthropic.com", "codex": "https://chatgpt.com"}
@@ -52,7 +54,6 @@ type Daemon struct {
 	upstreams  map[string]*url.URL
 	mu         sync.Mutex
 	runs       map[string]*runServer
-	stopping   bool
 	codexMu    sync.Mutex
 	codex      *modelproxy.CodexAuthSource
 }
@@ -145,7 +146,7 @@ func (d *Daemon) handleRegister(create bool) http.HandlerFunc {
 			http.Error(w, "run spec does not name the run being attached", http.StatusBadRequest)
 			return
 		}
-		registration, status, err := d.register(r.Context(), spec, create)
+		registration, status, err := d.register(spec, create)
 		if err != nil {
 			http.Error(w, err.Error(), status)
 			return
@@ -155,7 +156,7 @@ func (d *Daemon) handleRegister(create bool) http.HandlerFunc {
 	}
 }
 
-func (d *Daemon) register(ctx context.Context, spec RunSpec, create bool) (Registration, int, error) {
+func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) {
 	for agent := range spec.Agents {
 		if _, ok := d.registry.Find(agent); !ok {
 			return Registration{}, http.StatusBadRequest, fmt.Errorf("unsupported agent %q", agent)
@@ -165,11 +166,16 @@ func (d *Daemon) register(ctx context.Context, spec RunSpec, create bool) (Regis
 	if err != nil {
 		return Registration{}, http.StatusBadRequest, err
 	}
+	evidenceDir, err := d.root.RunDir(spec.Run)
+	if err != nil {
+		return Registration{}, http.StatusBadRequest, err
+	}
+	var seen observation
+	if !create {
+		seen = d.observe(evidenceDir)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.stopping {
-		return Registration{}, http.StatusServiceUnavailable, errors.New("the broker is stopping")
-	}
 	if existing, ok := d.runs[spec.Run]; ok {
 		if create {
 			return Registration{}, http.StatusConflict, fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run)
@@ -179,23 +185,35 @@ func (d *Daemon) register(ctx context.Context, spec RunSpec, create bool) (Regis
 		}
 		return d.registration(existing), 0, nil
 	}
-	evidenceDir, err := d.root.RunDir(spec.Run)
-	if err != nil {
-		return Registration{}, http.StatusBadRequest, err
-	}
 	_, err = os.Lstat(evidenceDir)
 	switch {
 	case !create && errors.Is(err, os.ErrNotExist):
 		return Registration{}, http.StatusGone, fmt.Errorf("run %s does not exist; start a new run", spec.Run)
 	case !create:
-		return d.rebind(ctx, spec, dir, evidenceDir)
+		return d.rebind(spec, dir, evidenceDir, seen)
 	case !errors.Is(err, os.ErrNotExist):
 		return Registration{}, http.StatusConflict, errors.Join(fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run), err)
 	}
 	return d.serve(spec, dir, "run.bound", containerBinding{})
 }
 
-func (d *Daemon) rebind(ctx context.Context, spec RunSpec, dir, evidenceDir string) (Registration, int, error) {
+type observation struct {
+	container containerBinding
+	id        string
+	running   bool
+	err       error
+}
+
+func (d *Daemon) observe(evidenceDir string) observation {
+	past, err := d.replay(evidenceDir)
+	if err != nil || past.containers != 1 {
+		return observation{err: errors.Join(err, errors.New("no single container binding"))}
+	}
+	id, running, err := inspectContainer(past.container.Container)
+	return observation{container: past.container, id: id, running: running, err: err}
+}
+
+func (d *Daemon) rebind(spec RunSpec, dir, evidenceDir string, seen observation) (Registration, int, error) {
 	past, err := d.replay(evidenceDir)
 	if err != nil {
 		return Registration{}, http.StatusInternalServerError, err
@@ -204,10 +222,11 @@ func (d *Daemon) rebind(ctx context.Context, spec RunSpec, dir, evidenceDir stri
 		return Registration{}, http.StatusGone, fmt.Errorf("run %s has ended; start a new run", spec.Run)
 	}
 	reason := past.refusal(spec, d.registry)
-	if reason == "" {
-		if id, running := runningContainer(ctx, past.container.Container); !running || id != past.container.ID {
-			reason = "container " + past.container.Container + " is no longer the running instance the run was bound to"
-		}
+	if reason == "" && (seen.err != nil || seen.container != past.container) {
+		return Registration{}, http.StatusServiceUnavailable, fmt.Errorf("cannot confirm the container of run %s; try again: %v", spec.Run, seen.err)
+	}
+	if reason == "" && (!seen.running || seen.id != past.container.ID) {
+		reason = "container " + past.container.Container + " is no longer the running instance the run was bound to"
 	}
 	if reason == "" {
 		return d.serve(spec, dir, "run.broker_rebound", past.container)
@@ -245,7 +264,11 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid container", http.StatusBadRequest)
 		return
 	}
-	id, running := runningContainer(r.Context(), body.Container)
+	id, running, err := inspectContainer(body.Container)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if !running {
 		http.Error(w, "container "+body.Container+" is not running", http.StatusConflict)
 		return
@@ -278,7 +301,7 @@ func (d *Daemon) watch(server *runServer, bound containerBinding) {
 		if server.watching.Err() != nil {
 			return
 		}
-		if id, running := runningContainer(context.Background(), bound.Container); running && id == bound.ID {
+		if id, running, err := inspectContainer(bound.Container); err != nil || (running && id == bound.ID) {
 			d.closeServer(server, "run.broker_disconnected", "the container watch failed while the container still runs")
 			return
 		}
@@ -286,13 +309,21 @@ func (d *Daemon) watch(server *runServer, bound containerBinding) {
 	}()
 }
 
-func runningContainer(ctx context.Context, container string) (string, bool) {
-	out, err := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.Id}} {{.State.Running}}", container).Output()
-	fields := strings.Fields(string(out))
-	if err != nil || len(fields) != 2 || fields[1] != "true" {
-		return "", false
+func inspectContainer(container string) (string, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), inspectBudget)
+	defer cancel()
+	var stderr bytes.Buffer
+	inspect := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.Id}} {{.State.Running}}", "--", container)
+	inspect.Stderr = &stderr
+	out, err := inspect.Output()
+	if err != nil && strings.Contains(stderr.String(), "no such container") {
+		return "", false, nil
 	}
-	return fields[0], true
+	fields := strings.Fields(string(out))
+	if err != nil || len(fields) != 2 {
+		return "", false, fmt.Errorf("inspect container %s: %v %s", container, err, bytes.TrimSpace(stderr.Bytes()))
+	}
+	return fields[0], fields[1] == "true", nil
 }
 
 func (d *Daemon) closeServer(server *runServer, event, reason string) {
@@ -312,7 +343,6 @@ func (d *Daemon) closeServer(server *runServer, event, reason string) {
 
 func (d *Daemon) closeAll() {
 	d.mu.Lock()
-	d.stopping = true
 	servers := make([]*runServer, 0, len(d.runs))
 	for _, server := range d.runs {
 		servers = append(servers, server)

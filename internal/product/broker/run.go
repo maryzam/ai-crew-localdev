@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
@@ -170,7 +171,7 @@ func (h *history) apply(line []byte) error {
 		h.spec = bound.Spec
 	case "run.container_bound":
 		var bound containerBinding
-		if err := json.Unmarshal(event.Data, &bound); err != nil || bound.Container == "" || bound.ID == "" {
+		if err := json.Unmarshal(event.Data, &bound); err != nil || bound.Container == "" || strings.HasPrefix(bound.Container, "-") || bound.ID == "" {
 			return errors.New("unreadable container binding")
 		}
 		h.containers++
