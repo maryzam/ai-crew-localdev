@@ -284,8 +284,8 @@ func TestRunSocketServesModelsAndTelemetryUnderHostAuthority(t *testing.T) {
 	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("a second run was created under an existing run ID: %v", err)
 	}
-	if again := h.attach("run-a"); again.SocketDir != registration.SocketDir || again.Placeholders["claude"] != registration.Placeholders["claude"] {
-		t.Fatal("re-registering the same run changed its socket or placeholder")
+	if again := h.attach("run-a"); again.SocketDir != registration.SocketDir {
+		t.Fatal("re-attaching the same run changed its socket")
 	}
 	changed := spec("run-a")
 	changed.Repository = "example/other"
@@ -293,7 +293,7 @@ func TestRunSocketServesModelsAndTelemetryUnderHostAuthority(t *testing.T) {
 		t.Fatal("a live run was rebound to another repository")
 	}
 	client := runClient(registration)
-	status, body := post(t, client, "/model/claude/v1/messages", registration.Placeholders["claude"], "application/json", `{"messages":[]}`)
+	status, body := post(t, client, "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", `{"messages":[]}`)
 	if status != http.StatusOK || !strings.Contains(body, `"ok"`) {
 		t.Fatalf("model request returned %d %s", status, body)
 	}
@@ -333,16 +333,19 @@ func TestRunSocketServesModelsAndTelemetryUnderHostAuthority(t *testing.T) {
 	}
 }
 
-func TestRunSocketRefusesAnotherRunsPlaceholder(t *testing.T) {
+func TestRunSocketRefusesTokensOtherThanThePlaceholder(t *testing.T) {
 	h := startHost(t)
 	a := h.register("run-a")
-	b := h.register("run-b")
-	if a.Placeholders["claude"] == b.Placeholders["claude"] || a.SocketDir == b.SocketDir {
-		t.Fatal("runs share a placeholder or socket")
+	if b := h.register("run-b"); a.SocketDir == b.SocketDir {
+		t.Fatal("runs share a socket")
 	}
-	status, _ := post(t, runClient(a), "/model/claude/v1/messages", b.Placeholders["claude"], "application/json", `{}`)
-	if status != http.StatusForbidden || len(h.provider.calls()) != 0 {
-		t.Fatalf("run A's socket accepted run B's placeholder: %d", status)
+	for _, forged := range []string{"", "sk-ant-oat01-forged", hostToken} {
+		if status, _ := post(t, runClient(a), "/model/claude/v1/messages", forged, "application/json", `{}`); status != http.StatusForbidden {
+			t.Fatalf("the run socket accepted %q instead of the placeholder: %d", forged, status)
+		}
+	}
+	if len(h.provider.calls()) != 0 {
+		t.Fatal("a request without the placeholder reached the provider")
 	}
 }
 
@@ -352,7 +355,7 @@ func TestAuditFailureStopsModelAccessAndNewRuns(t *testing.T) {
 	if err := os.Chmod(filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile), 0o400); err != nil {
 		t.Fatal(err)
 	}
-	status, _ := post(t, runClient(registration), "/model/claude/v1/messages", registration.Placeholders["claude"], "application/json", `{}`)
+	status, _ := post(t, runClient(registration), "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", `{}`)
 	if status != http.StatusServiceUnavailable || len(h.provider.calls()) != 0 {
 		t.Fatalf("model access continued without durable audit: %d", status)
 	}
@@ -415,7 +418,7 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 		t.Fatalf("a run whose container stopped was created again: %v", err)
 	}
 	h.stop()
-	if status, _ := post(t, runClient(b), "/model/claude/v1/messages", b.Placeholders["claude"], "application/json", `{}`); status != 0 {
+	if status, _ := post(t, runClient(b), "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", `{}`); status != 0 {
 		t.Fatalf("model request succeeded with the broker down: %d", status)
 	}
 	if len(h.provider.calls()) != 0 {
@@ -443,7 +446,7 @@ func TestRestartedBrokerEndsEveryRunItHeld(t *testing.T) {
 	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("a restarted broker created a second run under an existing run ID: %v", err)
 	}
-	if status, _ := post(t, runClient(before), "/model/claude/v1/messages", before.Placeholders["claude"], "application/json", `{}`); status != 0 {
+	if status, _ := post(t, runClient(before), "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", `{}`); status != 0 {
 		t.Fatalf("an ended run still reached the model proxy: %d", status)
 	}
 	audit := events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile))
