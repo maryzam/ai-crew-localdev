@@ -2,10 +2,6 @@ package broker
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +26,6 @@ import (
 
 const (
 	ControlSocketName = "broker.sock"
-	placeholderKey    = "placeholder.key"
 	specLimit         = 64 << 10
 	bindBudget        = 2 * time.Minute
 )
@@ -38,8 +33,14 @@ const (
 var defaultUpstreams = map[string]string{"claude": "https://api.anthropic.com", "codex": "https://chatgpt.com"}
 
 type Registration struct {
-	SocketDir    string            `json:"socket_dir"`
-	Placeholders map[string]string `json:"placeholders"`
+	SocketDir string `json:"socket_dir"`
+}
+
+func Placeholder(agent string) string {
+	if agent == "claude" {
+		return "sk-ant-oat01-ai-crew-placeholder"
+	}
+	return "ai-crew-" + agent + "-placeholder"
 }
 
 type Daemon struct {
@@ -49,7 +50,6 @@ type Daemon struct {
 	runtimeDir string
 	configDir  string
 	stateDir   string
-	key        []byte
 	upstreams  map[string]*url.URL
 	mu         sync.Mutex
 	runs       map[string]*runServer
@@ -92,8 +92,7 @@ func New(registry agents.Registry) (*Daemon, error) {
 			return nil, err
 		}
 	}
-	d.key, err = loadOrCreateKey(filepath.Join(d.stateDir, placeholderKey))
-	return d, err
+	return d, nil
 }
 
 func (d *Daemon) Serve(ctx context.Context) error {
@@ -193,21 +192,7 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 }
 
 func (d *Daemon) registration(run *runServer) Registration {
-	placeholders := map[string]string{}
-	for agent := range run.spec.Agents {
-		placeholders[agent] = d.placeholder(run.spec.Run, agent)
-	}
-	return Registration{SocketDir: run.dir, Placeholders: placeholders}
-}
-
-func (d *Daemon) placeholder(run, agent string) string {
-	mac := hmac.New(sha256.New, d.key)
-	_, _ = mac.Write([]byte(agent + "\x00" + run))
-	prefix := "ai-crew-" + agent + "-"
-	if agent == "claude" {
-		prefix = "sk-ant-oat01-ai-crew-"
-	}
-	return prefix + hex.EncodeToString(mac.Sum(nil))[:40]
+	return Registration{SocketDir: run.dir}
 }
 
 func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
@@ -305,7 +290,7 @@ func (d *Daemon) modelHandler(run, agent string) (http.Handler, string) {
 
 func (d *Daemon) buildModelHandler(run, agent string) (http.Handler, string, error) {
 	recorder := modelAudit{audit: d.audit, run: run, agent: agent}
-	placeholder := d.placeholder(run, agent)
+	placeholder := Placeholder(agent)
 	switch agent {
 	case "claude":
 		credential, err := login.Current(d.registry, agent)
@@ -344,33 +329,4 @@ func (d *Daemon) codexSource() (*modelproxy.CodexAuthSource, error) {
 		d.codex = source
 	}
 	return source, err
-}
-
-func loadOrCreateKey(path string) ([]byte, error) {
-	key, err := securefile.ReadOwnerOnly(path, 64)
-	if err == nil && len(key) != 32 {
-		err = errors.New("must hold 32 bytes")
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		if err != nil {
-			return nil, fmt.Errorf("placeholder key %s: %w", path, err)
-		}
-		return key, nil
-	}
-	key = make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return nil, err
-	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		return loadOrCreateKey(path)
-	}
-	if err != nil {
-		return nil, err
-	}
-	_, err = file.Write(key)
-	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
-		return nil, errors.Join(err, os.Remove(path))
-	}
-	return key, securefile.SyncDirectory(filepath.Dir(path))
 }
