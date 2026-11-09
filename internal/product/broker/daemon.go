@@ -53,6 +53,7 @@ type Daemon struct {
 	upstreams  map[string]*url.URL
 	mu         sync.Mutex
 	runs       map[string]*runServer
+	stopping   bool
 	codexMu    sync.Mutex
 	codex      *modelproxy.CodexAuthSource
 }
@@ -115,15 +116,22 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	mux.HandleFunc("POST /runs/{run}/attach", d.handleRegister(false))
 	mux.HandleFunc("POST /runs/{run}/container", d.handleContainer)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		<-ctx.Done()
-		_ = server.Close()
-	}()
-	err = server.Serve(listener)
-	d.closeAll()
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err := <-served:
+		d.closeAll()
+		return err
+	case <-ctx.Done():
 	}
+	shutdown, cancel := context.WithTimeout(context.Background(), shutdownBudget)
+	defer cancel()
+	err = server.Shutdown(shutdown)
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = server.Close()
+	}
+	<-served
+	d.closeAll()
 	return err
 }
 
@@ -138,7 +146,7 @@ func (d *Daemon) handleRegister(create bool) http.HandlerFunc {
 			http.Error(w, "run spec does not name the run being attached", http.StatusBadRequest)
 			return
 		}
-		registration, status, err := d.register(spec, create)
+		registration, status, err := d.register(r.Context(), spec, create)
 		if err != nil {
 			http.Error(w, err.Error(), status)
 			return
@@ -148,7 +156,7 @@ func (d *Daemon) handleRegister(create bool) http.HandlerFunc {
 	}
 }
 
-func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) {
+func (d *Daemon) register(ctx context.Context, spec RunSpec, create bool) (Registration, int, error) {
 	for agent := range spec.Agents {
 		if _, ok := d.registry.Find(agent); !ok {
 			return Registration{}, http.StatusBadRequest, fmt.Errorf("unsupported agent %q", agent)
@@ -160,6 +168,9 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.stopping {
+		return Registration{}, http.StatusServiceUnavailable, errors.New("the broker is stopping")
+	}
 	if existing, ok := d.runs[spec.Run]; ok {
 		if create {
 			return Registration{}, http.StatusConflict, fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run)
@@ -169,22 +180,55 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 		}
 		return d.registration(existing), 0, nil
 	}
-	if !create {
-		return Registration{}, http.StatusGone, fmt.Errorf("run %s has ended; start a new run", spec.Run)
-	}
 	evidenceDir, err := d.root.RunDir(spec.Run)
 	if err != nil {
 		return Registration{}, http.StatusBadRequest, err
 	}
-	if _, err := os.Lstat(evidenceDir); !errors.Is(err, os.ErrNotExist) {
+	_, err = os.Lstat(evidenceDir)
+	switch {
+	case !create && errors.Is(err, os.ErrNotExist):
+		return Registration{}, http.StatusGone, fmt.Errorf("run %s does not exist; start a new run", spec.Run)
+	case !create:
+		return d.rebind(ctx, spec, dir, evidenceDir)
+	case !errors.Is(err, os.ErrNotExist):
 		return Registration{}, http.StatusConflict, errors.Join(fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run), err)
 	}
-	run, err := d.openRun(spec, dir)
+	return d.serve(spec, dir, "run.bound", containerBinding{})
+}
+
+func (d *Daemon) rebind(ctx context.Context, spec RunSpec, dir, evidenceDir string) (Registration, int, error) {
+	past, err := d.replay(evidenceDir)
+	if err != nil {
+		return Registration{}, http.StatusInternalServerError, err
+	}
+	if past.ended {
+		return Registration{}, http.StatusGone, fmt.Errorf("run %s has ended; start a new run", spec.Run)
+	}
+	reason := past.refusal(spec, d.registry)
+	if reason == "" {
+		if id, running := runningContainer(ctx, past.container.Container); !running || id != past.container.ID {
+			reason = "container " + past.container.Container + " is no longer the running instance the run was bound to"
+		}
+	}
+	if reason == "" {
+		return d.serve(spec, dir, "run.broker_rebound", past.container)
+	}
+	if err := d.audit.run(spec.Run, "run.ended", map[string]string{"reason": reason, "id": past.container.ID}); err != nil {
+		return Registration{}, http.StatusServiceUnavailable, err
+	}
+	return Registration{}, http.StatusGone, fmt.Errorf("run %s has ended because %s; start a new run", spec.Run, reason)
+}
+
+func (d *Daemon) serve(spec RunSpec, dir, event string, container containerBinding) (Registration, int, error) {
+	run, err := d.openRun(spec, dir, event)
 	if errors.Is(err, ErrAuditStopped) {
 		return Registration{}, http.StatusServiceUnavailable, err
 	}
 	if err != nil {
 		return Registration{}, http.StatusInternalServerError, err
+	}
+	if container.ID != "" {
+		d.watch(run, container)
 	}
 	d.runs[spec.Run] = run
 	time.AfterFunc(bindBudget, func() { d.closeUnbound(run) })
@@ -215,23 +259,32 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown run", http.StatusNotFound)
 		return
 	}
-	if server.container != "" {
-		if server.container != id {
+	if server.container.ID != "" {
+		if server.container.ID != id {
 			http.Error(w, "run is bound to another container instance than "+body.Container, http.StatusConflict)
 		}
 		return
 	}
-	if err := d.audit.run(server.spec.Run, "run.container_bound", map[string]string{"container": body.Container, "id": id}); err != nil {
+	bound := containerBinding{Container: body.Container, ID: id}
+	if err := d.audit.run(server.spec.Run, "run.container_bound", bound); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	server.container = id
+	d.watch(server, bound)
+}
+
+func (d *Daemon) watch(server *runServer, bound containerBinding) {
+	server.container = bound
 	go func() {
-		reason := "container stopped"
-		if err := exec.CommandContext(server.watching, "podman", "wait", server.container).Run(); err != nil {
-			reason = "container wait failed: " + err.Error()
+		_ = exec.CommandContext(server.watching, "podman", "wait", bound.ID).Run()
+		if server.watching.Err() != nil {
+			return
 		}
-		d.closeServer(server, reason)
+		if id, running := runningContainer(context.Background(), bound.Container); running && id == bound.ID {
+			d.closeServer(server, "run.broker_disconnected", "the container watch failed while the container still runs")
+			return
+		}
+		d.closeServer(server, "run.ended", "container stopped")
 	}()
 }
 
@@ -245,14 +298,14 @@ func runningContainer(ctx context.Context, container string) (string, bool) {
 }
 
 func (d *Daemon) closeUnbound(server *runServer) {
-	d.closeWhere(server, "no container was bound within "+bindBudget.String(), func() bool { return server.container == "" })
+	d.closeWhere(server, "run.ended", "no container was bound within "+bindBudget.String(), func() bool { return server.container.ID == "" })
 }
 
-func (d *Daemon) closeServer(server *runServer, reason string) {
-	d.closeWhere(server, reason, func() bool { return true })
+func (d *Daemon) closeServer(server *runServer, event, reason string) {
+	d.closeWhere(server, event, reason, func() bool { return true })
 }
 
-func (d *Daemon) closeWhere(server *runServer, reason string, still func() bool) {
+func (d *Daemon) closeWhere(server *runServer, event, reason string, still func() bool) {
 	d.mu.Lock()
 	if d.runs[server.spec.Run] != server || !still() {
 		d.mu.Unlock()
@@ -260,7 +313,7 @@ func (d *Daemon) closeWhere(server *runServer, reason string, still func() bool)
 	}
 	delete(d.runs, server.spec.Run)
 	server.detach()
-	recorded := d.audit.run(server.spec.Run, "run.socket_closed", map[string]string{"reason": reason, "id": server.container})
+	recorded := d.audit.run(server.spec.Run, event, map[string]string{"reason": reason, "id": server.container.ID})
 	d.mu.Unlock()
 	if err := errors.Join(recorded, server.drain()); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "close run %s: %v\n", server.spec.Run, err)
@@ -269,13 +322,14 @@ func (d *Daemon) closeWhere(server *runServer, reason string, still func() bool)
 
 func (d *Daemon) closeAll() {
 	d.mu.Lock()
+	d.stopping = true
 	servers := make([]*runServer, 0, len(d.runs))
 	for _, server := range d.runs {
 		servers = append(servers, server)
 	}
 	d.mu.Unlock()
 	for _, server := range servers {
-		d.closeServer(server, "broker stopped")
+		d.closeServer(server, "run.broker_disconnected", "broker stopped")
 	}
 }
 

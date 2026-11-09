@@ -310,6 +310,9 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if entries, err := os.ReadDir(filepath.Join(dir, "wire")); err != nil || len(entries) == 0 {
 		t.Fatalf("wire capture stored nothing: %v", err)
 	}
+	if _, err := o.run("up", "--task", "check", "--", "sh", "-c", "echo progress >/tmp/in-container-progress"); err != nil {
+		t.Fatalf("record in-container progress: %v", err)
+	}
 	if err := exec.Command("pkill", "-TERM", "-f", o.ai+" broker").Run(); err != nil {
 		t.Fatalf("stop broker: %v", err)
 	}
@@ -323,11 +326,14 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if out, err := o.run("up", "--task", "check", "--", "claude", "-p", "After restart.", "--output-format", "text"); err != nil || !strings.Contains(out, modelAnswer) {
 		t.Fatalf("ai up after a broker restart: %v %q", err, out)
 	}
-	if restarted := runDirs(t, o.evidence); len(restarted) != 2 {
-		t.Fatalf("a broker restart did not replace the run: %v", restarted)
+	if kept, err := o.run("up", "--task", "check", "--", "cat", "/tmp/in-container-progress"); err != nil || strings.TrimSpace(kept) != "progress" {
+		t.Fatalf("a broker restart lost in-container progress: %v %q", err, kept)
 	}
-	if ended, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(ended, []byte(`"broker stopped"`)) {
-		t.Fatalf("the first run does not record ending with its broker: %v", err)
+	if resumed := runDirs(t, o.evidence); len(resumed) != 1 {
+		t.Fatalf("a broker restart split the run: %v", resumed)
+	}
+	if audit, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(audit, []byte(`"run.broker_disconnected"`)) || !bytes.Contains(audit, []byte(`"run.broker_rebound"`)) || bytes.Contains(audit, []byte(`"run.ended"`)) {
+		t.Fatalf("the run does not record resuming across the broker restart: %v", err)
 	}
 	if out, err := exec.Command("podman", "stop", "--time", "0", names[0]).CombinedOutput(); err != nil {
 		t.Fatalf("stop: %v %s", err, out)
@@ -337,7 +343,10 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 		t.Fatalf("the replacement container lost the home volume: %v %q", err, replaced)
 	}
 	after := runDirs(t, o.evidence)
-	if len(after) != 3 {
+	if ended, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(ended, []byte(`"run.ended"`)) {
+		t.Fatalf("the replaced run does not record its end: %v", err)
+	}
+	if len(after) != 2 {
 		t.Fatalf("replacing the container did not start a new run: %v", after)
 	}
 	for _, run := range after {

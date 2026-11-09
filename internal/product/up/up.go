@@ -106,26 +106,15 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 		return err
 	}
 	attached := false
-	if existing != nil && existing.State.Running {
-		if err := json.Unmarshal([]byte(existing.Config.Labels[labelSpec]), &spec); err != nil {
-			return fmt.Errorf("container %s has no readable run context: %w", name, err)
-		}
-		if spec.Task != options.Task {
-			return fmt.Errorf("task %q already runs for this checkout in %s; use another clone or worktree for a second task", spec.Task, name)
-		}
-		_, err := client.Attach(ctx, spec)
-		if err != nil && !errors.Is(err, broker.ErrRunEnded) {
+	if existing != nil {
+		attached, err = s.resume(ctx, client, existing, &spec, options, supported, name)
+		if err != nil {
 			return err
 		}
-		if attached = err == nil; attached {
-			if err := s.attachable(spec, supported, options.Command, name); err != nil {
-				return err
-			}
-			if err := root.AppendRunEvent(spec.Run, "run.attached", map[string]any{"container": name, "command": options.Command}); err != nil {
-				return err
-			}
-		} else {
-			_, _ = fmt.Fprintf(s.console.Err, "run %s ended with its broker; replacing %s with a new run\n", spec.Run, name)
+	}
+	if attached {
+		if err := root.AppendRunEvent(spec.Run, "run.attached", map[string]any{"container": name, "command": options.Command}); err != nil {
+			return err
 		}
 	}
 	if !attached {
@@ -175,6 +164,32 @@ func (s *Service) supportedAgents(command []string) (map[string]string, error) {
 		return nil, fmt.Errorf("no supported agent: log in with 'ai login <agent>' and record a passing 'make v0-acceptance' in %s", SupportedFile)
 	}
 	return supported, nil
+}
+
+func (s *Service) resume(ctx context.Context, client *broker.Client, existing *container, spec *broker.RunSpec, options Options, supported map[string]string, name string) (bool, error) {
+	running := existing.State.Running
+	unreadable := json.Unmarshal([]byte(existing.Config.Labels[labelSpec]), spec)
+	switch {
+	case unreadable != nil && running:
+		return false, fmt.Errorf("container %s has no readable run context: %w", name, unreadable)
+	case unreadable != nil:
+		return false, nil
+	case running && spec.Task != options.Task:
+		return false, fmt.Errorf("task %q already runs for this checkout in %s; use another clone or worktree for a second task", spec.Task, name)
+	case running:
+		if err := s.attachable(*spec, supported, options.Command, name); err != nil {
+			return false, err
+		}
+	}
+	_, err := client.Attach(ctx, *spec)
+	if err != nil && !errors.Is(err, broker.ErrRunEnded) {
+		return false, err
+	}
+	if running && err == nil {
+		return true, nil
+	}
+	_, _ = fmt.Fprintf(s.console.Err, "run %s has ended; replacing %s with a new run\n", spec.Run, name)
+	return false, nil
 }
 
 func (s *Service) attachable(spec broker.RunSpec, supported map[string]string, command []string, name string) error {

@@ -103,7 +103,7 @@ func startHost(t *testing.T) *host {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\ncase \"$1\" in\n" +
-		"container) case \"$5\" in missing*) exit 1 ;; esac; echo \"id-$5-$(cat \"" + base + "/instance-$5\" 2>/dev/null) true\" ;;\n" +
+		"container) case \"$5\" in missing*) exit 1 ;; esac; id=\"id-$5-$(cat \"" + base + "/instance-$5\" 2>/dev/null)\"; running=true; [ -e \"" + base + "/stopped-$id\" ] && running=false; echo \"$id $running\" ;;\n" +
 		"wait) while [ ! -e \"" + base + "/stopped-$2\" ]; do sleep 0.05; done ;;\n" +
 		"*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
@@ -149,6 +149,7 @@ func (h *host) start() {
 	h.t.Helper()
 	h.daemon = exec.Command(aiBinary, "broker")
 	h.daemon.Stdout, h.daemon.Stderr = os.Stderr, os.Stderr
+	h.daemon.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := h.daemon.Start(); err != nil {
 		h.t.Fatal(err)
 	}
@@ -397,18 +398,18 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 	deadline = time.Now().Add(5 * time.Second)
 	var lifecycle []evidence.RunEvent
 	for time.Now().Before(deadline) {
-		if lifecycle = events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)); strings.Contains(eventNames(lifecycle), "run.socket_closed") {
+		if lifecycle = events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)); strings.Contains(eventNames(lifecycle), "run.ended") {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	var container []evidence.RunEvent
 	for _, event := range lifecycle {
-		if event.Event == "run.container_bound" || event.Event == "run.socket_closed" {
+		if event.Event == "run.container_bound" || event.Event == "run.ended" {
 			container = append(container, event)
 		}
 	}
-	if eventNames(container) != "run.container_bound,run.socket_closed" || !strings.Contains(string(container[0].Data), `"container":"container-a","id":"id-container-a-"`) || !strings.Contains(string(container[1].Data), `"id":"id-container-a-"`) {
+	if eventNames(container) != "run.container_bound,run.ended" || !strings.Contains(string(container[0].Data), `"container":"container-a","id":"id-container-a-"`) || !strings.Contains(string(container[1].Data), `"id":"id-container-a-"`) {
 		t.Fatalf("lifecycle does not tie the container to the run: %s", eventNames(lifecycle))
 	}
 	if _, err := h.client.Attach(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "ended") {
@@ -426,43 +427,151 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 	}
 }
 
-func TestRestartedBrokerEndsEveryRunItHeld(t *testing.T) {
-	h := startHost(t)
-	before := h.register("run-a")
-	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err != nil {
-		t.Fatal(err)
+func (h *host) bound(run, container string) broker.Registration {
+	h.t.Helper()
+	registration := h.register(run)
+	if err := h.client.BindContainer(context.Background(), run, container); err != nil {
+		h.t.Fatal(err)
 	}
-	if err := h.daemon.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
+	return registration
+}
+
+func (h *host) restart(signal syscall.Signal, group bool) {
+	h.t.Helper()
+	target := h.daemon.Process.Pid
+	if group {
+		target = -target
+	}
+	if err := syscall.Kill(target, signal); err != nil {
+		h.t.Fatal(err)
 	}
 	_ = h.daemon.Wait()
-	if _, err := os.Stat(filepath.Join(before.SocketDir, broker.RunSocketName)); !os.IsNotExist(err) {
-		t.Fatal("a stopped broker left its run socket")
-	}
 	h.start()
-	if _, err := h.client.Attach(context.Background(), spec("run-a")); !errors.Is(err, broker.ErrRunEnded) {
-		t.Fatalf("a restarted broker re-attached a run it no longer held: %v", err)
-	}
-	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "already exists") {
-		t.Fatalf("a restarted broker created a second run under an existing run ID: %v", err)
-	}
+}
+
+func TestRestartedBrokerRebindsARunOnlyToItsRecordedRunningContainer(t *testing.T) {
+	h := startHost(t)
+	before := h.bound("run-a", "container-a")
+	h.restart(syscall.SIGTERM, false)
 	if status, _ := post(t, runClient(before), "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", `{}`); status != 0 {
-		t.Fatalf("an ended run still reached the model proxy: %d", status)
+		t.Fatalf("a run was served before anything attached to it: %d", status)
+	}
+	after := h.attach("run-a")
+	if after.SocketDir != before.SocketDir {
+		t.Fatal("a rebound run moved its socket away from the mounted directory")
+	}
+	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err != nil {
+		t.Fatalf("a rebound run refused its own container: %v", err)
+	}
+	if status, body := post(t, runClient(after), "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", `{}`); status != http.StatusOK {
+		t.Fatalf("a rebound run did not reach the model proxy: %d %s", status, body)
 	}
 	audit := events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile))
-	if eventNames(audit) != "run.bound,run.container_bound,run.socket_closed" || !strings.Contains(string(audit[2].Data), `"broker stopped"`) {
-		t.Fatalf("the audit does not record the run ending with the broker: %s", eventNames(audit))
+	var lifecycle []evidence.RunEvent
+	for _, event := range audit {
+		if strings.HasPrefix(event.Event, "run.") {
+			lifecycle = append(lifecycle, event)
+		}
 	}
-	var bound struct {
-		Upstreams   map[string]string `json:"upstreams"`
-		Credentials map[string]string `json:"credentials"`
+	if eventNames(lifecycle) != "run.bound,run.container_bound,run.broker_disconnected,run.broker_rebound" || !strings.Contains(string(lifecycle[2].Data), `"broker stopped"`) {
+		t.Fatalf("the audit does not record the broker leaving and rebinding the run: %s", eventNames(lifecycle))
 	}
-	if err := json.Unmarshal(audit[0].Data, &bound); err != nil || bound.Upstreams["claude"] != h.provider.server.URL || !strings.HasPrefix(bound.Credentials["claude"], "generation ") || bound.Credentials["codex"] != "unavailable" {
-		t.Fatalf("run.bound does not name the upstream and credential binding: %s", audit[0].Data)
+	for _, event := range []evidence.RunEvent{lifecycle[0], lifecycle[3]} {
+		var bound struct {
+			Upstreams   map[string]string `json:"upstreams"`
+			Credentials map[string]string `json:"credentials"`
+		}
+		if err := json.Unmarshal(event.Data, &bound); err != nil || bound.Upstreams["claude"] != h.provider.server.URL || !strings.HasPrefix(bound.Credentials["claude"], "generation ") || bound.Credentials["codex"] != "unavailable" {
+			t.Fatalf("%s does not name the upstream and credential binding: %s", event.Event, event.Data)
+		}
 	}
 }
 
-func TestRunIDsAreCreatedOnceAndAttachOnlyReachesLiveRuns(t *testing.T) {
+func TestLostContainerWatchOrInterruptNeverEndsARunWhoseContainerStillRuns(t *testing.T) {
+	h := startHost(t)
+	registration := h.bound("run-a", "container-a")
+	if out, err := exec.Command("pkill", "-INT", "-f", filepath.Join(h.podman, "podman")+" wait id-container-a-").CombinedOutput(); err != nil {
+		t.Fatalf("interrupt the container watch: %v %s", err, out)
+	}
+	audit := filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(eventNames(events(t, audit)), "run.broker_disconnected") {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if names := eventNames(events(t, audit)); names != "run.bound,run.container_bound,run.broker_disconnected" {
+		t.Fatalf("a lost container watch did not leave the run resumable: %s", names)
+	}
+	if h.attach("run-a").SocketDir != registration.SocketDir {
+		t.Fatal("the resumed run moved its socket")
+	}
+	h.restart(syscall.SIGINT, true)
+	h.attach("run-a")
+	if names := eventNames(events(t, audit)); strings.Contains(names, "run.ended") {
+		t.Fatalf("a terminal interrupt ended a run whose container still runs: %s", names)
+	}
+}
+
+func TestRestartedBrokerEndsRunsItCannotSafelyRebind(t *testing.T) {
+	h := startHost(t)
+	cases := map[string]func(run string){
+		"replaced container": func(run string) { h.replaceContainer("container-" + run) },
+		"stopped container":  func(run string) { h.stopContainer("container-" + run) },
+		"unreadable audit": func(run string) {
+			file, err := os.OpenFile(filepath.Join(h.evidence, "runs", run, evidence.AuditFile), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = file.WriteString(`{"event":"run.container_bound","data":{}}` + "\n")
+			_ = file.Close()
+		},
+		"changed context": func(string) {},
+		"no container":    func(string) {},
+		"retired version": func(string) {},
+	}
+	requested := map[string]func(broker.RunSpec) broker.RunSpec{
+		"changed context": func(s broker.RunSpec) broker.RunSpec { s.Branch = "ai/other/"; return s },
+		"retired version": func(s broker.RunSpec) broker.RunSpec { s.Agents = map[string]string{"claude": "2.0.0"}; return s },
+	}
+	runs := map[string]string{}
+	for name := range cases {
+		run := "run-" + strings.ReplaceAll(name, " ", "-")
+		runs[name] = run
+		if name == "no container" {
+			h.register(run)
+			continue
+		}
+		original := spec(run)
+		if name == "retired version" {
+			original = requested[name](original)
+		}
+		if _, err := h.client.Create(context.Background(), original); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.client.BindContainer(context.Background(), run, "container-"+run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.restart(syscall.SIGTERM, false)
+	for name, tamper := range cases {
+		run := runs[name]
+		tamper(run)
+		request := spec(run)
+		if change, ok := requested[name]; ok {
+			request = change(request)
+		}
+		for range 2 {
+			if _, err := h.client.Attach(context.Background(), request); !errors.Is(err, broker.ErrRunEnded) {
+				t.Fatalf("%s: the broker rebound a run it cannot vouch for: %v", name, err)
+			}
+		}
+		names := eventNames(events(t, filepath.Join(h.evidence, "runs", run, evidence.AuditFile)))
+		if strings.Count(names, "run.ended") != 1 || !strings.HasSuffix(names, ",run.ended") {
+			t.Fatalf("%s: the refused run was not ended exactly once: %s", name, names)
+		}
+	}
+}
+
+func TestRunIDsAreCreatedOnceAndNeverReused(t *testing.T) {
 	h := startHost(t)
 	if _, err := h.client.Attach(context.Background(), spec("run-unknown")); !errors.Is(err, broker.ErrRunEnded) {
 		t.Fatalf("a run was attached without ever being registered: %v", err)
