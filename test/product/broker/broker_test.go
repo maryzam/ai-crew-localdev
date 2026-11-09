@@ -183,7 +183,16 @@ func (h *host) publishClaudeLogin() {
 
 func (h *host) register(run string) broker.Registration {
 	h.t.Helper()
-	registration, err := h.client.Register(context.Background(), spec(run))
+	registration, err := h.client.Create(context.Background(), spec(run))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return registration
+}
+
+func (h *host) attach(run string) broker.Registration {
+	h.t.Helper()
+	registration, err := h.client.Attach(context.Background(), spec(run))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -257,12 +266,15 @@ func eventNames(list []evidence.RunEvent) string {
 func TestRunSocketServesModelsAndTelemetryUnderHostAuthority(t *testing.T) {
 	h := startHost(t)
 	registration := h.register("run-a")
-	if again := h.register("run-a"); again.SocketDir != registration.SocketDir || again.Placeholders["claude"] != registration.Placeholders["claude"] {
+	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil {
+		t.Fatal("a second run was created under an existing run ID")
+	}
+	if again := h.attach("run-a"); again.SocketDir != registration.SocketDir || again.Placeholders["claude"] != registration.Placeholders["claude"] {
 		t.Fatal("re-registering the same run changed its socket or placeholder")
 	}
 	changed := spec("run-a")
 	changed.Repository = "example/other"
-	if _, err := h.client.Register(context.Background(), changed); err == nil {
+	if _, err := h.client.Attach(context.Background(), changed); err == nil {
 		t.Fatal("a live run was rebound to another repository")
 	}
 	client := runClient(registration)
@@ -329,7 +341,7 @@ func TestAuditFailureStopsModelAccessAndNewRuns(t *testing.T) {
 	if status != http.StatusServiceUnavailable || len(h.provider.calls()) != 0 {
 		t.Fatalf("model access continued without durable audit: %d", status)
 	}
-	if _, err := h.client.Register(context.Background(), spec("run-b")); err == nil || !strings.Contains(err.Error(), "audit") {
+	if _, err := h.client.Create(context.Background(), spec("run-b")); err == nil || !strings.Contains(err.Error(), "audit") {
 		t.Fatalf("broker accepted a new run after audit failed: %v", err)
 	}
 }
@@ -402,10 +414,13 @@ func TestRestartedBrokerReattachesTheMountedSocketWithTheSameContext(t *testing.
 	h.start()
 	changed := spec("run-a")
 	changed.Branch = "ai/elsewhere/"
-	if _, err := h.client.Register(context.Background(), changed); err == nil {
+	if _, err := h.client.Attach(context.Background(), changed); err == nil {
 		t.Fatal("a restarted broker rebound a run to another branch")
 	}
-	after := h.register("run-a")
+	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil {
+		t.Fatal("a restarted broker created a second run under an existing run ID")
+	}
+	after := h.attach("run-a")
 	again, err := os.Stat(after.SocketDir)
 	if err != nil || !os.SameFile(info, again) || after.Placeholders["claude"] != before.Placeholders["claude"] {
 		t.Fatal("restart changed the mounted socket directory or the run's placeholder")
@@ -423,5 +438,28 @@ func TestRestartedBrokerReattachesTheMountedSocketWithTheSameContext(t *testing.
 	}
 	if err := json.Unmarshal(audit[0].Data, &bound); err != nil || bound.Upstreams["claude"] != h.provider.server.URL || !strings.HasPrefix(bound.Credentials["claude"], "generation ") || bound.Credentials["codex"] != "unavailable" {
 		t.Fatalf("run.bound does not name the upstream and credential binding: %s", audit[0].Data)
+	}
+}
+
+func TestRestartedBrokerRefusesRunsWithoutReadableBindingEvidence(t *testing.T) {
+	h := startHost(t)
+	if _, err := h.client.Attach(context.Background(), spec("run-unknown")); err == nil {
+		t.Fatal("a run was attached without ever being registered")
+	}
+	h.register("run-a")
+	h.stop()
+	audit, err := os.OpenFile(filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := audit.WriteString(`{"time":"2026-01-01T00:00:00Z","event":"run.bound","data":{"spec":"elsewhere"}}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	if _, err := h.client.Attach(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "unreadable") {
+		t.Fatalf("a run with an unreadable binding record was bound again: %v", err)
 	}
 }

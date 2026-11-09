@@ -136,14 +136,21 @@ func (d *Daemon) lastBinding(run string) (*RunSpec, error) {
 		return nil, err
 	}
 	var last *RunSpec
-	_, err = evidence.EachLine(filepath.Join(dir, evidence.AuditFile), func(line []byte) error {
+	malformed, err := evidence.EachLine(filepath.Join(dir, evidence.AuditFile), func(line []byte) error {
 		var event evidence.RunEvent
-		var bound binding
-		if json.Unmarshal(line, &event) == nil && event.Event == "run.bound" && json.Unmarshal(event.Data, &bound) == nil {
-			last = &bound.Spec
+		if err := json.Unmarshal(line, &event); err != nil || event.Event != "run.bound" {
+			return err
 		}
+		var bound binding
+		if err := json.Unmarshal(event.Data, &bound); err != nil {
+			return err
+		}
+		last = &bound.Spec
 		return nil
 	})
+	if err == nil && malformed > 0 {
+		err = fmt.Errorf("the audit of run %s has %d unreadable records; refusing to bind it again", run, malformed)
+	}
 	return last, err
 }
 

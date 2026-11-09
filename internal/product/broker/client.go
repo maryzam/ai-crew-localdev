@@ -36,9 +36,15 @@ func Dial() (*Client, error) {
 	return &Client{socket: socket, http: &http.Client{Transport: transport, Timeout: requestBudget}}, nil
 }
 
-func (c *Client) Register(ctx context.Context, spec RunSpec) (Registration, error) {
+func (c *Client) Create(ctx context.Context, spec RunSpec) (Registration, error) {
 	var registration Registration
 	err := c.call(ctx, http.MethodPost, "/runs", spec, &registration)
+	return registration, err
+}
+
+func (c *Client) Attach(ctx context.Context, spec RunSpec) (Registration, error) {
+	var registration Registration
+	err := c.call(ctx, http.MethodPost, "/runs/"+spec.Run+"/attach", spec, &registration)
 	return registration, err
 }
 
