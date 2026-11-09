@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
@@ -54,6 +55,7 @@ type Daemon struct {
 	mu         sync.Mutex
 	runs       map[string]*runServer
 	stopping   bool
+	eventLog   atomic.Bool
 	codexMu    sync.Mutex
 	codex      *modelproxy.CodexAuthSource
 }
@@ -235,7 +237,7 @@ func (d *Daemon) observe(evidenceDir string) observation {
 		return observation{past: past, size: size, replayErr: err}
 	}
 	seen := observation{past: past, size: size}
-	if seen.watch, seen.err = watchContainer(past.container); seen.err == nil {
+	if seen.watch, seen.err = d.watchContainer(past.container); seen.err == nil {
 		seen.current, seen.running, seen.err = inspectContainer(past.container.Container)
 	}
 	return seen
@@ -279,6 +281,14 @@ func (d *Daemon) rebind(spec RunSpec, dir, evidenceDir string, seen *observation
 }
 
 func (d *Daemon) serve(spec RunSpec, dir, event string, container containerBinding, watch *containerWatch) (Registration, int, error) {
+	if watch != nil {
+		select {
+		case <-watch.died:
+			watch.stop()
+			return Registration{}, http.StatusServiceUnavailable, fmt.Errorf("container %s changed while run %s was rebinding; try again", container.Container, spec.Run)
+		default:
+		}
+	}
 	run, err := d.openRun(spec, dir, event)
 	if err != nil && watch != nil {
 		watch.stop()
@@ -336,7 +346,7 @@ func (d *Daemon) bindContainer(run string, current containerBinding) (int, error
 	case server.container.ID != "":
 		return 0, nil
 	}
-	watch, err := watchContainer(current)
+	watch, err := d.watchContainer(current)
 	if err != nil {
 		return http.StatusServiceUnavailable, err
 	}
