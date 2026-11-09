@@ -199,6 +199,20 @@ func (o *operator) cleanup() {
 	_ = exec.Command("pkill", "-f", o.ai+" broker").Run()
 }
 
+func (o *operator) stopBroker() {
+	o.t.Helper()
+	if err := exec.Command("pkill", "-TERM", "-f", o.ai+" broker").Run(); err != nil {
+		o.t.Fatalf("stop broker: %v", err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for exec.Command("pgrep", "-f", o.ai+" broker").Run() == nil {
+		if time.Now().After(deadline) {
+			o.t.Fatal("the broker did not stop")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func runDirs(t *testing.T, evidence string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(filepath.Join(evidence, "runs"))
@@ -313,16 +327,7 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if _, err := o.run("up", "--task", "check", "--", "sh", "-c", "echo progress >/tmp/in-container-progress"); err != nil {
 		t.Fatalf("record in-container progress: %v", err)
 	}
-	if err := exec.Command("pkill", "-TERM", "-f", o.ai+" broker").Run(); err != nil {
-		t.Fatalf("stop broker: %v", err)
-	}
-	deadline := time.Now().Add(15 * time.Second)
-	for exec.Command("pgrep", "-f", o.ai+" broker").Run() == nil {
-		if time.Now().After(deadline) {
-			t.Fatal("the broker did not stop")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	o.stopBroker()
 	if out, err := o.run("up", "--task", "check", "--", "claude", "-p", "After restart.", "--output-format", "text"); err != nil || !strings.Contains(out, modelAnswer) {
 		t.Fatalf("ai up after a broker restart: %v %q", err, out)
 	}
@@ -335,6 +340,7 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if audit, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(audit, []byte(`"run.broker_disconnected"`)) || !bytes.Contains(audit, []byte(`"run.broker_rebound"`)) || bytes.Contains(audit, []byte(`"run.ended"`)) {
 		t.Fatalf("the run does not record resuming across the broker restart: %v", err)
 	}
+	o.stopBroker()
 	if out, err := exec.Command("podman", "stop", "--time", "0", names[0]).CombinedOutput(); err != nil {
 		t.Fatalf("stop: %v %s", err, out)
 	}

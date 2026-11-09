@@ -103,7 +103,7 @@ func startHost(t *testing.T) *host {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\ncase \"$1\" in\n" +
-		"container) case \"$5\" in missing*) exit 1 ;; esac; id=\"id-$5-$(cat \"" + base + "/instance-$5\" 2>/dev/null)\"; running=true; [ -e \"" + base + "/stopped-$id\" ] && running=false; echo \"$id $running\" ;;\n" +
+		"container) case \"$6\" in missing*) echo \"Error: no such container $6\" >&2; exit 125 ;; esac; [ -e \"" + base + "/inspect-fails\" ] && { echo \"Error: database is locked\" >&2; exit 125; }; id=\"id-$6-$(cat \"" + base + "/instance-$6\" 2>/dev/null)\"; running=true; [ -e \"" + base + "/stopped-$id\" ] && running=false; echo \"$id $running\" ;;\n" +
 		"wait) while [ ! -e \"" + base + "/stopped-$2\" ]; do sleep 0.05; done ;;\n" +
 		"*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
@@ -453,6 +453,16 @@ func TestRestartedBrokerRebindsARunOnlyToItsRecordedRunningContainer(t *testing.
 	h := startHost(t)
 	before := h.bound("run-a", "container-a")
 	h.restart(syscall.SIGTERM, false)
+	failing := filepath.Join(filepath.Dir(h.podman), "inspect-fails")
+	if err := os.WriteFile(failing, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.Attach(context.Background(), spec("run-a")); err == nil || errors.Is(err, broker.ErrRunEnded) {
+		t.Fatalf("a run was rebound or ended without confirming its container: %v", err)
+	}
+	if err := os.Remove(failing); err != nil {
+		t.Fatal(err)
+	}
 	if status, _ := post(t, runClient(before), "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", `{}`); status != 0 {
 		t.Fatalf("a run was served before anything attached to it: %d", status)
 	}
