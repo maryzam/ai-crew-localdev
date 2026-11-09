@@ -113,7 +113,9 @@ func startHost(t *testing.T) *host {
 		"  exit 0 ;;\n" +
 		"events) id=\"${5#container=}\"; since=$(echo \"$3\" | tr -d .); since=${since#\"${since%%[!0]*}\"}\n" +
 		"  while [ ! -e \"died-$id-$since\" ]; do sleep 0.05; done; echo died ;;\n" +
-		"*) exit 2 ;;\nesac\n"
+		"wait) name=\"${2#id-}\"; name=\"${name%-*}\"; while [ ! -e \"down-$name\" ]; do sleep 0.05; done ;;\n" +
+		"info) if [ -e no-events ]; then echo none; else echo file; fi ;;\n" +
+		"*) echo \"unexpected podman $*\" >&2; exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -552,6 +554,42 @@ func TestRebindEndsARunWhoseContainerRestartsDuringActivation(t *testing.T) {
 	}
 	if _, err := h.client.Attach(context.Background(), spec("run-a")); !errors.Is(err, broker.ErrRunEnded) {
 		t.Fatalf("a run whose container restarted was attached again: %v", err)
+	}
+}
+
+func TestRunsNeedAContainerEventLogAndTheirWatchesDieWithTheBroker(t *testing.T) {
+	h := startHost(t)
+	marker := filepath.Join(filepath.Dir(h.podman), "no-events")
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.register("run-a")
+	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err == nil || !strings.Contains(err.Error(), "events_logger") {
+		t.Fatalf("a container was bound without an event log to watch it: %v", err)
+	}
+	if names := eventNames(events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile))); strings.Contains(names, "run.container_bound") {
+		t.Fatalf("a refused binding was recorded: %s", names)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err != nil {
+		t.Fatal(err)
+	}
+	watcher := filepath.Join(h.podman, "podman") + " events"
+	if err := exec.Command("pgrep", "-f", watcher).Run(); err != nil {
+		t.Fatal("no container watch is running")
+	}
+	if err := h.daemon.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.daemon.Wait()
+	deadline := time.Now().Add(5 * time.Second)
+	for exec.Command("pgrep", "-f", watcher).Run() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a container watch outlived its killed broker")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
