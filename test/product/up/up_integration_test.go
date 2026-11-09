@@ -360,4 +360,28 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 			t.Fatalf("run %s lost the task label", run)
 		}
 	}
+	second := after[0]
+	if second == runs[0] {
+		second = after[1]
+	}
+	if out, err := exec.Command("podman", "restart", "--time", "0", names[0]).CombinedOutput(); err != nil {
+		t.Fatalf("restart: %v %s", err, out)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		audit, err := os.ReadFile(filepath.Join(o.evidence, "runs", second, "audit.jsonl"))
+		if err == nil && bytes.Contains(audit, []byte(`"run.ended"`)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a container restarted in place kept its run")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := o.run("up", "--task", "check", "--", "true"); err != nil {
+		t.Fatalf("ai up after an in-place restart: %v", err)
+	}
+	if final := runDirs(t, o.evidence); len(final) != 3 {
+		t.Fatalf("an in-place restart did not lead to a new run: %v", final)
+	}
 }

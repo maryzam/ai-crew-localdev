@@ -102,9 +102,17 @@ func startHost(t *testing.T) *host {
 	if err := os.WriteFile(certificate, pemBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\ncase \"$1\" in\n" +
-		"container) case \"$6\" in missing*) echo \"Error: no such container $6\" >&2; exit 125 ;; esac; [ -e \"" + base + "/removed-$6\" ] && { echo \"Error: no such container \\\"$6\\\"\" >&2; exit 125; }; [ -e \"" + base + "/inspect-fails\" ] && { echo \"Error: database is locked\" >&2; exit 125; }; id=\"id-$6-$(cat \"" + base + "/instance-$6\" 2>/dev/null)\"; running=true; [ -e \"" + base + "/stopped-$id\" ] && running=false; echo \"$id $running $(cat \"" + base + "/started-$6\" 2>/dev/null || echo 1)\" ;;\n" +
-		"wait) while [ ! -e \"" + base + "/stopped-$2\" ]; do sleep 0.05; done ;;\n" +
+	script := "#!/bin/sh\ncd \"" + base + "\"\ncase \"$1\" in\n" +
+		"container) case \"$6\" in missing*) echo \"Error: no such container $6\" >&2; exit 125 ;; esac\n" +
+		"  [ -e \"removed-$6\" ] && { echo \"Error: no such container \\\"$6\\\"\" >&2; exit 125; }\n" +
+		"  [ -e inspect-fails ] && { echo \"Error: database is locked\" >&2; exit 125; }\n" +
+		"  id=\"id-$6-$(cat \"instance-$6\" 2>/dev/null)\"; started=$(cat \"started-$6\" 2>/dev/null || echo 1000000000); running=true\n" +
+		"  [ -e \"down-$6\" ] && running=false\n" +
+		"  echo \"$id $running $started\"\n" +
+		"  [ -e \"restart-after-inspect-$6\" ] && { rm \"restart-after-inspect-$6\"; : >\"died-$id-$started\"; echo 2000000000 >\"started-$6\"; }\n" +
+		"  exit 0 ;;\n" +
+		"events) id=\"${5#container=}\"; since=$(echo \"$3\" | tr -d .); since=${since#\"${since%%[!0]*}\"}\n" +
+		"  while [ ! -e \"died-$id-$since\" ]; do sleep 0.05; done; echo died ;;\n" +
 		"*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -126,8 +134,10 @@ func startHost(t *testing.T) *host {
 
 func (h *host) stopContainer(container string) {
 	h.t.Helper()
-	if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), "stopped-id-"+container+"-"), nil, 0o600); err != nil {
-		h.t.Fatal(err)
+	for _, marker := range []string{"down-" + container, "died-id-" + container + "--1000000000"} {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), marker), nil, 0o600); err != nil {
+			h.t.Fatal(err)
+		}
 	}
 }
 
@@ -500,7 +510,7 @@ func TestRestartedBrokerRebindsARunOnlyToItsRecordedRunningContainer(t *testing.
 func TestLostContainerWatchOrInterruptNeverEndsARunWhoseContainerStillRuns(t *testing.T) {
 	h := startHost(t)
 	registration := h.bound("run-a", "container-a")
-	if out, err := exec.Command("pkill", "-INT", "-f", filepath.Join(h.podman, "podman")+" wait id-container-a-").CombinedOutput(); err != nil {
+	if out, err := exec.Command("pkill", "-INT", "-f", filepath.Join(h.podman, "podman")+" events --since 1.000000000 --filter container=id-container-a-").CombinedOutput(); err != nil {
 		t.Fatalf("interrupt the container watch: %v %s", err, out)
 	}
 	audit := filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)
@@ -518,6 +528,30 @@ func TestLostContainerWatchOrInterruptNeverEndsARunWhoseContainerStillRuns(t *te
 	h.attach("run-a")
 	if names := eventNames(events(t, audit)); strings.Contains(names, "run.ended") {
 		t.Fatalf("a terminal interrupt ended a run whose container still runs: %s", names)
+	}
+}
+
+func TestRebindEndsARunWhoseContainerRestartsDuringActivation(t *testing.T) {
+	h := startHost(t)
+	h.bound("run-a", "container-a")
+	h.restart(syscall.SIGTERM, false)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), "restart-after-inspect-container-a"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	registration := h.attach("run-a")
+	audit := filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !strings.HasSuffix(eventNames(events(t, audit)), "run.ended") {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if names := eventNames(events(t, audit)); names != "run.bound,run.container_bound,run.broker_disconnected,run.broker_rebound,run.ended" {
+		t.Fatalf("a container restarted during rebind kept its run: %s", names)
+	}
+	if _, err := os.Stat(filepath.Join(registration.SocketDir, broker.RunSocketName)); !os.IsNotExist(err) {
+		t.Fatal("the run socket outlived the container incarnation it was bound to")
+	}
+	if _, err := h.client.Attach(context.Background(), spec("run-a")); !errors.Is(err, broker.ErrRunEnded) {
+		t.Fatalf("a run whose container restarted was attached again: %v", err)
 	}
 }
 

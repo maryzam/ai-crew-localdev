@@ -51,8 +51,7 @@ type runServer struct {
 	recorder  *wirecapture.Recorder
 	stopStats context.CancelFunc
 	statsDone chan error
-	watching  context.Context
-	stopWatch context.CancelFunc
+	watch     *containerWatch
 	container containerBinding
 }
 
@@ -115,8 +114,7 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, handler)))
 	}
 	statsCtx, stopStats := context.WithCancel(context.Background())
-	watching, stopWatch := context.WithCancel(context.Background())
-	run := &runServer{spec: spec, dir: dir, listener: listener, recorder: recorder, stopStats: stopStats, statsDone: make(chan error, 1), watching: watching, stopWatch: stopWatch,
+	run := &runServer{spec: spec, dir: dir, listener: listener, recorder: recorder, stopStats: stopStats, statsDone: make(chan error, 1),
 		server: &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: runSocketHeaderMax}}
 	go func() { run.statsDone <- receiver.RecordStats(statsCtx, statsInterval) }()
 	go func() { _ = run.server.Serve(listener) }()
@@ -124,7 +122,9 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 }
 
 func (r *runServer) detach() {
-	r.stopWatch()
+	if r.watch != nil {
+		r.watch.stop()
+	}
 	_ = r.listener.Close()
 }
 
@@ -148,11 +148,29 @@ type history struct {
 	malformed  int
 }
 
-func replay(dir string) (history, error) {
+func replay(dir string) (history, int64, error) {
 	var past history
-	malformed, err := evidence.EachLine(filepath.Join(dir, evidence.AuditFile), past.apply)
-	past.malformed = malformed
-	return past, err
+	before, err := auditSize(dir)
+	if err != nil {
+		return past, 0, err
+	}
+	past.malformed, err = evidence.EachLine(filepath.Join(dir, evidence.AuditFile), past.apply)
+	after, sizeErr := auditSize(dir)
+	if err == nil && sizeErr == nil && after != before {
+		err = errors.New("the audit changed while it was read")
+	}
+	return past, after, errors.Join(err, sizeErr)
+}
+
+func auditSize(dir string) (int64, error) {
+	info, err := os.Stat(filepath.Join(dir, evidence.AuditFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
 }
 
 func (h *history) apply(line []byte) error {
