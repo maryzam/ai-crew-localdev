@@ -289,7 +289,7 @@ func TestRunSocketServesModelsAndTelemetryUnderHostAuthority(t *testing.T) {
 	}
 	changed := spec("run-a")
 	changed.Repository = "example/other"
-	if _, err := h.client.Attach(context.Background(), changed); err == nil {
+	if _, err := h.client.Attach(context.Background(), changed); err == nil || errors.Is(err, broker.ErrRunEnded) {
 		t.Fatal("a live run was rebound to another repository")
 	}
 	client := runClient(registration)
