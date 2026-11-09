@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -364,24 +365,46 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if second == runs[0] {
 		second = after[1]
 	}
-	if out, err := exec.Command("podman", "restart", "--time", "0", names[0]).CombinedOutput(); err != nil {
-		t.Fatalf("restart: %v %s", err, out)
+	for i, change := range [][]string{{"restart", "--time", "0", names[0]}, {"rm", "--force", "--time", "0", names[0]}} {
+		before := runDirs(t, o.evidence)
+		if out, err := exec.Command("podman", change...).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", change[0], err, out)
+		}
+		o.awaitEnded(second, change[0])
+		if _, err := o.run("up", "--task", "check", "--", "true"); err != nil {
+			t.Fatalf("ai up after podman %s: %v", change[0], err)
+		}
+		after := runDirs(t, o.evidence)
+		if len(after) != len(before)+1 {
+			t.Fatalf("podman %s did not lead to a new run: %v", change[0], after)
+		}
+		if i == 0 {
+			second = newest(before, after)
+		}
 	}
-	deadline := time.Now().Add(15 * time.Second)
+}
+
+func (o *operator) awaitEnded(run, change string) {
+	o.t.Helper()
+	const budget = 5 * time.Second
+	deadline := time.Now().Add(budget)
 	for {
-		audit, err := os.ReadFile(filepath.Join(o.evidence, "runs", second, "audit.jsonl"))
+		audit, err := os.ReadFile(filepath.Join(o.evidence, "runs", run, "audit.jsonl"))
 		if err == nil && bytes.Contains(audit, []byte(`"run.ended"`)) {
-			break
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("a container restarted in place kept its run")
+			o.t.Fatalf("run %s outlived podman %s by more than %s", run, change, budget)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
-	if _, err := o.run("up", "--task", "check", "--", "true"); err != nil {
-		t.Fatalf("ai up after an in-place restart: %v", err)
+}
+
+func newest(before, after []string) string {
+	for _, run := range after {
+		if !slices.Contains(before, run) {
+			return run
+		}
 	}
-	if final := runDirs(t, o.evidence); len(final) != 3 {
-		t.Fatalf("an in-place restart did not lead to a new run: %v", final)
-	}
+	return ""
 }
