@@ -19,6 +19,8 @@ const (
 	requestBudget = 30 * time.Second
 )
 
+var ErrRunEnded = errors.New("run has ended")
+
 type Client struct {
 	socket string
 	http   *http.Client
@@ -69,6 +71,9 @@ func (c *Client) call(ctx context.Context, method, path string, body, out any) e
 	payload, err := io.ReadAll(io.LimitReader(response.Body, specLimit))
 	if err != nil {
 		return err
+	}
+	if response.StatusCode == http.StatusGone {
+		return fmt.Errorf("%w: %s", ErrRunEnded, bytes.TrimSpace(payload))
 	}
 	if response.StatusCode != http.StatusOK {
 		return errors.New("broker refused: " + string(bytes.TrimSpace(payload)))

@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -30,11 +29,10 @@ import (
 )
 
 const (
-	ControlSocketName   = "broker.sock"
-	placeholderKey      = "placeholder.key"
-	specLimit           = 64 << 10
-	bindBudget          = 2 * time.Minute
-	reasonBrokerStopped = "broker stopped"
+	ControlSocketName = "broker.sock"
+	placeholderKey    = "placeholder.key"
+	specLimit         = 64 << 10
+	bindBudget        = 2 * time.Minute
 )
 
 var defaultUpstreams = map[string]string{"claude": "https://api.anthropic.com", "codex": "https://chatgpt.com"}
@@ -164,20 +162,23 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if existing, ok := d.runs[spec.Run]; ok {
-		if err := checkBinding(spec, &existing.spec, create); err != nil {
-			return Registration{}, http.StatusConflict, err
+		if create {
+			return Registration{}, http.StatusConflict, fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run)
+		}
+		if !reflect.DeepEqual(existing.spec, spec) {
+			return Registration{}, http.StatusConflict, fmt.Errorf("run %s is bound to a different context", spec.Run)
 		}
 		return d.registration(existing), 0, nil
 	}
-	past, status, err := d.replay(spec.Run)
+	if !create {
+		return Registration{}, http.StatusGone, fmt.Errorf("run %s has ended; start a new run", spec.Run)
+	}
+	evidenceDir, err := d.root.RunDir(spec.Run)
 	if err != nil {
-		return Registration{}, status, err
+		return Registration{}, http.StatusBadRequest, err
 	}
-	if err := checkBinding(spec, past.spec, create); err != nil {
-		return Registration{}, http.StatusConflict, err
-	}
-	if past.ended {
-		return Registration{}, http.StatusConflict, fmt.Errorf("run %s has ended; start a new run", spec.Run)
+	if _, err := os.Lstat(evidenceDir); !errors.Is(err, os.ErrNotExist) {
+		return Registration{}, http.StatusConflict, errors.Join(fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run), err)
 	}
 	run, err := d.openRun(spec, dir)
 	if errors.Is(err, ErrAuditStopped) {
@@ -186,22 +187,9 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 	if err != nil {
 		return Registration{}, http.StatusInternalServerError, err
 	}
-	run.expected = past.container
 	d.runs[spec.Run] = run
 	time.AfterFunc(bindBudget, func() { d.closeUnbound(run) })
 	return d.registration(run), 0, nil
-}
-
-func checkBinding(spec RunSpec, previous *RunSpec, create bool) error {
-	switch {
-	case create && previous != nil:
-		return fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run)
-	case !create && previous == nil:
-		return fmt.Errorf("run %s was never registered", spec.Run)
-	case previous != nil && !reflect.DeepEqual(*previous, spec):
-		return fmt.Errorf("run %s was bound to a different context", spec.Run)
-	}
-	return nil
 }
 
 func (d *Daemon) registration(run *runServer) Registration {
@@ -242,11 +230,10 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown run", http.StatusNotFound)
 		return
 	}
-	if bound := cmp.Or(server.container, server.expected); bound != "" && bound != id {
-		http.Error(w, "run is bound to another container instance than "+body.Container, http.StatusConflict)
-		return
-	}
 	if server.container != "" {
+		if server.container != id {
+			http.Error(w, "run is bound to another container instance than "+body.Container, http.StatusConflict)
+		}
 		return
 	}
 	if err := d.audit.run(server.spec.Run, "run.container_bound", map[string]string{"container": body.Container, "id": id}); err != nil {
@@ -303,7 +290,7 @@ func (d *Daemon) closeAll() {
 	}
 	d.mu.Unlock()
 	for _, server := range servers {
-		d.closeServer(server, reasonBrokerStopped)
+		d.closeServer(server, "broker stopped")
 	}
 }
 

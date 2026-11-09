@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +11,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
 )
@@ -52,7 +50,6 @@ type runServer struct {
 	watching  context.Context
 	stopWatch context.CancelFunc
 	container string
-	expected  string
 }
 
 type binding struct {
@@ -130,63 +127,6 @@ func (r *runServer) drain() error {
 	}
 	r.stopStats()
 	return errors.Join(err, <-r.statsDone, r.recorder.Close())
-}
-
-type history struct {
-	spec      *RunSpec
-	container string
-	ended     bool
-}
-
-func (d *Daemon) replay(run string) (history, int, error) {
-	var past history
-	dir, err := d.root.RunDir(run)
-	if err != nil {
-		return past, http.StatusBadRequest, err
-	}
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return past, 0, nil
-	} else if err != nil {
-		return past, http.StatusInternalServerError, err
-	}
-	d.audit.mu.Lock()
-	defer d.audit.mu.Unlock()
-	malformed, err := evidence.EachLine(filepath.Join(dir, evidence.AuditFile), func(line []byte) error {
-		var event evidence.RunEvent
-		if err := json.Unmarshal(line, &event); err != nil {
-			return err
-		}
-		return past.apply(event)
-	})
-	if err != nil {
-		return past, http.StatusInternalServerError, err
-	}
-	if malformed > 0 || past.spec == nil {
-		return past, http.StatusConflict, fmt.Errorf("run %s has evidence but %d unreadable audit records or no readable binding; refusing to bind it", run, malformed)
-	}
-	return past, 0, nil
-}
-
-func (h *history) apply(event evidence.RunEvent) error {
-	switch event.Event {
-	case "run.bound":
-		var bound binding
-		if err := json.Unmarshal(event.Data, &bound); err != nil {
-			return err
-		}
-		h.spec = &bound.Spec
-	case "run.container_bound", "run.socket_closed":
-		var closed struct {
-			ID     string `json:"id"`
-			Reason string `json:"reason"`
-		}
-		if err := json.Unmarshal(event.Data, &closed); err != nil || (closed.ID == "" && event.Event == "run.container_bound") {
-			return errors.New("unreadable container record")
-		}
-		h.container = cmp.Or(closed.ID, h.container)
-		h.ended = h.ended || (event.Event == "run.socket_closed" && closed.Reason != reasonBrokerStopped)
-	}
-	return nil
 }
 
 func refuseModel(w http.ResponseWriter, status int, message string) {
