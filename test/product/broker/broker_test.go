@@ -112,7 +112,8 @@ func startHost(t *testing.T) *host {
 		"  [ -e \"restart-after-inspect-$6\" ] && { rm \"restart-after-inspect-$6\"; : >\"died-$id-$started\"; echo 2000000000 >\"started-$6\"; }\n" +
 		"  exit 0 ;;\n" +
 		"events) id=\"${5#container=}\"; since=$(echo \"$3\" | tr -d .); since=${since#\"${since%%[!0]*}\"}\n" +
-		"  while [ ! -e \"died-$id-$since\" ]; do sleep 0.05; done; echo died ;;\n" +
+		"  [ -e events-fail ] && { echo \"Error: cannot read the journal\" >&2; exit 125; }\n" +
+		"  while [ -e hold-events ] || [ ! -e \"died-$id-$since\" ]; do sleep 0.05; done; echo died ;;\n" +
 		"wait) name=\"${2#id-}\"; name=\"${name%-*}\"; while [ ! -e \"down-$name\" ]; do sleep 0.05; done ;;\n" +
 		"info) if [ -e no-events ]; then echo none; else echo file; fi ;;\n" +
 		"*) echo \"unexpected podman $*\" >&2; exit 2 ;;\nesac\n"
@@ -537,10 +538,16 @@ func TestRebindEndsARunWhoseContainerRestartsDuringActivation(t *testing.T) {
 	h := startHost(t)
 	h.bound("run-a", "container-a")
 	h.restart(syscall.SIGTERM, false)
-	if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), "restart-after-inspect-container-a"), nil, 0o600); err != nil {
-		t.Fatal(err)
+	hold := filepath.Join(filepath.Dir(h.podman), "hold-events")
+	for _, marker := range []string{hold, filepath.Join(filepath.Dir(h.podman), "restart-after-inspect-container-a")} {
+		if err := os.WriteFile(marker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	registration := h.attach("run-a")
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
 	audit := filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && !strings.HasSuffix(eventNames(events(t, audit)), "run.ended") {
@@ -590,6 +597,23 @@ func TestRunsNeedAContainerEventLogAndTheirWatchesDieWithTheBroker(t *testing.T)
 			t.Fatal("a container watch outlived its killed broker")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestALostContainerWatchRecordsWhyItWasLost(t *testing.T) {
+	h := startHost(t)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), "events-fail"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.bound("run-a", "container-a")
+	audit := filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !strings.HasSuffix(eventNames(events(t, audit)), "run.broker_disconnected") {
+		time.Sleep(20 * time.Millisecond)
+	}
+	lifecycle := events(t, audit)
+	if last := lifecycle[len(lifecycle)-1]; last.Event != "run.broker_disconnected" || !strings.Contains(string(last.Data), "cannot read the journal") {
+		t.Fatalf("a lost watch did not record its cause: %s %s", last.Event, last.Data)
 	}
 }
 

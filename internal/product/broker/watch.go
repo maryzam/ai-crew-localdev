@@ -6,15 +6,23 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
+const watchDetailLimit = 512
+
 type containerWatch struct {
-	stop func()
-	died <-chan bool
+	stop  func()
+	ended <-chan watchEnd
+}
+
+type watchEnd struct {
+	died   bool
+	detail string
 }
 
 func (d *Daemon) watchContainer(bound containerBinding) (*containerWatch, error) {
@@ -29,23 +37,37 @@ func (d *Daemon) watchContainer(bound containerBinding) (*containerWatch, error)
 	ctx, cancel := context.WithCancel(context.Background())
 	events := exec.CommandContext(ctx, "podman", "events", "--since", since, "--filter", "container="+bound.ID, "--filter", "event=died", "--filter", "event=remove", "--format", "{{.Status}}")
 	events.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	var stderr bytes.Buffer
+	events.Stderr = &stderr
 	out, err := events.StdoutPipe()
-	if err == nil {
-		err = events.Start()
-	}
 	if err != nil {
+		cancel()
+		return nil, err
+	}
+	launched := make(chan error, 1)
+	ended := make(chan watchEnd, 1)
+	go func() {
+		runtime.LockOSThread()
+		if err := events.Start(); err != nil {
+			launched <- err
+			return
+		}
+		launched <- nil
+		line, _ := bufio.NewReader(out).ReadString('\n')
+		status := strings.TrimSpace(line)
+		cancel()
+		waited := events.Wait()
+		detail := strings.TrimSpace(stderr.String())
+		if len(detail) > watchDetailLimit {
+			detail = detail[len(detail)-watchDetailLimit:]
+		}
+		ended <- watchEnd{died: status == "died" || status == "remove", detail: strings.TrimSpace(fmt.Sprint(waited) + " " + detail)}
+	}()
+	if err := <-launched; err != nil {
 		cancel()
 		return nil, fmt.Errorf("watch container %s: %w", bound.Container, err)
 	}
-	died := make(chan bool, 1)
-	go func() {
-		line, _ := bufio.NewReader(out).ReadString('\n')
-		status := strings.TrimSpace(line)
-		died <- status == "died" || status == "remove"
-		cancel()
-		_ = events.Wait()
-	}()
-	return &containerWatch{stop: cancel, died: died}, nil
+	return &containerWatch{stop: cancel, ended: ended}, nil
 }
 
 func (d *Daemon) requireEventLog() error {

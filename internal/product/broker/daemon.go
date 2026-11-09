@@ -280,14 +280,6 @@ func (d *Daemon) rebind(spec RunSpec, dir, evidenceDir string, seen *observation
 }
 
 func (d *Daemon) serve(spec RunSpec, dir, event string, container containerBinding, watch *containerWatch) (Registration, int, error) {
-	if watch != nil {
-		select {
-		case <-watch.died:
-			watch.stop()
-			return Registration{}, http.StatusServiceUnavailable, fmt.Errorf("container %s changed while run %s was rebinding; try again", container.Container, spec.Run)
-		default:
-		}
-	}
 	run, err := d.openRun(spec, dir, event)
 	if err != nil && watch != nil {
 		watch.stop()
@@ -360,11 +352,12 @@ func (d *Daemon) follow(server *runServer, bound containerBinding, watch *contai
 	server.container = bound
 	server.watch = watch
 	go func() {
-		if <-watch.died {
+		end := <-watch.ended
+		if end.died {
 			d.closeServer(server, "run.ended", "container stopped")
 			return
 		}
-		d.closeServer(server, "run.broker_disconnected", "the container watch was lost")
+		d.closeServer(server, "run.broker_disconnected", "the container watch was lost: "+end.detail)
 	}()
 }
 
