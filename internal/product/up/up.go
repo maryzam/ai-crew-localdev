@@ -105,6 +105,7 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
+	attached := false
 	if existing != nil && existing.State.Running {
 		if err := json.Unmarshal([]byte(existing.Config.Labels[labelSpec]), &spec); err != nil {
 			return fmt.Errorf("container %s has no readable run context: %w", name, err)
@@ -112,19 +113,25 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 		if spec.Task != options.Task {
 			return fmt.Errorf("task %q already runs for this checkout in %s; use another clone or worktree for a second task", spec.Task, name)
 		}
-		if err := s.attachable(spec, supported, options.Command, name); err != nil {
+		_, err := client.Attach(ctx, spec)
+		if err != nil && !errors.Is(err, broker.ErrRunEnded) {
 			return err
 		}
-		if _, err := client.Attach(ctx, spec); err != nil {
-			return err
+		if attached = err == nil; attached {
+			if err := s.attachable(spec, supported, options.Command, name); err != nil {
+				return err
+			}
+			if err := root.AppendRunEvent(spec.Run, "run.attached", map[string]any{"container": name, "command": options.Command}); err != nil {
+				return err
+			}
+		} else {
+			_, _ = fmt.Fprintf(s.console.Err, "run %s ended with its broker; replacing %s with a new run\n", spec.Run, name)
 		}
-		if err := root.AppendRunEvent(spec.Run, "run.attached", map[string]any{"container": name, "command": options.Command}); err != nil {
-			return err
-		}
-	} else {
+	}
+	if !attached {
 		if existing != nil {
-			if err := s.podman(ctx, nil, "rm", name); err != nil {
-				return fmt.Errorf("remove stopped task container %s: %w", name, err)
+			if err := s.podman(ctx, nil, "rm", "--force", "--time", "10", name); err != nil {
+				return fmt.Errorf("remove ended task container %s: %w", name, err)
 			}
 		}
 		if spec, err = s.start(ctx, client, root, checkout, name, options.Task, supported); err != nil {

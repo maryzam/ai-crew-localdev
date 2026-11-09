@@ -310,6 +310,25 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if entries, err := os.ReadDir(filepath.Join(dir, "wire")); err != nil || len(entries) == 0 {
 		t.Fatalf("wire capture stored nothing: %v", err)
 	}
+	if err := exec.Command("pkill", "-TERM", "-f", o.ai+" broker").Run(); err != nil {
+		t.Fatalf("stop broker: %v", err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for exec.Command("pgrep", "-f", o.ai+" broker").Run() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the broker did not stop")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if out, err := o.run("up", "--task", "check", "--", "claude", "-p", "After restart.", "--output-format", "text"); err != nil || !strings.Contains(out, modelAnswer) {
+		t.Fatalf("ai up after a broker restart: %v %q", err, out)
+	}
+	if restarted := runDirs(t, o.evidence); len(restarted) != 2 {
+		t.Fatalf("a broker restart did not replace the run: %v", restarted)
+	}
+	if ended, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(ended, []byte(`"broker stopped"`)) {
+		t.Fatalf("the first run does not record ending with its broker: %v", err)
+	}
 	if out, err := exec.Command("podman", "stop", "--time", "0", names[0]).CombinedOutput(); err != nil {
 		t.Fatalf("stop: %v %s", err, out)
 	}
@@ -318,7 +337,7 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 		t.Fatalf("the replacement container lost the home volume: %v %q", err, replaced)
 	}
 	after := runDirs(t, o.evidence)
-	if len(after) != 2 {
+	if len(after) != 3 {
 		t.Fatalf("replacing the container did not start a new run: %v", after)
 	}
 	for _, run := range after {
