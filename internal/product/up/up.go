@@ -231,14 +231,9 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		"--volume", checkout.Root + ":" + workspace + ":Z",
 		"--volume", registration.SocketDir + ":/run/ai-crew:ro,Z",
 		"--env", "AI_CREW_RUN=" + spec.Run, "--workdir", workspace}
+	placeholderEnv := map[string]string{"claude": "CLAUDE_CODE_OAUTH_TOKEN", "codex": CodexPlaceholderEnv}
 	for agent := range supported {
-		args = append(args, "--volume", namespace+"-home-"+agent+":"+containerHome+agent)
-	}
-	if placeholder := registration.Placeholders["claude"]; placeholder != "" {
-		args = append(args, "--env", "CLAUDE_CODE_OAUTH_TOKEN="+placeholder)
-	}
-	if placeholder := registration.Placeholders["codex"]; placeholder != "" {
-		args = append(args, "--env", CodexPlaceholderEnv+"="+placeholder)
+		args = append(args, "--volume", namespace+"-home-"+agent+":"+containerHome+agent, "--env", placeholderEnv[agent]+"="+broker.Placeholder(agent))
 	}
 	for index, cache := range checkout.Profile.Caches {
 		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+strconv.Itoa(index)+":"+cache)
