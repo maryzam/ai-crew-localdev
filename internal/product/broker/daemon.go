@@ -176,7 +176,7 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 		return Registration{}, http.StatusConflict, err
 	}
 	if past.ended {
-		return Registration{}, http.StatusConflict, fmt.Errorf("run %s ended when container %s stopped; start a new run", spec.Run, past.container)
+		return Registration{}, http.StatusConflict, fmt.Errorf("run %s has ended; start a new run", spec.Run)
 	}
 	run, err := d.openRun(spec, dir)
 	if errors.Is(err, ErrAuditStopped) {
@@ -228,7 +228,8 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid container", http.StatusBadRequest)
 		return
 	}
-	if !containerRunning(r.Context(), body.Container) {
+	id, running := runningContainer(r.Context(), body.Container)
+	if !running {
 		http.Error(w, "container "+body.Container+" is not running", http.StatusConflict)
 		return
 	}
@@ -239,18 +240,18 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown run", http.StatusNotFound)
 		return
 	}
-	if bound := cmp.Or(server.container, server.expected); bound != "" && bound != body.Container {
-		http.Error(w, "run is bound to container "+bound, http.StatusConflict)
+	if bound := cmp.Or(server.container, server.expected); bound != "" && bound != id {
+		http.Error(w, "run is bound to another container instance than "+body.Container, http.StatusConflict)
 		return
 	}
 	if server.container != "" {
 		return
 	}
-	if err := d.audit.run(server.spec.Run, "run.container_bound", map[string]string{"container": body.Container}); err != nil {
+	if err := d.audit.run(server.spec.Run, "run.container_bound", map[string]string{"container": body.Container, "id": id}); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	server.container = body.Container
+	server.container = id
 	go func() {
 		reason := "container stopped"
 		if err := exec.CommandContext(server.watching, "podman", "wait", server.container).Run(); err != nil {
@@ -260,9 +261,13 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-func containerRunning(ctx context.Context, container string) bool {
-	out, err := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.State.Running}}", container).Output()
-	return err == nil && strings.TrimSpace(string(out)) == "true"
+func runningContainer(ctx context.Context, container string) (string, bool) {
+	out, err := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.Id}} {{.State.Running}}", container).Output()
+	fields := strings.Fields(string(out))
+	if err != nil || len(fields) != 2 || fields[1] != "true" {
+		return "", false
+	}
+	return fields[0], true
 }
 
 func (d *Daemon) closeServer(server *runServer, reason string) {
@@ -273,7 +278,7 @@ func (d *Daemon) closeServer(server *runServer, reason string) {
 	}
 	delete(d.runs, server.spec.Run)
 	server.detach()
-	recorded := d.audit.run(server.spec.Run, "run.socket_closed", map[string]string{"reason": reason, "container": server.container})
+	recorded := d.audit.run(server.spec.Run, "run.socket_closed", map[string]string{"reason": reason, "id": server.container})
 	d.mu.Unlock()
 	if err := errors.Join(recorded, server.drain()); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "close run %s: %v\n", server.spec.Run, err)

@@ -177,13 +177,13 @@ func (h *history) apply(event evidence.RunEvent) error {
 		h.spec = &bound.Spec
 	case "run.container_bound", "run.socket_closed":
 		var closed struct {
-			Container string `json:"container"`
-			Reason    string `json:"reason"`
+			ID     string `json:"id"`
+			Reason string `json:"reason"`
 		}
-		if err := json.Unmarshal(event.Data, &closed); err != nil || (closed.Container == "" && event.Event == "run.container_bound") {
+		if err := json.Unmarshal(event.Data, &closed); err != nil || (closed.ID == "" && event.Event == "run.container_bound") {
 			return errors.New("unreadable container record")
 		}
-		h.container = cmp.Or(closed.Container, h.container)
+		h.container = cmp.Or(closed.ID, h.container)
 		h.ended = h.ended || (event.Event == "run.socket_closed" && closed.Reason != reasonBrokerStopped)
 	}
 	return nil
