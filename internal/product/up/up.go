@@ -188,6 +188,9 @@ func (s *Service) resume(ctx context.Context, client *broker.Client, existing *c
 	if running && err == nil {
 		return true, nil
 	}
+	if err == nil {
+		return false, fmt.Errorf("run %s is still closing after %s stopped; run 'ai up' again", spec.Run, name)
+	}
 	_, _ = fmt.Fprintf(s.console.Err, "run %s has ended; replacing %s with a new run\n", spec.Run, name)
 	return false, nil
 }
