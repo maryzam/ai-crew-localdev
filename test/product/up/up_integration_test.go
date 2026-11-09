@@ -290,8 +290,8 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	}
 	dir := filepath.Join(o.evidence, "runs", runs[0])
 	for file, want := range map[string][]string{
-		"audit.jsonl": {`"run.bound"`, `"model.claude"`, `"forwarded"`},
-		"run.jsonl":   {`"run.started"`, `"run.attached"`, `"run.container_bound"`, `"egress_mode":"open"`},
+		"audit.jsonl": {`"run.bound"`, `"run.container_bound"`, `"model.claude"`, `"forwarded"`},
+		"run.jsonl":   {`"run.started"`, `"run.attached"`, `"egress_mode":"open"`},
 		"otel.jsonl":  {`"ai.run.id"`, `"stringValue":"` + runs[0] + `"`},
 	} {
 		data, err := os.ReadFile(filepath.Join(dir, file))

@@ -3,10 +3,10 @@
 package acceptance
 
 import (
-	"errors"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -161,7 +161,7 @@ func startBrokerWithRealConfig(t *testing.T, ai string) {
 	}
 	if conn, err := net.Dial("unix", filepath.Join(runtimeDir, broker.ControlSocketName)); err == nil {
 		_ = conn.Close()
-		return
+		t.Fatal("a broker is already running; stop it so acceptance certifies the candidate build's broker and model proxy")
 	}
 	daemon := exec.Command(ai, "broker")
 	if err := daemon.Start(); err != nil {

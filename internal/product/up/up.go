@@ -36,6 +36,7 @@ const (
 	containerHome  = "/agent-home/"
 	workspacesRoot = "/workspaces/"
 	supportedLimit = 16 << 10
+	runSuffixBytes = 11
 )
 
 var taskShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
@@ -111,12 +112,10 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 		if spec.Task != options.Task {
 			return fmt.Errorf("task %q already runs for this checkout in %s; use another clone or worktree for a second task", spec.Task, name)
 		}
-		if len(options.Command) > 0 {
-			if agent, ok := s.registry.Find(filepath.Base(options.Command[0])); ok && spec.Agents[agent.Name] == "" {
-				return fmt.Errorf("run %s has no route for %s; stop %s so the next 'ai up' starts a run with it", spec.Run, agent.Name, name)
-			}
+		if err := s.attachable(spec, supported, options.Command, name); err != nil {
+			return err
 		}
-		if _, err := client.Register(ctx, spec); err != nil {
+		if _, err := client.Attach(ctx, spec); err != nil {
 			return err
 		}
 		if err := root.AppendRunEvent(spec.Run, "run.attached", map[string]any{"container": name, "command": options.Command}); err != nil {
@@ -171,10 +170,21 @@ func (s *Service) supportedAgents(command []string) (map[string]string, error) {
 	return supported, nil
 }
 
-func (s *Service) start(ctx context.Context, client *broker.Client, root *evidence.Root, checkout project.Checkout, name, task string, supported map[string]string) (broker.RunSpec, error) {
-	if err := root.RequireFreeSpace(evidence.MinFreeBytes); err != nil {
-		return broker.RunSpec{}, fmt.Errorf("refusing to start: %w", err)
+func (s *Service) attachable(spec broker.RunSpec, supported map[string]string, command []string, name string) error {
+	for agent, version := range spec.Agents {
+		if supported[agent] != version {
+			return fmt.Errorf("run %s carries %s %s, which is not the accepted version here; stop %s so the next 'ai up' starts a fresh run", spec.Run, agent, version, name)
+		}
 	}
+	if len(command) > 0 {
+		if agent, ok := s.registry.Find(filepath.Base(command[0])); ok && spec.Agents[agent.Name] == "" {
+			return fmt.Errorf("run %s has no route for %s; stop %s so the next 'ai up' starts a run with it", spec.Run, agent.Name, name)
+		}
+	}
+	return nil
+}
+
+func (s *Service) start(ctx context.Context, client *broker.Client, root *evidence.Root, checkout project.Checkout, name, task string, supported map[string]string) (broker.RunSpec, error) {
 	active, err := s.activeRuns(ctx)
 	if err != nil {
 		return broker.RunSpec{}, err
@@ -182,16 +192,19 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if _, err := root.PruneTelemetry(evidence.DefaultTelemetryBudget, active); err != nil {
 		return broker.RunSpec{}, fmt.Errorf("refusing to start: %w", err)
 	}
+	if err := root.RequireFreeSpace(evidence.MinFreeBytes); err != nil {
+		return broker.RunSpec{}, fmt.Errorf("refusing to start: %w", err)
+	}
 	image, err := s.taskImage(ctx, checkout)
 	if err != nil {
 		return broker.RunSpec{}, err
 	}
-	suffix := make([]byte, 4)
+	suffix := make([]byte, runSuffixBytes)
 	if _, err := rand.Read(suffix); err != nil {
 		return broker.RunSpec{}, err
 	}
 	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported}
-	registration, err := client.Register(ctx, spec)
+	registration, err := client.Create(ctx, spec)
 	if err != nil {
 		return broker.RunSpec{}, err
 	}
