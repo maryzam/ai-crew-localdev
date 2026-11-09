@@ -318,6 +318,10 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "container "+body.Container+" is not running", http.StatusConflict)
 		return
 	}
+	if err := d.requireEventLog(); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	status, err := d.bindContainer(r.PathValue("run"), current)
 	if err != nil {
 		http.Error(w, err.Error(), status)
