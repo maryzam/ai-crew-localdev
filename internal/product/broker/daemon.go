@@ -112,7 +112,8 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		return fmt.Errorf("listen on broker socket: %w", err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /runs", d.handleRegister)
+	mux.HandleFunc("POST /runs", d.handleRegister(true))
+	mux.HandleFunc("POST /runs/{run}/attach", d.handleRegister(false))
 	mux.HandleFunc("POST /runs/{run}/container", d.handleContainer)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -127,22 +128,28 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	return err
 }
 
-func (d *Daemon) handleRegister(w http.ResponseWriter, r *http.Request) {
-	var spec RunSpec
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, specLimit)).Decode(&spec); err != nil {
-		http.Error(w, "invalid run spec: "+err.Error(), http.StatusBadRequest)
-		return
+func (d *Daemon) handleRegister(create bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var spec RunSpec
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, specLimit)).Decode(&spec); err != nil {
+			http.Error(w, "invalid run spec: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if !create && r.PathValue("run") != spec.Run {
+			http.Error(w, "run spec does not name the run being attached", http.StatusBadRequest)
+			return
+		}
+		registration, status, err := d.register(spec, create)
+		if err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(registration)
 	}
-	registration, status, err := d.register(spec)
-	if err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(registration)
 }
 
-func (d *Daemon) register(spec RunSpec) (Registration, int, error) {
+func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) {
 	for agent := range spec.Agents {
 		if _, ok := d.registry.Find(agent); !ok {
 			return Registration{}, http.StatusBadRequest, fmt.Errorf("unsupported agent %q", agent)
@@ -155,17 +162,17 @@ func (d *Daemon) register(spec RunSpec) (Registration, int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if existing, ok := d.runs[spec.Run]; ok {
-		if !reflect.DeepEqual(existing.spec, spec) {
-			return Registration{}, http.StatusConflict, fmt.Errorf("run %s is already bound to a different context", spec.Run)
+		if err := checkBinding(spec, &existing.spec, create); err != nil {
+			return Registration{}, http.StatusConflict, err
 		}
 		return d.registration(existing), 0, nil
 	}
 	previous, err := d.lastBinding(spec.Run)
-	if err != nil {
-		return Registration{}, http.StatusInternalServerError, err
+	if err == nil {
+		err = checkBinding(spec, previous, create)
 	}
-	if previous != nil && !reflect.DeepEqual(*previous, spec) {
-		return Registration{}, http.StatusConflict, fmt.Errorf("run %s was bound to a different context", spec.Run)
+	if err != nil {
+		return Registration{}, http.StatusConflict, err
 	}
 	run, err := d.openRun(spec, dir)
 	if errors.Is(err, ErrAuditStopped) {
@@ -177,6 +184,18 @@ func (d *Daemon) register(spec RunSpec) (Registration, int, error) {
 	d.runs[spec.Run] = run
 	time.AfterFunc(bindBudget, func() { d.closeUnbound(run) })
 	return d.registration(run), 0, nil
+}
+
+func checkBinding(spec RunSpec, previous *RunSpec, create bool) error {
+	switch {
+	case create && previous != nil:
+		return fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run)
+	case !create && previous == nil:
+		return fmt.Errorf("run %s was never registered", spec.Run)
+	case previous != nil && !reflect.DeepEqual(*previous, spec):
+		return fmt.Errorf("run %s was bound to a different context", spec.Run)
+	}
+	return nil
 }
 
 func (d *Daemon) registration(run *runServer) Registration {
