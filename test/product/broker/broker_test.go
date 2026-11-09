@@ -103,7 +103,7 @@ func startHost(t *testing.T) *host {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\ncase \"$1\" in\n" +
-		"container) case \"$6\" in missing*) echo \"Error: no such container $6\" >&2; exit 125 ;; esac; [ -e \"" + base + "/inspect-fails\" ] && { echo \"Error: database is locked\" >&2; exit 125; }; id=\"id-$6-$(cat \"" + base + "/instance-$6\" 2>/dev/null)\"; running=true; [ -e \"" + base + "/stopped-$id\" ] && running=false; echo \"$id $running\" ;;\n" +
+		"container) case \"$6\" in missing*) echo \"Error: no such container $6\" >&2; exit 125 ;; esac; [ -e \"" + base + "/removed-$6\" ] && { echo \"Error: no such container \\\"$6\\\"\" >&2; exit 125; }; [ -e \"" + base + "/inspect-fails\" ] && { echo \"Error: database is locked\" >&2; exit 125; }; id=\"id-$6-$(cat \"" + base + "/instance-$6\" 2>/dev/null)\"; running=true; [ -e \"" + base + "/stopped-$id\" ] && running=false; echo \"$id $running $(cat \"" + base + "/started-$6\" 2>/dev/null || echo 1)\" ;;\n" +
 		"wait) while [ ! -e \"" + base + "/stopped-$2\" ]; do sleep 0.05; done ;;\n" +
 		"*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
@@ -523,9 +523,27 @@ func TestLostContainerWatchOrInterruptNeverEndsARunWhoseContainerStillRuns(t *te
 
 func TestRestartedBrokerEndsRunsItCannotSafelyRebind(t *testing.T) {
 	h := startHost(t)
+	mark := func(name string) {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(h.podman), name), []byte("2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cases := map[string]func(run string){
-		"replaced container": func(run string) { h.replaceContainer("container-" + run) },
-		"stopped container":  func(run string) { h.stopContainer("container-" + run) },
+		"replaced container":  func(run string) { h.replaceContainer("container-" + run) },
+		"restarted container": func(run string) { mark("started-container-" + run) },
+		"removed container":   func(run string) { mark("removed-container-" + run) },
+		"duplicate binding": func(run string) {
+			audit := filepath.Join(h.evidence, "runs", run, evidence.AuditFile)
+			data, err := os.ReadFile(audit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, _, _ := bytes.Cut(data, []byte("\n"))
+			if err := os.WriteFile(audit, append(data, append(first, '\n')...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"stopped container": func(run string) { h.stopContainer("container-" + run) },
 		"unreadable audit": func(run string) {
 			file, err := os.OpenFile(filepath.Join(h.evidence, "runs", run, evidence.AuditFile), os.O_APPEND|os.O_WRONLY, 0)
 			if err != nil {
