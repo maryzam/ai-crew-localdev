@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,7 @@ type runServer struct {
 	watching  context.Context
 	stopWatch context.CancelFunc
 	container string
+	expected  string
 }
 
 type binding struct {
@@ -130,28 +132,61 @@ func (r *runServer) drain() error {
 	return errors.Join(err, <-r.statsDone, r.recorder.Close())
 }
 
-func (d *Daemon) lastBinding(run string) (*RunSpec, error) {
+type history struct {
+	spec      *RunSpec
+	container string
+	ended     bool
+}
+
+func (d *Daemon) replay(run string) (history, int, error) {
+	var past history
 	dir, err := d.root.RunDir(run)
 	if err != nil {
-		return nil, err
+		return past, http.StatusBadRequest, err
 	}
-	var last *RunSpec
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return past, 0, nil
+	} else if err != nil {
+		return past, http.StatusInternalServerError, err
+	}
+	d.audit.mu.Lock()
+	defer d.audit.mu.Unlock()
 	malformed, err := evidence.EachLine(filepath.Join(dir, evidence.AuditFile), func(line []byte) error {
 		var event evidence.RunEvent
-		if err := json.Unmarshal(line, &event); err != nil || event.Event != "run.bound" {
+		if err := json.Unmarshal(line, &event); err != nil {
 			return err
 		}
+		return past.apply(event)
+	})
+	if err != nil {
+		return past, http.StatusInternalServerError, err
+	}
+	if malformed > 0 || past.spec == nil {
+		return past, http.StatusConflict, fmt.Errorf("run %s has evidence but %d unreadable audit records or no readable binding; refusing to bind it", run, malformed)
+	}
+	return past, 0, nil
+}
+
+func (h *history) apply(event evidence.RunEvent) error {
+	switch event.Event {
+	case "run.bound":
 		var bound binding
 		if err := json.Unmarshal(event.Data, &bound); err != nil {
 			return err
 		}
-		last = &bound.Spec
-		return nil
-	})
-	if err == nil && malformed > 0 {
-		err = fmt.Errorf("the audit of run %s has %d unreadable records; refusing to bind it again", run, malformed)
+		h.spec = &bound.Spec
+	case "run.container_bound", "run.socket_closed":
+		var closed struct {
+			Container string `json:"container"`
+			Reason    string `json:"reason"`
+		}
+		if err := json.Unmarshal(event.Data, &closed); err != nil || (closed.Container == "" && event.Event == "run.container_bound") {
+			return errors.New("unreadable container record")
+		}
+		h.container = cmp.Or(closed.Container, h.container)
+		h.ended = h.ended || (event.Event == "run.socket_closed" && closed.Reason != reasonBrokerStopped)
 	}
-	return last, err
+	return nil
 }
 
 func refuseModel(w http.ResponseWriter, status int, message string) {

@@ -266,8 +266,8 @@ func eventNames(list []evidence.RunEvent) string {
 func TestRunSocketServesModelsAndTelemetryUnderHostAuthority(t *testing.T) {
 	h := startHost(t)
 	registration := h.register("run-a")
-	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil {
-		t.Fatal("a second run was created under an existing run ID")
+	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("a second run was created under an existing run ID: %v", err)
 	}
 	if again := h.attach("run-a"); again.SocketDir != registration.SocketDir || again.Placeholders["claude"] != registration.Placeholders["claude"] {
 		t.Fatal("re-registering the same run changed its socket or placeholder")
@@ -374,7 +374,7 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 	deadline = time.Now().Add(5 * time.Second)
 	var lifecycle []evidence.RunEvent
 	for time.Now().Before(deadline) {
-		if lifecycle = events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.RunFile)); strings.Contains(eventNames(lifecycle), "run.socket_closed") {
+		if lifecycle = events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)); strings.Contains(eventNames(lifecycle), "run.socket_closed") {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -387,6 +387,12 @@ func TestModelAccessStopsWithBrokerAndSocketClosesWithContainer(t *testing.T) {
 	}
 	if eventNames(container) != "run.container_bound,run.socket_closed" || !strings.Contains(string(container[0].Data), `"container-a"`) || !strings.Contains(string(container[1].Data), `"container-a"`) {
 		t.Fatalf("lifecycle does not tie the container to the run: %s", eventNames(lifecycle))
+	}
+	if _, err := h.client.Attach(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "ended") {
+		t.Fatalf("a run whose container stopped was attached again: %v", err)
+	}
+	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("a run whose container stopped was created again: %v", err)
 	}
 	h.stop()
 	if status, _ := post(t, runClient(b), "/model/claude/v1/messages", b.Placeholders["claude"], "application/json", `{}`); status != 0 {
@@ -404,6 +410,9 @@ func TestRestartedBrokerReattachesTheMountedSocketWithTheSameContext(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.daemon.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -417,10 +426,16 @@ func TestRestartedBrokerReattachesTheMountedSocketWithTheSameContext(t *testing.
 	if _, err := h.client.Attach(context.Background(), changed); err == nil {
 		t.Fatal("a restarted broker rebound a run to another branch")
 	}
-	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil {
-		t.Fatal("a restarted broker created a second run under an existing run ID")
+	if _, err := h.client.Create(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("a restarted broker created a second run under an existing run ID: %v", err)
 	}
 	after := h.attach("run-a")
+	if err := h.client.BindContainer(context.Background(), "run-a", "container-b"); err == nil {
+		t.Fatal("a re-attached run was bound to another container")
+	}
+	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err != nil {
+		t.Fatalf("a re-attached run refused its own container: %v", err)
+	}
 	again, err := os.Stat(after.SocketDir)
 	if err != nil || !os.SameFile(info, again) || after.Placeholders["claude"] != before.Placeholders["claude"] {
 		t.Fatal("restart changed the mounted socket directory or the run's placeholder")
@@ -458,8 +473,20 @@ func TestRestartedBrokerRefusesRunsWithoutReadableBindingEvidence(t *testing.T) 
 	if err := audit.Close(); err != nil {
 		t.Fatal(err)
 	}
+	orphan := filepath.Join(h.evidence, "runs", "run-z")
+	if err := os.MkdirAll(orphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphan, evidence.RunFile), []byte(`{"event":"run.started"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	h.start()
-	if _, err := h.client.Attach(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "unreadable") {
-		t.Fatalf("a run with an unreadable binding record was bound again: %v", err)
+	for _, refused := range []func(context.Context, broker.RunSpec) (broker.Registration, error){h.client.Attach, h.client.Create} {
+		if _, err := refused(context.Background(), spec("run-a")); err == nil || !strings.Contains(err.Error(), "unreadable") {
+			t.Fatalf("a run with an unreadable binding record was bound again: %v", err)
+		}
+	}
+	if _, err := h.client.Create(context.Background(), spec("run-z")); err == nil || !strings.Contains(err.Error(), "no readable binding") {
+		t.Fatalf("a run was created over existing run evidence: %v", err)
 	}
 }

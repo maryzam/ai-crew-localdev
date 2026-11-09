@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -29,10 +30,11 @@ import (
 )
 
 const (
-	ControlSocketName = "broker.sock"
-	placeholderKey    = "placeholder.key"
-	specLimit         = 64 << 10
-	bindBudget        = 2 * time.Minute
+	ControlSocketName   = "broker.sock"
+	placeholderKey      = "placeholder.key"
+	specLimit           = 64 << 10
+	bindBudget          = 2 * time.Minute
+	reasonBrokerStopped = "broker stopped"
 )
 
 var defaultUpstreams = map[string]string{"claude": "https://api.anthropic.com", "codex": "https://chatgpt.com"}
@@ -167,12 +169,15 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 		}
 		return d.registration(existing), 0, nil
 	}
-	previous, err := d.lastBinding(spec.Run)
-	if err == nil {
-		err = checkBinding(spec, previous, create)
-	}
+	past, status, err := d.replay(spec.Run)
 	if err != nil {
+		return Registration{}, status, err
+	}
+	if err := checkBinding(spec, past.spec, create); err != nil {
 		return Registration{}, http.StatusConflict, err
+	}
+	if past.ended {
+		return Registration{}, http.StatusConflict, fmt.Errorf("run %s ended when container %s stopped; start a new run", spec.Run, past.container)
 	}
 	run, err := d.openRun(spec, dir)
 	if errors.Is(err, ErrAuditStopped) {
@@ -181,6 +186,7 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 	if err != nil {
 		return Registration{}, http.StatusInternalServerError, err
 	}
+	run.expected = past.container
 	d.runs[spec.Run] = run
 	time.AfterFunc(bindBudget, func() { d.closeUnbound(run) })
 	return d.registration(run), 0, nil
@@ -235,14 +241,15 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown run", http.StatusNotFound)
 		return
 	}
-	if server.container != "" {
-		if server.container != body.Container {
-			http.Error(w, "run is bound to container "+server.container, http.StatusConflict)
-		}
+	if bound := cmp.Or(server.container, server.expected); bound != "" && bound != body.Container {
+		http.Error(w, "run is bound to container "+bound, http.StatusConflict)
 		return
 	}
-	if err := d.root.AppendRunEvent(server.spec.Run, "run.container_bound", map[string]string{"container": body.Container}); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if server.container != "" {
+		return
+	}
+	if err := d.audit.run(server.spec.Run, "run.container_bound", map[string]string{"container": body.Container}); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 	server.container = body.Container
@@ -276,9 +283,9 @@ func (d *Daemon) closeWhere(server *runServer, reason string, still func() bool)
 	}
 	delete(d.runs, server.spec.Run)
 	server.detach()
+	recorded := d.audit.run(server.spec.Run, "run.socket_closed", map[string]string{"reason": reason, "container": server.container})
 	d.mu.Unlock()
-	err := errors.Join(server.drain(), d.root.AppendRunEvent(server.spec.Run, "run.socket_closed", map[string]string{"reason": reason, "container": server.container}))
-	if err != nil {
+	if err := errors.Join(recorded, server.drain()); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "close run %s: %v\n", server.spec.Run, err)
 	}
 }
@@ -291,7 +298,7 @@ func (d *Daemon) closeAll() {
 	}
 	d.mu.Unlock()
 	for _, server := range servers {
-		d.closeServer(server, "broker stopped")
+		d.closeServer(server, reasonBrokerStopped)
 	}
 }
 
