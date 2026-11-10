@@ -26,6 +26,8 @@ const (
 	containerStart = "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\n"
 )
 
+var hostLoginState = []string{".ssh", ".aws", ".gnupg", ".claude", ".codex", filepath.Join(".config", "gh")}
+
 var nameShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 type Profile struct {
@@ -140,11 +142,37 @@ func refuseHostState(root string) error {
 		if err != nil {
 			return err
 		}
-		if contains(root, dir) || contains(dir, root) {
+		if overlaps(root, dir) {
 			return fmt.Errorf("%s overlaps AI Crew host state at %s and cannot be mounted as a project", root, dir)
 		}
 	}
-	return nil
+	for _, login := range hostLoginState {
+		if dir := filepath.Join(home, login); overlaps(root, dir) {
+			return fmt.Errorf("%s overlaps host login state at %s and cannot be mounted as a project", root, dir)
+		}
+	}
+	return refuseEnclosingCheckout(root)
+}
+
+func refuseEnclosingCheckout(root string) error {
+	for dir := filepath.Dir(root); ; dir = filepath.Dir(dir) {
+		path, err := at(dir).profilePath()
+		if err != nil {
+			return err
+		}
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("%s is inside the AI Crew checkout %s, whose agent can replace it; use a clone or worktree outside that checkout", root, dir)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if dir == filepath.Dir(dir) {
+			return nil
+		}
+	}
+}
+
+func overlaps(a, b string) bool {
+	return contains(a, b) || contains(b, a)
 }
 
 func contains(outer, inner string) bool {

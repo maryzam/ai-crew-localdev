@@ -43,9 +43,39 @@ func TestCheckoutThatWouldMountHomeOrHostStateIsRefused(t *testing.T) {
 		{".config", "ai-crew", "scratch"},
 		{".local", "share", "ai-crew", "scratch"},
 		{"run", "ai-crew", "scratch"},
+		{".claude"},
+		{".config", "gh", "extensions"},
 	} {
 		if _, err := project.Init(checkoutAt(hostState...), false); err == nil {
-			t.Fatalf("a checkout inside AI Crew host state at %v was accepted", hostState)
+			t.Fatalf("a checkout inside host state at %v was accepted", hostState)
 		}
+	}
+}
+
+func TestCheckoutInsideAnotherCheckoutIsRefused(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(home, "run"))
+	outer := filepath.Join(home, "code", "demo")
+	worktree := filepath.Join(outer, ".claude", "worktrees", "feature")
+	for _, dir := range []string{outer, worktree} {
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := project.Init(worktree, false); err != nil {
+		t.Fatalf("a worktree was refused before its enclosing checkout had a profile: %v", err)
+	}
+	if _, err := project.Init(outer, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := project.Load(worktree); err == nil {
+		t.Fatal("a checkout whose path another task container's agent can replace was accepted for mounting")
+	}
+	if _, err := project.Load(outer); err != nil {
+		t.Fatalf("the enclosing checkout stopped loading: %v", err)
 	}
 }
