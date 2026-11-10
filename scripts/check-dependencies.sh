@@ -75,6 +75,7 @@ allow_internal_imports "./internal/product/telemetry" "^${module}/internal/produ
 allow_internal_imports "./internal/product/wirecapture" "^${module}/internal/product/(evidence|securefile)$" "wire capture stays isolated: it may depend only on evidence storage and secure files"
 allow_internal_imports "./internal/product/runevidence" "^${module}/internal/product/(evidence|paths|telemetry|wirecapture)$" "run evidence orchestration may depend only on paths, evidence storage, telemetry, and wire capture"
 allow_internal_imports "./internal/product/cli" "^${module}/internal/product/(agents|login|runevidence)$" "CLI presentation must reach storage and capture through application services"
+allow_internal_imports "./internal/product/modelproxy" "^${module}/internal/product/securefile$" "the model proxy may depend only on the secure file primitive"
 allow_internal_imports "./internal/product/evidence" "^${module}/internal/product/securefile$" "evidence storage may depend only on the secure file primitive"
 allow_internal_imports "./cmd/ai" "^${module}/internal/product/" "the greenfield ai command must not depend on the frozen implementation"
 exit "$failed"
