@@ -122,5 +122,8 @@ jobs:
       - name: Greenfield login image
         run: make login-check
 
+      - name: Thin ai up model path
+        run: make up-check
+
       - name: Local Phoenix integration
         run: make phoenix-check

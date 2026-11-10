@@ -27,6 +27,7 @@ import (
 const (
 	ControlSocketName = "broker.sock"
 	specLimit         = 64 << 10
+	bindBudget        = 2 * time.Minute
 	inspectBudget     = 10 * time.Second
 )
 
@@ -294,6 +295,7 @@ func (d *Daemon) serve(spec RunSpec, dir, event string, container containerBindi
 		d.follow(run, container, watch)
 	}
 	d.runs[spec.Run] = run
+	time.AfterFunc(bindBudget, func() { d.closeUnbound(run) })
 	return d.registration(run), 0, nil
 }
 
@@ -365,9 +367,17 @@ func (d *Daemon) follow(server *runServer, bound containerBinding, watch *contai
 	}()
 }
 
+func (d *Daemon) closeUnbound(server *runServer) {
+	d.closeWhere(server, "run.ended", "no container was bound within "+bindBudget.String(), func() bool { return server.container.ID == "" })
+}
+
 func (d *Daemon) closeServer(server *runServer, event, reason string) {
+	d.closeWhere(server, event, reason, func() bool { return true })
+}
+
+func (d *Daemon) closeWhere(server *runServer, event, reason string, still func() bool) {
 	d.mu.Lock()
-	if d.runs[server.spec.Run] != server {
+	if d.runs[server.spec.Run] != server || !still() {
 		d.mu.Unlock()
 		return
 	}

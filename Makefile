@@ -177,3 +177,11 @@ install: build setup-hooks
 	ln -sf ai-agent $(INSTALL_DIR)/ai-agent-gh
 	ln -sf ai-agent $(INSTALL_DIR)/ai-agent-credential-helper
 	@echo "installed ai-agent multi-call binary and symlinks to $(INSTALL_DIR)"
+
+.PHONY: v0-acceptance up-check
+up-check:
+	@command -v podman >/dev/null || { echo "podman is required" >&2; exit 1; }
+	go test -tags integration -count=1 -timeout 30m ./test/product/up
+
+v0-acceptance:
+	scripts/v0-acceptance.sh

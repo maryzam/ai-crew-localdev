@@ -11,7 +11,9 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
+	"github.com/maryzam/ai-crew-localdev/internal/product/project"
 	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
+	"github.com/maryzam/ai-crew-localdev/internal/product/up"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
 )
@@ -22,12 +24,16 @@ type loginService interface {
 	Login(context.Context, string) (login.Credential, error)
 }
 
-func NewRoot(registry agents.Registry, service loginService, evidence evidenceService, out, errOut io.Writer) *cobra.Command {
+type upService interface {
+	Up(context.Context, up.Options) error
+}
+
+func NewRoot(registry agents.Registry, service loginService, tasks upService, evidence evidenceService, out, errOut io.Writer) *cobra.Command {
 	root := &cobra.Command{Use: "ai", Short: "Run native coding agents in a governed Podman environment", Version: Version, SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetOut(out)
 	root.SetErr(errOut)
-	root.AddCommand(newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry))
+	root.AddCommand(newInitCommand(out), newUpCommand(tasks), newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry))
 	return root
 }
 
@@ -52,6 +58,37 @@ func newLoginCommand(registry agents.Registry, service loginService, out io.Writ
 	}
 }
 
+func newInitCommand(out io.Writer) *cobra.Command {
+	var containerfile bool
+	command := &cobra.Command{
+		Use:   "init",
+		Short: "Create the AI Crew profile for this checkout",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			checkout, err := project.Init(".", containerfile)
+			if err == nil {
+				_, err = fmt.Fprintf(out, "project %s profile saved for %s\n", checkout.Profile.Project, checkout.Root)
+			}
+			return err
+		},
+	}
+	command.Flags().BoolVar(&containerfile, "containerfile", false, "create or approve .ai-crew/Containerfile, layered on the task image")
+	return command
+}
+
+func newUpCommand(tasks upService) *cobra.Command {
+	var task string
+	command := &cobra.Command{
+		Use:   "up [--task <label>] [-- <command>...]",
+		Short: "Start or attach to this checkout's task container",
+		RunE: func(command *cobra.Command, args []string) error {
+			return tasks.Up(command.Context(), up.Options{Dir: ".", Task: task, Command: args})
+		},
+	}
+	command.Flags().StringVar(&task, "task", "main", "task label that links this run's evidence")
+	return command
+}
+
 func newBrokerCommand(registry agents.Registry) *cobra.Command {
 	return &cobra.Command{
 		Use:    "broker",
@@ -73,7 +110,9 @@ func Execute() error {
 	defer stop()
 	registry := agents.Default()
 	console := login.Console{In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Terminal: isTerminal(os.Stdin) && isTerminal(os.Stdout)}
-	root := NewRoot(registry, login.New(registry, console), runevidence.New(), os.Stdout, os.Stderr)
+	terminal := isTerminal(os.Stdin) && isTerminal(os.Stdout)
+	tasks := up.New(registry, up.Console{In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Terminal: terminal})
+	root := NewRoot(registry, login.New(registry, console), tasks, runevidence.New(), os.Stdout, os.Stderr)
 	root.SetContext(ctx)
 	return root.Execute()
 }

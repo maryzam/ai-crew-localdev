@@ -1,0 +1,315 @@
+package project
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
+	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	Dir            = ".ai-crew"
+	Containerfile  = "Containerfile"
+	BranchPrefix   = "ai/"
+	profileLimit   = 64 << 10
+	fileLimit      = 64 << 10
+	containerStart = "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\n"
+)
+
+var hostLoginState = []string{".ssh", ".aws", ".gnupg", ".claude", ".codex", filepath.Join(".config", "gh")}
+
+var nameShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+
+type Profile struct {
+	Project             string   `json:"project"`
+	Caches              []string `json:"caches,omitempty"`
+	ContainerfileSHA256 string   `json:"containerfile_sha256,omitempty"`
+}
+
+type Checkout struct {
+	Root          string
+	ID            string
+	Profile       Profile
+	Containerfile []byte
+}
+
+func Init(dir string, approveContainerfile bool) (Checkout, error) {
+	root, err := gitRoot(dir)
+	if err != nil {
+		return Checkout{}, err
+	}
+	if err := refuseHostState(root); err != nil {
+		return Checkout{}, err
+	}
+	checkout := at(root)
+	path, err := checkout.profilePath()
+	if err != nil {
+		return Checkout{}, err
+	}
+	existing, err := checkout.readProfile(path)
+	switch {
+	case err == nil && !approveContainerfile:
+		return Checkout{}, fmt.Errorf("this checkout already has a profile at %s", path)
+	case err == nil:
+		checkout.Profile = existing
+	case errors.Is(err, os.ErrNotExist):
+		checkout.Profile = Profile{Project: sanitize(filepath.Base(root))}
+	default:
+		return Checkout{}, err
+	}
+	if approveContainerfile {
+		if err := writeContainerfile(root); err != nil {
+			return Checkout{}, err
+		}
+		content, err := readContainerfile(root)
+		if err != nil {
+			return Checkout{}, err
+		}
+		digest := sha256.Sum256(content)
+		checkout.Profile.ContainerfileSHA256 = hex.EncodeToString(digest[:])
+	}
+	data, _ := json.MarshalIndent(checkout.Profile, "", "  ")
+	return checkout, securefile.WriteOwnerOnly(path, append(data, '\n'))
+}
+
+func Load(dir string) (Checkout, error) {
+	current, err := resolve(dir)
+	if err != nil {
+		return Checkout{}, err
+	}
+	for {
+		checkout := at(current)
+		path, err := checkout.profilePath()
+		if err != nil {
+			return Checkout{}, err
+		}
+		profile, err := checkout.readProfile(path)
+		if err == nil {
+			if err := refuseHostState(current); err != nil {
+				return Checkout{}, err
+			}
+			checkout.Profile = profile
+			return checkout, checkout.verifyContainerfile()
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return Checkout{}, err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return Checkout{}, errors.New("this checkout has no AI Crew profile; run 'ai init' at its root first")
+		}
+		current = parent
+	}
+}
+
+func gitRoot(dir string) (string, error) {
+	current, err := resolve(dir)
+	if err != nil {
+		return "", err
+	}
+	for {
+		if _, err := os.Lstat(filepath.Join(current, ".git")); err == nil {
+			return current, nil
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", fmt.Errorf("%s is not inside a git checkout", dir)
+		}
+		current = parent
+	}
+}
+
+func refuseHostState(root string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home directory: %w", err)
+	}
+	if contains(root, home) {
+		return fmt.Errorf("%s contains your home directory and cannot be mounted as a project", root)
+	}
+	for _, hostState := range []func() (string, error){paths.Config, paths.Data, paths.Runtime} {
+		dir, err := hostState()
+		if err != nil {
+			return err
+		}
+		if overlaps(root, dir) {
+			return fmt.Errorf("%s overlaps AI Crew host state at %s and cannot be mounted as a project", root, dir)
+		}
+	}
+	for _, login := range hostLoginState {
+		if dir := filepath.Join(home, login); overlaps(root, dir) {
+			return fmt.Errorf("%s overlaps host login state at %s and cannot be mounted as a project", root, dir)
+		}
+	}
+	return refuseEnclosingCheckout(root)
+}
+
+func refuseEnclosingCheckout(root string) error {
+	for dir := filepath.Dir(root); ; dir = filepath.Dir(dir) {
+		path, err := at(dir).profilePath()
+		if err != nil {
+			return err
+		}
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("%s is inside the AI Crew checkout %s, whose agent can replace it; use a clone or worktree outside that checkout", root, dir)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if dir == filepath.Dir(dir) {
+			return nil
+		}
+	}
+}
+
+func overlaps(a, b string) bool {
+	return contains(a, b) || contains(b, a)
+}
+
+func contains(outer, inner string) bool {
+	relative, err := filepath.Rel(existing(outer), existing(inner))
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func existing(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
+}
+
+func resolve(dir string) (string, error) {
+	absolute, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(absolute)
+}
+
+func at(root string) Checkout {
+	digest := sha256.Sum256([]byte(root))
+	return Checkout{Root: root, ID: hex.EncodeToString(digest[:6])}
+}
+
+func (c Checkout) profilePath() (string, error) {
+	config, err := paths.Config()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(config, "projects")
+	for _, private := range []string{config, dir} {
+		if err := securefile.EnsureOwnerOnlyDir(private); err != nil {
+			return "", err
+		}
+	}
+	return filepath.Join(dir, c.ID+".json"), nil
+}
+
+func (c Checkout) readProfile(path string) (Profile, error) {
+	var profile Profile
+	data, err := securefile.ReadOwnerOnly(path, profileLimit)
+	if err != nil {
+		return profile, err
+	}
+	if err := json.Unmarshal(data, &profile); err != nil {
+		return profile, fmt.Errorf("project profile %s: %w", path, err)
+	}
+	if strings.Contains(c.Root, ":") {
+		return profile, fmt.Errorf("checkout path %s must not contain ':'", c.Root)
+	}
+	return profile, profile.validate()
+}
+
+func (c *Checkout) verifyContainerfile() error {
+	content, err := readContainerfile(c.Root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(content)
+	if c.Profile.ContainerfileSHA256 != hex.EncodeToString(digest[:]) {
+		return fmt.Errorf("%s is not the approved project Containerfile; review it and run 'ai init --containerfile' to approve it", filepath.Join(c.Root, Dir, Containerfile))
+	}
+	c.Containerfile = content
+	return nil
+}
+
+func (p Profile) validate() error {
+	if !nameShape.MatchString(p.Project) {
+		return fmt.Errorf("project %q must be 1 to 40 lowercase letters, digits, or hyphens", p.Project)
+	}
+	for _, cache := range p.Caches {
+		if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || strings.Contains(cache, ":") || reserved(cache) {
+			return fmt.Errorf("cache %q must be a clean absolute container path outside system and AI Crew paths", cache)
+		}
+	}
+	return nil
+}
+
+func reserved(path string) bool {
+	if path == "/" {
+		return true
+	}
+	for _, prefix := range []string{"/etc", "/usr", "/run", "/agent-home", "/workspaces", "/proc", "/sys", "/dev"} {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func readContainerfile(root string) ([]byte, error) {
+	path := filepath.Join(root, Dir, Containerfile)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > fileLimit {
+		return nil, fmt.Errorf("%s must be a regular file of at most %d bytes", path, fileLimit)
+	}
+	return io.ReadAll(io.LimitReader(file, fileLimit))
+}
+
+func writeContainerfile(root string) error {
+	dir := filepath.Join(root, Dir)
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return fmt.Errorf("%s must be a directory", dir)
+	}
+	file, err := os.OpenFile(filepath.Join(dir, Containerfile), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(containerStart + "\n")
+	return errors.Join(err, file.Close())
+}
+
+func sanitize(name string) string {
+	name = strings.Trim(regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(strings.ToLower(name), "-"), "-")
+	if len(name) > 40 {
+		name = strings.Trim(name[:40], "-")
+	}
+	if name == "" {
+		return "project"
+	}
+	return name
+}
