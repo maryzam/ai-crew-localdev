@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
@@ -49,23 +48,11 @@ type Credential struct {
 }
 
 func Current(registry agents.Registry, name string) (Credential, error) {
-	agent, ok := registry.Find(name)
-	if !ok {
-		return Credential{}, fmt.Errorf("unsupported agent %q", name)
-	}
-	paths, err := ResolvePaths(agent)
+	host, err := NewHostLogin(registry, name)
 	if err != nil {
 		return Credential{}, err
 	}
-	journal, err := evidence.Open(paths.Evidence)
-	if err != nil {
-		return Credential{}, err
-	}
-	record, err := latestPublication(journal, agent.Name)
-	if err != nil {
-		return Credential{}, err
-	}
-	return verifyPublication(agent, paths, record, runtime.GOARCH)
+	return host.Current()
 }
 
 func latestPublication(journal *evidence.Root, agent string) (custodyRecord, error) {
@@ -125,29 +112,36 @@ func requireHash(path string, limit int64, want string) error {
 }
 
 func (s *Service) publish(journal *evidence.Root, agent agents.Agent, paths Paths, result staged, started time.Time) (Credential, error) {
-	digest := sha256.Sum256(result.credential)
-	record := custodyRecord{Agent: agent.Name, Decision: decisionPublished, Image: result.image.id, CredentialHash: hex.EncodeToString(digest[:]), BinaryHash: result.binaryHash}
-	generation, err := writeGeneration(agent, paths, result)
+	record := custodyRecord{Agent: agent.Name, Decision: decisionPublished, Image: result.image.id, BinaryHash: result.binaryHash}
+	return publishCredential(journal, agent, paths, result.credential, record, func(record *custodyRecord) {
+		record.Time = s.now().UTC()
+		record.DurationMS = s.now().Sub(started).Milliseconds()
+	}, s.arch)
+}
+
+func publishCredential(journal *evidence.Root, agent agents.Agent, paths Paths, credential []byte, record custodyRecord, stamp func(*custodyRecord), arch string) (Credential, error) {
+	digest := sha256.Sum256(credential)
+	record.CredentialHash = hex.EncodeToString(digest[:])
+	generation, err := writeGeneration(agent, paths, credential)
 	if err != nil {
 		return Credential{}, failAt("publish", err)
 	}
 	record.Generation = generation
-	record.Time = s.now().UTC()
-	record.DurationMS = s.now().Sub(started).Milliseconds()
+	stamp(&record)
 	if err := journal.Append(custodyJournal, record); err != nil {
 		return Credential{}, failAt("record", fmt.Errorf("record %s publication; generation %s stays unpublished: %w", agent.Name, generation, err))
 	}
-	credential, err := verifyPublication(agent, paths, record, s.arch)
+	published, err := verifyPublication(agent, paths, record, arch)
 	if err != nil {
 		return Credential{}, failAt("verify", err)
 	}
 	if err := pruneGenerations(paths.AgentRoot, generation); err != nil {
-		return credential, fmt.Errorf("%s login published as generation %s, but removing superseded generations failed: %w", agent.Name, generation, err)
+		return published, fmt.Errorf("%s login published as generation %s, but removing superseded generations failed: %w", agent.Name, generation, err)
 	}
-	return credential, nil
+	return published, nil
 }
 
-func writeGeneration(agent agents.Agent, paths Paths, result staged) (string, error) {
+func writeGeneration(agent agents.Agent, paths Paths, credential []byte) (string, error) {
 	generation, err := randomHex(8)
 	if err != nil {
 		return "", fmt.Errorf("create credential generation: %w", err)
@@ -156,7 +150,7 @@ func writeGeneration(agent agents.Agent, paths Paths, result staged) (string, er
 	if err := os.Mkdir(directory, 0o700); err != nil {
 		return "", fmt.Errorf("create credential generation: %w", err)
 	}
-	if err := securefile.WriteOwnerOnly(filepath.Join(directory, agent.CredentialFile), result.credential); err != nil {
+	if err := securefile.WriteOwnerOnly(filepath.Join(directory, agent.CredentialFile), credential); err != nil {
 		return "", errors.Join(fmt.Errorf("write %s credential: %w", agent.Name, err), os.RemoveAll(directory))
 	}
 	if err := securefile.SyncDirectory(paths.AgentRoot); err != nil {
