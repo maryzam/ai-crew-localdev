@@ -54,6 +54,8 @@ type CodexAuthSource struct {
 	unusable       bool
 }
 
+var errCodexUnavailable = errors.New("codex broker login is unavailable")
+
 const (
 	codexAuthLimit       = 256 << 10
 	codexBinaryLimit     = 512 << 20
@@ -112,17 +114,16 @@ func (s *CodexAuthSource) Resolve(ctx context.Context) (CodexCredential, error) 
 		s.mu.Lock()
 		if s.evidenceBroken || s.unusable {
 			s.mu.Unlock()
-			return CodexCredential{}, errors.New("codex broker login is unavailable")
+			return CodexCredential{}, errCodexUnavailable
 		}
-		if attempt := s.inFlight; attempt != nil {
-			s.mu.Unlock()
+		attempt, generation := s.inFlight, s.generation
+		s.mu.Unlock()
+		if attempt != nil {
 			if err := waitForRefresh(ctx, attempt); err != nil {
 				return CodexCredential{}, err
 			}
 			continue
 		}
-		generation := s.generation
-		s.mu.Unlock()
 		state, err := s.load()
 		s.mu.Lock()
 		if generation != s.generation || s.inFlight != nil {
@@ -135,13 +136,12 @@ func (s *CodexAuthSource) Resolve(ctx context.Context) (CodexCredential, error) 
 			}
 			continue
 		}
+		if err == nil && (s.evidenceBroken || s.unusable) {
+			err = errCodexUnavailable
+		}
 		if err != nil {
 			s.mu.Unlock()
 			return CodexCredential{}, err
-		}
-		if s.evidenceBroken || s.unusable {
-			s.mu.Unlock()
-			return CodexCredential{}, errors.New("codex broker login is unavailable")
 		}
 		for token := range s.invalidated {
 			if token != state.credential.accessToken {
@@ -182,7 +182,7 @@ func (s *CodexAuthSource) Resolve(ctx context.Context) (CodexCredential, error) 
 			return CodexCredential{}, err
 		}
 		s.attempts = append(s.attempts, now)
-		attempt := &refreshAttempt{done: make(chan struct{})}
+		attempt = &refreshAttempt{done: make(chan struct{})}
 		s.inFlight = attempt
 		s.mu.Unlock()
 		go s.runRefresh(context.WithoutCancel(ctx), state, attempt)
@@ -333,13 +333,10 @@ func refreshWithNativeCLI(ctx context.Context, home, path string, pin [sha256.Si
 			cmd.Env = append(cmd.Env, name+"="+value)
 		}
 	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return errors.New("cannot start Codex refresh input")
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return errors.New("cannot start Codex refresh output")
+	stdin, inErr := cmd.StdinPipe()
+	stdout, outErr := cmd.StdoutPipe()
+	if inErr != nil || outErr != nil {
+		return errors.New("cannot start Codex refresh pipes")
 	}
 	cmd.Cancel = func() error {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -357,10 +354,8 @@ func refreshWithNativeCLI(ctx context.Context, home, path string, pin [sha256.Si
 			_ = cmd.Wait()
 		}
 	}()
-	send := func(message any) error {
-		return json.NewEncoder(stdin).Encode(message)
-	}
-	if err := send(map[string]any{"method": "initialize", "id": 1, "params": map[string]any{"clientInfo": map[string]string{"name": "ai_crew", "title": "AI Crew", "version": "0.0.0"}}}); err != nil {
+	encoder := json.NewEncoder(stdin)
+	if err := encoder.Encode(map[string]any{"method": "initialize", "id": 1, "params": map[string]any{"clientInfo": map[string]string{"name": "ai_crew", "title": "AI Crew", "version": "0.0.0"}}}); err != nil {
 		return errors.New("cannot initialize native Codex refresh")
 	}
 	scanner := bufio.NewScanner(stdout)
@@ -382,10 +377,10 @@ func refreshWithNativeCLI(ctx context.Context, home, path string, pin [sha256.Si
 			if len(response.Error) != 0 {
 				return errors.New("native Codex initialization was rejected")
 			}
-			if err := send(map[string]any{"method": "initialized", "params": map[string]any{}}); err != nil {
+			if err := encoder.Encode(map[string]any{"method": "initialized", "params": map[string]any{}}); err != nil {
 				return errors.New("cannot complete native Codex initialization")
 			}
-			if err := send(map[string]any{"method": "account/read", "id": 2, "params": map[string]bool{"refreshToken": true}}); err != nil {
+			if err := encoder.Encode(map[string]any{"method": "account/read", "id": 2, "params": map[string]bool{"refreshToken": true}}); err != nil {
 				return errors.New("cannot request native Codex refresh")
 			}
 		}

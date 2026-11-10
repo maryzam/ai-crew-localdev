@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
 	"github.com/spf13/cobra"
@@ -26,7 +27,7 @@ func NewRoot(registry agents.Registry, service loginService, evidence evidenceSe
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetOut(out)
 	root.SetErr(errOut)
-	root.AddCommand(newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out))
+	root.AddCommand(newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry))
 	return root
 }
 
@@ -47,6 +48,22 @@ func newLoginCommand(registry agents.Registry, service loginService, out io.Writ
 				_, err = fmt.Fprintf(out, "%s refresh binary pinned at %s with SHA-256 %s\n", credential.Agent, credential.RefreshBinary, credential.RefreshBinarySHA256)
 			}
 			return err
+		},
+	}
+}
+
+func newBrokerCommand(registry agents.Registry) *cobra.Command {
+	return &cobra.Command{
+		Use:    "broker",
+		Short:  "Serve the host broker that holds external credentials",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(command *cobra.Command, _ []string) error {
+			daemon, err := broker.New(registry)
+			if err != nil {
+				return err
+			}
+			return daemon.Serve(command.Context())
 		},
 	}
 }
