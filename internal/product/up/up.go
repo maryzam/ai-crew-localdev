@@ -68,6 +68,7 @@ func New(registry agents.Registry, console Console) *Service {
 }
 
 type container struct {
+	ID    string `json:"Id"`
 	State struct {
 		Running bool `json:"Running"`
 	} `json:"State"`
@@ -119,7 +120,7 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	}
 	if !attached {
 		if existing != nil {
-			if err := s.podman(ctx, nil, "rm", "--force", "--time", "10", name); err != nil {
+			if err := s.podman(ctx, nil, "rm", "--force", "--time", "10", existing.ID); err != nil {
 				return fmt.Errorf("remove ended task container %s: %w", name, err)
 			}
 		}

@@ -46,6 +46,9 @@ func Init(dir string, approveContainerfile bool) (Checkout, error) {
 	if err != nil {
 		return Checkout{}, err
 	}
+	if err := refuseHostState(root); err != nil {
+		return Checkout{}, err
+	}
 	checkout := at(root)
 	path, err := checkout.profilePath()
 	if err != nil {
@@ -90,6 +93,9 @@ func Load(dir string) (Checkout, error) {
 		}
 		profile, err := checkout.readProfile(path)
 		if err == nil {
+			if err := refuseHostState(current); err != nil {
+				return Checkout{}, err
+			}
 			checkout.Profile = profile
 			return checkout, checkout.verifyContainerfile()
 		}
@@ -119,6 +125,38 @@ func gitRoot(dir string) (string, error) {
 		}
 		current = parent
 	}
+}
+
+func refuseHostState(root string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home directory: %w", err)
+	}
+	if contains(root, home) {
+		return fmt.Errorf("%s contains your home directory and cannot be mounted as a project", root)
+	}
+	for _, hostState := range []func() (string, error){paths.Config, paths.Data, paths.Runtime} {
+		dir, err := hostState()
+		if err != nil {
+			return err
+		}
+		if contains(root, dir) || contains(dir, root) {
+			return fmt.Errorf("%s overlaps AI Crew host state at %s and cannot be mounted as a project", root, dir)
+		}
+	}
+	return nil
+}
+
+func contains(outer, inner string) bool {
+	relative, err := filepath.Rel(existing(outer), existing(inner))
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func existing(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
 }
 
 func resolve(dir string) (string, error) {
