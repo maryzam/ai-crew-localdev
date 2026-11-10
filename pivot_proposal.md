@@ -97,7 +97,7 @@ The CLIs run each agent loop, and the container is the execution boundary. The b
 
 ## v0
 
-v0 has three parts.
+v0 has four parts.
 
 ### 1. The container environment
 
@@ -189,12 +189,21 @@ An OpenTelemetry Collector fed from the run socket forwards stored telemetry to 
 
 `docs/spikes/native-telemetry.md` records what each pinned CLI emits, which settings can override telemetry, and why the run socket rather than the CLI adds the run context.
 
+### 4. Continuing after a usage limit
+
+A subscription usage limit stops an agent until the provider's reset time. v0 carries one scripted agent command past that stop without a human. It adds no scheduler, queue, or budget.
+
+The model proxy already sees every provider response. When a response is a usage-limit refusal, the broker records the limit and the provider's stated reset time in the run's `run.jsonl`, taking both from the response as received and never estimating a time. When a command started with `ai up -- <agent command>` then exits, `ai up` waits until that reset time and starts the same CLI's native resume of its latest session, in the same container and the same run, and records the wait and the resume as run events. Interactive sessions stay native: the CLI shows its own limit message and the human continues in place.
+
+The wait is bounded and visible. `ai up` resumes one command at most five times and never waits for a reset more than eight days away; past either bound it records the reason and exits with the agent's own exit status. A refusal whose reset time cannot be read is recorded as a limit without a reset, and nothing is resumed. Interrupting `ai up` cancels the wait and is recorded. The container, its run, and the broker socket stay as they are throughout, so the resumed session keeps its history, evidence, and access.
+
 ## Accepted v0 risks
 
 - Project content can leave the container through open egress.
 - While a run is live, a compromised agent can spend subscription quota through the model proxy.
 - A compromised agent can use its read-only GitHub token and AWS read session until they expire.
 - A vendor change to subscription login can stop a CLI until the proxy is updated; pinned versions limit this to upgrades.
+- Usage-limit responses are vendor internals and cannot be triggered on demand. A vendor change can stop unattended resume, which is then recorded as a limit without a reset; recognition is checked against captured real refusals when they occur, not by acceptance.
 - CI triggered by `ai/**` pushes runs agent-written code with whatever authority the project's workflows grant.
 - Telemetry can be lost before it reaches the host; loss the run socket sees is counted, not prevented.
 - Telemetry and wire capture hold everything exchanged with model providers, including command output and any secrets in it. It stays on the owner-only local disk next to the native transcripts, and readers that send it elsewhere filter first.
@@ -230,7 +239,7 @@ v0.5 starts after v0 is accepted and adds only what v0 evidence shows is missing
 - Everything listed for v0.5.
 - Goal or specification workflows.
 - Cross-model or adversarial review orchestration.
-- Scheduling, rate-limit recovery, or unattended continuation.
+- Scheduling, queued work, or unattended continuation beyond resuming one command after a usage-limit reset.
 - Mobile approvals or Telegram integration.
 - Automatic analysis, retrospectives, or automatic skill updates.
 - AWS writes.
@@ -253,7 +262,7 @@ Each starts only when run evidence shows its trigger, and none widens the contai
 2. Short goals: one sentence on the job to be done, constraints, the next testable step, and recorded check-ins instead of a full specification. Trigger: runs abandoned or redirected because the goal was unclear.
 3. One agent as primary and another as reviewer, advisor, or rate-limit fallback, in the same task and evidence. Trigger: measured rate-limit stalls or repeated manual cross-agent review.
 4. Review depth set by risk, stopping after three failed review rounds for an architecture-level review by a stronger model and a short report to the human; another failure stops work for a human decision. Trigger: runs with repeated review rounds.
-5. Recovery from usage limits, cancellable scheduling, and short remote decisions that interrupt only when blocked or critical. Trigger: human wait time dominates run time.
+5. Cancellable scheduling and short remote decisions that interrupt only when blocked or critical, building on v0's resume after a usage-limit reset. Trigger: human wait time dominates run time.
 6. Analysis across runs that finds recurring failures and proposes human-approved changes to skills, rules, and routing. Trigger: the same failure patterns recur across runs.
 
 ## How v0 is built
@@ -305,6 +314,7 @@ v0 is done when it is built and accepted for every supported agent:
 - [hermetic] Each run records its egress mode.
 - [hermetic] Container replacement keeps only the home volumes and declared caches, starts a new run with the same task label, and lets agents start without logging in again and resume earlier sessions.
 - [hermetic] A second task container on the same checkout is refused.
+- [hermetic] When the scripted provider refuses with a usage limit and a reset time, the run records both, and `ai up` resumes each supported agent's latest session after the reset in the same container and run; a limit without a readable reset time is recorded and not resumed.
 - [hermetic] Agents stay native, upgradeable CLIs, not forked or reimplemented.
 
 A proposed feature that does not strengthen these proofs or build directly on their evidence is out of scope.
