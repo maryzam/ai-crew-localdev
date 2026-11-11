@@ -80,7 +80,7 @@ allow_internal_imports "./internal/product/github" "^${module}/internal/product/
 allow_internal_imports "./internal/product/modelproxy" "^${module}/internal/product/securefile$" "the model proxy may depend only on the secure file primitive"
 allow_internal_imports "./internal/product/broker" "^${module}/internal/product/(agents|evidence|gateway|github|login|modelproxy|paths|securefile|telemetry|wirecapture)$" "the broker composes custody, evidence, telemetry, capture, the model proxy, GitHub access, and the write gateway"
 allow_internal_imports "./internal/product/gateway" "^${module}/internal/product/(github|securefile)$" "the write gateway may depend only on the GitHub repository contract and the secure file primitive"
-allow_internal_imports "./internal/product/up" "^${module}/internal/product/(agents|broker|evidence|login|paths|project|securefile|telemetry)$" "ai up composes the project profile, image, broker client, and evidence"
+allow_internal_imports "./internal/product/up" "^${module}/internal/product/(agents|broker|evidence|login|paths|project|securefile|shim|telemetry)$" "ai up composes the project profile, image, container shim, broker client, and evidence"
 allow_internal_imports "./internal/product/project" "^${module}/internal/product/(github|paths|securefile)$" "the project profile is host-side owner-only configuration that names its GitHub repository in the form the GitHub client accepts"
 allow_internal_imports "./internal/product/evidence" "^${module}/internal/product/securefile$" "evidence storage may depend only on the secure file primitive"
 allow_internal_imports "./cmd/ai" "^${module}/internal/product/" "the greenfield ai command must not depend on the frozen implementation"

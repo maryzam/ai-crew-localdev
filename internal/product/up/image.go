@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
+	"github.com/maryzam/ai-crew-localdev/internal/product/shim"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 )
 
@@ -26,7 +27,9 @@ const (
 	ghWrapperPath       = "/usr/local/bin/gh"
 	gitConfigPath       = "/etc/gitconfig"
 	gitConfig           = "[credential \"https://github.com\"]\n\thelper = " + shimPath + " shim git-credential\n" +
-		"[url \"https://github.com/\"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n"
+		"[url \"https://github.com/\"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n" +
+		"[url \"" + shim.RemoteScheme + "://github.com/\"]\n\tpushInsteadOf = https://github.com/\n\tpushInsteadOf = git@github.com:\n\tpushInsteadOf = ssh://git@github.com/\n"
+	remoteHelperPath = "/usr/local/bin/git-remote-" + shim.RemoteScheme
 )
 
 func managedFiles() (map[string]telemetry.ImageFile, error) {
@@ -52,6 +55,7 @@ func managedFiles() (map[string]telemetry.ImageFile, error) {
 	}
 	files[shimPath] = telemetry.ImageFile{Content: binary, Mode: 0o755}
 	files[ghWrapperPath] = telemetry.ImageFile{Content: []byte("#!/bin/sh\nexec " + shimPath + " shim gh \"$@\"\n"), Mode: 0o755}
+	files[remoteHelperPath] = telemetry.ImageFile{Content: []byte("#!/bin/sh\nexec " + shimPath + " shim git-remote \"$@\"\n"), Mode: 0o755}
 	files[gitConfigPath] = telemetry.ImageFile{Content: []byte(gitConfig), Mode: 0o644}
 	return files, nil
 }
