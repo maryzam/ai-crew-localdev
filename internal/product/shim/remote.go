@@ -3,11 +3,14 @@ package shim
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -17,7 +20,7 @@ import (
 const (
 	RemoteScheme = "aicrew"
 	pushBudget   = 10 * time.Minute
-	pushRef      = "refs/ai-crew/push"
+	pushRefs     = "refs/ai-crew/push-"
 	headsPrefix  = "refs/heads/"
 )
 
@@ -39,7 +42,7 @@ func (s Shim) gitRemote(ctx context.Context, args []string) int {
 		command, argument, _ := strings.Cut(lines.Text(), " ")
 		switch {
 		case command == "capabilities":
-			_, _ = io.WriteString(s.Out, "push\n\n")
+			_, _ = io.WriteString(s.Out, "push\noption\n\n")
 		case command == "option":
 			dryRun = dryRun || argument == "dry-run true"
 			if strings.HasPrefix(argument, "dry-run ") {
@@ -104,53 +107,104 @@ func (s Shim) publish(ctx context.Context, remote published, refspec string, dry
 	refuse := func(reason string) string {
 		return "error " + destination + " " + strings.Join(strings.Fields(reason), " ")
 	}
-	supported := "the host publishes only normal pushes to " + headsPrefix + remote.Prefix + "<name>"
 	switch {
 	case strings.HasPrefix(source, "+"):
 		return refuse("force pushes are not supported; published history is append-only, so add a new or revert commit")
 	case source == "":
 		return refuse("deleting a published branch is not supported")
 	case !strings.HasPrefix(destination, headsPrefix+remote.Prefix):
-		return refuse(supported + "; try: git push origin HEAD:" + remote.Prefix + "<name>")
+		return refuse("the host publishes only normal pushes to " + headsPrefix + remote.Prefix + "<name>; try: git push origin HEAD:" + remote.Prefix + "<name>")
 	case dryRun:
 		return "ok " + destination
 	}
-	if _, err := s.git(ctx, "update-ref", pushRef, source+"^{commit}"); err != nil {
-		return refuse(err.Error())
-	}
-	defer func() { _, _ = s.git(context.WithoutCancel(ctx), "update-ref", "-d", pushRef) }()
-	unpublished := []string{pushRef}
-	for _, sha := range remote.Heads {
-		if _, err := s.git(ctx, "cat-file", "-e", sha+"^{commit}"); err == nil {
-			unpublished = append(unpublished, "^"+sha)
-		}
-	}
-	if count, err := s.git(ctx, append([]string{"rev-list", "--count"}, unpublished...)...); err != nil || count == "0" {
-		return refuse("there is nothing new to publish: GitHub already has that commit, so add a commit first")
-	}
-	create := exec.CommandContext(ctx, "git", append([]string{"bundle", "create", "--quiet", "-"}, unpublished...)...)
-	create.Stderr = s.Err
-	stream, err := create.StdoutPipe()
+	intended, err := s.git(ctx, nil, "rev-parse", "--verify", source+"^{commit}")
 	if err != nil {
 		return refuse(err.Error())
 	}
-	if err := create.Start(); err != nil {
+	published, err := s.send(ctx, remote, intended, strings.TrimPrefix(destination, headsPrefix))
+	switch {
+	case err != nil:
 		return refuse(err.Error())
-	}
-	branch := strings.TrimPrefix(destination, headsPrefix)
-	sent := s.call(ctx, http.MethodPost, "/github/push?branch="+url.QueryEscape(branch), stream, pushBudget, nil)
-	_, _ = io.Copy(io.Discard, stream)
-	if err := create.Wait(); err != nil {
-		return refuse("git could not bundle " + branch)
-	}
-	if sent != nil {
-		return refuse(sent.Error())
+	case published != intended:
+		return refuse("the host published " + published + " instead of " + intended + "; fetch and check the branch")
 	}
 	return "ok " + destination
 }
 
-func (s Shim) git(ctx context.Context, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput()
+func (s Shim) send(ctx context.Context, remote published, intended, branch string) (string, error) {
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return "", err
+	}
+	ref := pushRefs + hex.EncodeToString(suffix)
+	if _, err := s.git(ctx, nil, "update-ref", ref, intended); err != nil {
+		return "", err
+	}
+	defer func() { _, _ = s.git(context.WithoutCancel(ctx), nil, "update-ref", "-d", ref) }()
+	selection, err := s.unpublished(ctx, ref, remote.Heads)
+	if err != nil {
+		return "", err
+	}
+	count, err := s.git(ctx, strings.NewReader(selection), "rev-list", "--count", "--stdin")
+	if err != nil {
+		return "", err
+	}
+	if count == "0" {
+		return "", errors.New("GitHub already has that commit, and a new branch needs a commit of its own; commit first")
+	}
+	reader, writer := io.Pipe()
+	create := s.gitCommand(ctx, "bundle", "create", "--quiet", "-", "--stdin")
+	create.Stdin, create.Stdout, create.Stderr = strings.NewReader(selection), writer, s.Err
+	if err := create.Start(); err != nil {
+		return "", err
+	}
+	bundled := make(chan error, 1)
+	go func() {
+		err := create.Wait()
+		_ = writer.CloseWithError(err)
+		bundled <- err
+	}()
+	var decision struct {
+		New string `json:"new"`
+	}
+	sent := s.call(ctx, http.MethodPost, "/github/push?branch="+url.QueryEscape(branch), reader, pushBudget, &decision)
+	_ = reader.Close()
+	if err := <-bundled; err != nil && sent == nil {
+		return "", fmt.Errorf("git could not bundle %s: %w", branch, err)
+	}
+	return decision.New, sent
+}
+
+func (s Shim) unpublished(ctx context.Context, ref string, heads map[string]string) (string, error) {
+	var asked strings.Builder
+	for _, sha := range heads {
+		asked.WriteString(sha + "^{commit}\n")
+	}
+	checked, err := s.git(ctx, strings.NewReader(asked.String()), "cat-file", "--batch-check")
+	if err != nil {
+		return "", err
+	}
+	selection := ref + "\n"
+	for _, line := range strings.Split(checked, "\n") {
+		if fields := strings.Fields(line); len(fields) == 3 && fields[1] == "commit" {
+			selection += "^" + fields[0] + "\n"
+		}
+	}
+	return selection, nil
+}
+
+func (s Shim) gitCommand(ctx context.Context, args ...string) *exec.Cmd {
+	command := exec.CommandContext(ctx, "git", args...)
+	if s.GitDir != "" {
+		command.Env = append(os.Environ(), "GIT_DIR="+s.GitDir)
+	}
+	return command
+}
+
+func (s Shim) git(ctx context.Context, input io.Reader, args ...string) (string, error) {
+	command := s.gitCommand(ctx, args...)
+	command.Stdin = input
+	out, err := command.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(out)))
 	}
