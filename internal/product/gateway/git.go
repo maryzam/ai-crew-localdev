@@ -10,18 +10,44 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
-	DefaultMemoryMiB = 2048
-	gitBudget        = 5 * time.Minute
-	gitOutputLimit   = 64 << 10
-	underMemoryCap   = `ulimit -v "$0" && exec git "$@"`
+	DefaultMemoryMiB  = 2048
+	DefaultCPUSeconds = 120
+	importFileMiB     = 1024
+	importBudget      = 3 * time.Minute
+	networkBudget     = 15 * time.Minute
+	localBudget       = time.Minute
+	reapBudget        = 5 * time.Second
+	gitOutputLimit    = 64 << 10
+	unlimited         = "unlimited"
+	underLimits       = `ulimit -v "$0" && ulimit -t "$1" && ulimit -f "$2" && shift 2 && exec git "$@"`
 )
 
+type limits struct {
+	memoryMiB  int
+	cpuSeconds int
+	fileMiB    int
+	wall       time.Duration
+}
+
+func (l limits) arguments() []string {
+	bounded := func(value, scale int) string {
+		if value <= 0 {
+			return unlimited
+		}
+		return strconv.Itoa(value * scale)
+	}
+	return []string{bounded(l.memoryMiB, 1<<10), bounded(l.cpuSeconds, 1), bounded(l.fileMiB, 2<<10)}
+}
+
 type git struct {
-	memoryMiB int
+	limits    limits
 	transport string
 	token     string
 }
@@ -33,6 +59,8 @@ func (g git) run(ctx context.Context, dir string, args ...string) (string, error
 		"-c", "credential.helper=",
 		"-c", "credential.interactive=never",
 		"-c", "http.followRedirects=false",
+		"-c", "http.lowSpeedLimit=1000",
+		"-c", "http.lowSpeedTime=60",
 		"-c", "protocol.allow=never",
 		"-c", "gc.auto=0",
 		"-c", "pack.threads=1",
@@ -44,16 +72,26 @@ func (g git) run(ctx context.Context, dir string, args ...string) (string, error
 		full = append(full, "-c", "protocol."+g.transport+".allow=always")
 	}
 	full = append(append(full, "-C", dir), args...)
-	bounded, cancel := context.WithTimeout(ctx, gitBudget)
+	bounded, cancel := context.WithTimeout(ctx, g.limits.wall)
 	defer cancel()
-	command := exec.CommandContext(bounded, "/bin/sh", append([]string{"-c", underMemoryCap, strconv.Itoa(g.memoryMiB << 10)}, full...)...)
+	command := exec.CommandContext(bounded, "/bin/sh", append(append([]string{"-c", underLimits}, g.limits.arguments()...), full...)...)
 	command.Env = g.environment()
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGKILL) }
+	command.WaitDelay = reapBudget
 	var output limitedBuffer
 	command.Stdout, command.Stderr = &output, &output
-	err := command.Run()
+	err := command.Start()
+	if err == nil {
+		leader := command.Process.Pid
+		for unix.Waitid(unix.P_PID, leader, nil, unix.WEXITED|unix.WNOWAIT, nil) == unix.EINTR {
+		}
+		_ = syscall.Kill(-leader, syscall.SIGKILL)
+		err = command.Wait()
+	}
 	text := strings.TrimSpace(output.String())
 	if bounded.Err() != nil {
-		return text, fmt.Errorf("git %s exceeded %s", args[0], gitBudget)
+		return text, fmt.Errorf("git %s exceeded its time budget of %s", args[0], g.limits.wall)
 	}
 	if err != nil {
 		return text, fmt.Errorf("git %s: %w: %s", args[0], err, text)

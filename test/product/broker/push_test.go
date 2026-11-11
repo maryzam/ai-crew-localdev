@@ -196,6 +196,43 @@ func TestGatewayRefusesABundleThatNeedsMoreMemoryThanItsBudget(t *testing.T) {
 	}
 }
 
+func TestABundleThatIsCostlyToUnpackIsCutOffWithinItsBudget(t *testing.T) {
+	t.Setenv("AI_CREW_GIT_CPU_SECONDS", "2")
+	p := startPublishing(t)
+	parent := git(t, p.checkout, "rev-parse", "main")
+	tree := git(t, p.checkout, "rev-parse", "main^{tree}")
+	bundle := bundleThatIsCheapToSendAndCostlyToUnpack(parent, tree, "refs/heads/ai/check/costly", 60)
+	if len(bundle) > 1<<20 {
+		t.Fatalf("the bundle is %d bytes, too large to show that the wire size is not the limit", len(bundle))
+	}
+	other := runClient(p.host.register("run-b"))
+	started := time.Now()
+	finished := make(chan struct{})
+	var status int
+	var body string
+	go func() {
+		status, body = p.push("ai/check/costly", bundle)
+		close(finished)
+	}()
+	time.Sleep(time.Second)
+	response, err := other.Get("http://run/github/heads")
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("another run's GitHub access waited behind a costly bundle: %v", err)
+	}
+	_ = response.Body.Close()
+	<-finished
+	if elapsed := time.Since(started); status != http.StatusForbidden || !strings.Contains(body, "processor time") || elapsed > 30*time.Second || p.published("ai/check/costly") != "" {
+		t.Fatalf("a bundle that is costly to unpack was not cut off within its budget: %d after %s: %s", status, elapsed, body)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(processesWorkingUnder(p.host.data)) > 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if left := processesWorkingUnder(p.host.data); len(left) > 0 {
+		t.Fatalf("Git processes outlived the refused push: %v", left)
+	}
+}
+
 func TestAStalledUploadDoesNotBlockOtherRuns(t *testing.T) {
 	p := startPublishing(t)
 	stalled, err := net.Dial("unix", filepath.Join(p.host.runtime, "ai-crew", "runs", "run-a", broker.RunSocketName))
@@ -207,6 +244,14 @@ func TestAStalledUploadDoesNotBlockOtherRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(500 * time.Millisecond)
+	queued := runClient(p.host.attach("run-a"))
+	queued.Timeout = 2 * time.Second
+	if status, _ := post(t, queued, "/github/push?branch=ai/check/feature", "", "application/octet-stream", "second upload"); status != 0 {
+		t.Fatalf("a second push of the same run did not wait for the first: %d", status)
+	}
+	if spooled, _ := filepath.Glob(filepath.Join(p.host.data, "ai-crew", "broker", "git", "bundle-*")); len(spooled) != 1 {
+		t.Fatalf("the run holds %d spooled uploads on the host instead of one", len(spooled))
+	}
 	other := runClient(p.host.register("run-b"))
 	response, err := other.Get("http://run/github/heads")
 	if err != nil {
