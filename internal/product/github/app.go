@@ -184,15 +184,16 @@ func (a *App) token(ctx context.Context, installationID int64, repository string
 	if issued.Token == "" || issued.ExpiresAt.IsZero() {
 		return Token{}, errors.New("GitHub returned an incomplete token")
 	}
+	token := Token{Value: issued.Token, Repository: repository, Permissions: issued.Permissions, ExpiresAt: issued.ExpiresAt}
 	if len(issued.Repositories) != 1 || !strings.EqualFold(issued.Repositories[0].FullName, repository) {
-		return Token{}, fmt.Errorf("GitHub issued a token that is not limited to %s", repository)
+		return Token{}, errors.Join(fmt.Errorf("GitHub issued a token that is not limited to %s", repository), a.Revoke(ctx, token))
 	}
 	for name, level := range issued.Permissions {
 		if permissions[name] == "" || (level != permissions[name] && level != "read") {
-			return Token{}, fmt.Errorf("GitHub issued a token with %s:%s, which was not requested", name, level)
+			return Token{}, errors.Join(fmt.Errorf("GitHub issued a token with %s:%s, which was not requested", name, level), a.Revoke(ctx, token))
 		}
 	}
-	return Token{Value: issued.Token, Repository: repository, Permissions: issued.Permissions, ExpiresAt: issued.ExpiresAt}, nil
+	return token, nil
 }
 
 func (a *App) call(ctx context.Context, method, path string, body any, want int, out any) error {

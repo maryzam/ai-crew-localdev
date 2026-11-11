@@ -8,16 +8,20 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	gitBudget      = 5 * time.Minute
-	gitOutputLimit = 64 << 10
+	DefaultMemoryMiB = 2048
+	gitBudget        = 5 * time.Minute
+	gitOutputLimit   = 64 << 10
+	underMemoryCap   = `ulimit -v "$0" && exec git "$@"`
 )
 
 type git struct {
+	memoryMiB int
 	transport string
 	token     string
 }
@@ -31,6 +35,10 @@ func (g git) run(ctx context.Context, dir string, args ...string) (string, error
 		"-c", "http.followRedirects=false",
 		"-c", "protocol.allow=never",
 		"-c", "gc.auto=0",
+		"-c", "pack.threads=1",
+		"-c", "core.packedGitWindowSize=32m",
+		"-c", "core.packedGitLimit=256m",
+		"-c", "core.deltaBaseCacheLimit=64m",
 	}
 	if g.transport != "" {
 		full = append(full, "-c", "protocol."+g.transport+".allow=always")
@@ -38,7 +46,7 @@ func (g git) run(ctx context.Context, dir string, args ...string) (string, error
 	full = append(append(full, "-C", dir), args...)
 	bounded, cancel := context.WithTimeout(ctx, gitBudget)
 	defer cancel()
-	command := exec.CommandContext(bounded, "git", full...)
+	command := exec.CommandContext(bounded, "/bin/sh", append([]string{"-c", underMemoryCap, strconv.Itoa(g.memoryMiB << 10)}, full...)...)
 	command.Env = g.environment()
 	var output limitedBuffer
 	command.Stdout, command.Stderr = &output, &output
