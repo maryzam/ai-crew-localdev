@@ -36,6 +36,7 @@ Every operational trade-off has a measurable budget, recorded evidence, and a fi
 |---|---|---|
 | Reasoning, coding, planning, subagents, context, review | Own | Never duplicate |
 | Interactive and scripted use | Own | Launch unchanged |
+| Waiting out a usage limit | Claude Code continues by itself; Codex stops | Record the limit and its reset time; rerun a stopped command as a native resume after the reset |
 | Skills and project instructions | Load and run | Keep in sync later |
 | Tool lifecycle | Expose hooks and events | Install thin adapters |
 | Model login | Own the login flow and request format | Keep subscription credentials on the host; the container sees only placeholders |
@@ -97,7 +98,7 @@ The CLIs run each agent loop, and the container is the execution boundary. The b
 
 ## v0
 
-v0 has three parts.
+v0 has four parts.
 
 ### 1. The container environment
 
@@ -178,7 +179,7 @@ runs/<run-id>/
   audit.jsonl   broker decisions and host actions, fsynced before release
   otel.jsonl    OpenTelemetry JSON with the run context, appended before each request is acknowledged
   wire/         exact model requests and responses, with each repeated chunk stored once per recorder; pruned with telemetry
-  run.jsonl     container lifecycle, attach events, image, configuration, egress mode, telemetry and capture counters
+  run.jsonl     container lifecycle, attach events, image, configuration, egress mode, usage limits, waits and resumes, telemetry and capture counters
 ```
 
 Each CLI exports to container loopback, which reaches the host only through the run socket. The host side stamps the `ai.*` context on every request: run ID, task label, agent and pinned version, project, repository, branch, image digest, and egress mode. It writes that context onto each record, replacing any value the container supplied, and appends the record before acknowledging. A process in the container therefore cannot attribute records to another run, every acknowledged record is stored, and every refused or unstorable one is counted. Records are stored as received; mapping to sessions, turns, models, and tools happens when reading, so vendor schema changes never damage stored evidence. Mapping never invents values: a value a CLI did not emit stays absent rather than zero. Read-side filters are tested against stored records, not against the field names a setting claims to cover.
@@ -189,12 +190,24 @@ An OpenTelemetry Collector fed from the run socket forwards stored telemetry to 
 
 `docs/spikes/native-telemetry.md` records what each pinned CLI emits, which settings can override telemetry, and why the run socket rather than the CLI adds the run context.
 
+### 4. Continuing after a usage limit
+
+A subscription usage limit stops an agent until the provider's reset time. v0 carries work past that stop without a human, using each CLI's own resume and adding no scheduler, queue, or budget.
+
+The model proxy already sees every provider response. When a response refuses a request for a usage limit, the broker records the agent and the provider's stated reset time in the run's `run.jsonl`, and records when that agent's next request succeeds. It takes the time from the response as received, never estimates one, and puts no part of the response body in that record; the body is stored only by wire capture, like any other response. Anthropic states the reset in a response header and OpenAI in the refusal's error object; both are vendor internals.
+
+Claude Code can wait for the reset and continue by itself, and that setting is pinned on in managed settings. Codex has no such setting, so `ai up` also covers the case where a limit ends the command. A limit is in force for an agent from its record until that agent's next successful request is recorded. When a command whose program is a supported agent, started with `ai up -- <agent command>`, exits by itself with a failure status while a limit recorded during that command is in force for that agent, `ai up` waits until the reset time, or not at all when it has passed, and runs the same command again with the CLI's native marker for resuming its latest session (`claude --continue`, `codex exec resume --last`), in the same container and the same run. The original arguments are kept, so the resumed session receives the original prompt again. It records the wait and the resume as run events. For Codex the prompt must be the last argument, because the resume marker goes in front of it. A command that a signal ended, or that failed with no limit in force, is not resumed. `ai up` never intervenes in a command that is still running: a CLI that waits by itself, as Claude Code does, is left to its own wait. An interactive Codex session that hits a limit shows its own message and stays open; it continues when the human sends the next message.
+
+The wait is bounded and visible. `ai up` resumes one command at most five times and never waits for a reset more than eight days away; past either bound it records the reason and exits with the agent's own exit status. A limit whose reset time cannot be read is recorded without one, and nothing is resumed. Interrupting `ai up` cancels the wait, is recorded, and exits with the agent's exit status. If the container stops during the wait, the run has ended and `ai up` exits with that error instead of resuming. The container, its run, and the broker socket are otherwise unchanged, so the resumed session keeps its history, evidence, and access.
+
 ## Accepted v0 risks
 
 - Project content can leave the container through open egress.
 - While a run is live, a compromised agent can spend subscription quota through the model proxy.
 - A compromised agent can use its read-only GitHub token and AWS read session until they expire.
 - A vendor change to subscription login can stop a CLI until the proxy is updated; pinned versions limit this to upgrades.
+- Usage-limit responses are vendor internals and cannot be triggered on demand, so the hermetic proofs use a scripted refusal in the form the pinned CLIs handle. A vendor change can stop unattended resume, which then shows as a limit recorded without a reset time; recognition is checked against captured real refusals when they occur.
+- An interactive Codex session does not continue by itself after a reset.
 - CI triggered by `ai/**` pushes runs agent-written code with whatever authority the project's workflows grant.
 - Telemetry can be lost before it reaches the host; loss the run socket sees is counted, not prevented.
 - Telemetry and wire capture hold everything exchanged with model providers, including command output and any secrets in it. It stays on the owner-only local disk next to the native transcripts, and readers that send it elsewhere filter first.
@@ -230,7 +243,7 @@ v0.5 starts after v0 is accepted and adds only what v0 evidence shows is missing
 - Everything listed for v0.5.
 - Goal or specification workflows.
 - Cross-model or adversarial review orchestration.
-- Scheduling, rate-limit recovery, or unattended continuation.
+- Scheduling, queued work, or unattended continuation beyond resuming one command after a usage-limit reset.
 - Mobile approvals or Telegram integration.
 - Automatic analysis, retrospectives, or automatic skill updates.
 - AWS writes.
@@ -253,7 +266,7 @@ Each starts only when run evidence shows its trigger, and none widens the contai
 2. Short goals: one sentence on the job to be done, constraints, the next testable step, and recorded check-ins instead of a full specification. Trigger: runs abandoned or redirected because the goal was unclear.
 3. One agent as primary and another as reviewer, advisor, or rate-limit fallback, in the same task and evidence. Trigger: measured rate-limit stalls or repeated manual cross-agent review.
 4. Review depth set by risk, stopping after three failed review rounds for an architecture-level review by a stronger model and a short report to the human; another failure stops work for a human decision. Trigger: runs with repeated review rounds.
-5. Recovery from usage limits, cancellable scheduling, and short remote decisions that interrupt only when blocked or critical. Trigger: human wait time dominates run time.
+5. Cancellable scheduling and short remote decisions that interrupt only when blocked or critical, building on v0's resume after a usage-limit reset. Trigger: human wait time dominates run time.
 6. Analysis across runs that finds recurring failures and proposes human-approved changes to skills, rules, and routing. Trigger: the same failure patterns recur across runs.
 
 ## How v0 is built
@@ -305,6 +318,9 @@ v0 is done when it is built and accepted for every supported agent:
 - [hermetic] Each run records its egress mode.
 - [hermetic] Container replacement keeps only the home volumes and declared caches, starts a new run with the same task label, and lets agents start without logging in again and resume earlier sessions.
 - [hermetic] A second task container on the same checkout is refused.
+- [hermetic] When the scripted provider refuses an agent's request for a usage limit with a reset a few seconds away, the run records the limit and the reset time without the response body and records the next successful request, and each supported agent's work continues in the same session, container, and run after the reset: by the CLI itself where it waits, and by `ai up` rerunning the command as a native resume where the limit ended it.
+- [hermetic] A limit without a readable reset time is recorded and not resumed, a failure with no limit in force is not resumed, a sixth resume is refused, a reset more than eight days away is not waited for, and an interrupted wait is recorded.
+- [hermetic] Claude Code's own continue-at-limit setting is pinned on against agent and repository overrides.
 - [hermetic] Agents stay native, upgradeable CLIs, not forked or reimplemented.
 
 A proposed feature that does not strengthen these proofs or build directly on their evidence is out of scope.
