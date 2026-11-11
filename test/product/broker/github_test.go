@@ -37,9 +37,11 @@ type fakeGitHub struct {
 	server  *httptest.Server
 	key     *rsa.PrivateKey
 	mu      sync.Mutex
-	minted  []tokenRequest
-	revoked []string
-	widen   bool
+	minted   []tokenRequest
+	revoked  []string
+	widen    bool
+	pulls    map[int]*fakePull
+	comments map[int][]string
 }
 
 func (g *fakeGitHub) revocations() []string {
@@ -88,6 +90,10 @@ func startGitHub(t *testing.T) *fakeGitHub {
 			g.revoked = append(g.revoked, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 			g.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ghs_") {
+			g.serveInstallation(w, r)
 			return
 		}
 		if !g.signedByTheApp(r) {

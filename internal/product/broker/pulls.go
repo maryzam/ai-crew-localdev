@@ -26,14 +26,15 @@ type pullRequest struct {
 }
 
 type pullRecord struct {
-	Action string `json:"action"`
-	Number int    `json:"number,omitempty"`
-	Head   string `json:"head,omitempty"`
-	Base   string `json:"base,omitempty"`
-	Title  string `json:"title,omitempty"`
-	Bytes  int    `json:"body_bytes,omitempty"`
-	URL    string `json:"url,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	Action  string `json:"action"`
+	Outcome string `json:"outcome,omitempty"`
+	Number  int    `json:"number,omitempty"`
+	Head    string `json:"head,omitempty"`
+	Base    string `json:"base,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Bytes   int    `json:"body_bytes,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 type pullWrite func(context.Context, *github.App, github.Token) (int, string, error)
@@ -86,7 +87,7 @@ func (g *githubAccess) servePull(action string) http.HandlerFunc {
 			g.fail(w, "github.pull_failed", record)
 			return
 		}
-		reply(w, map[string]any{"action": action, "number": record.Number, "url": record.URL})
+		reply(w, map[string]any{"outcome": record.Outcome, "number": record.Number, "url": record.URL})
 	}
 }
 
@@ -108,6 +109,7 @@ func (g *githubAccess) planPull(ctx context.Context, app *github.App, read githu
 	case action == pullComment && asked.Body == nil:
 		return nil, gateway.Refusal{Reason: "a comment needs a body"}
 	case action == pullComment:
+		record.Outcome = "commented on"
 		return func(ctx context.Context, app *github.App, write github.Token) (int, string, error) {
 			url, err := app.CommentOnPull(ctx, write, target.Number, *asked.Body)
 			return target.Number, url, err
@@ -116,6 +118,7 @@ func (g *githubAccess) planPull(ctx context.Context, app *github.App, read githu
 		if err := gateway.Editable(target); err != nil {
 			return nil, err
 		}
+		record.Outcome = "updated draft"
 		return func(ctx context.Context, app *github.App, write github.Token) (int, string, error) {
 			updated, err := app.UpdatePull(ctx, write, target.Number, github.PullChange{Title: asked.Title, Body: asked.Body, Base: asked.Base})
 			return target.Number, updated.URL, err
@@ -130,6 +133,7 @@ func (g *githubAccess) planPull(ctx context.Context, app *github.App, read githu
 		}
 		record.Base = base
 	}
+	record.Outcome = "created draft"
 	return func(ctx context.Context, app *github.App, write github.Token) (int, string, error) {
 		created, err := app.CreateDraftPull(ctx, write, asked.Head, base, *asked.Title, text(asked.Body))
 		return created.Number, created.URL, err
