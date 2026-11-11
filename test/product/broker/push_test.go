@@ -2,6 +2,7 @@ package broker_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -166,6 +167,44 @@ func TestGatewayRefusesBundlesThatDoNotBelongToThePublishedRepository(t *testing
 	for _, request := range p.github.requests() {
 		if request.Permissions["contents"] == "write" {
 			t.Fatal("a write credential was minted for a refused push")
+		}
+	}
+}
+
+func TestAppendOnlyHoldsForABranchAmongThousands(t *testing.T) {
+	p := startPublishing(t)
+	base := git(t, p.checkout, "rev-parse", "main")
+	git(t, p.checkout, "switch", "--quiet", "--create", "ai/check/zz-last")
+	published := p.commit("published")
+	git(t, p.checkout, "push", "--quiet", p.remote, "ai/check/zz-last")
+	var branches strings.Builder
+	for serial := range 3000 {
+		fmt.Fprintf(&branches, "create refs/heads/ai/check/earlier-%04d %s\n", serial, base)
+	}
+	seed := exec.Command("git", "-C", p.remote, "update-ref", "--stdin")
+	seed.Stdin = strings.NewReader(branches.String())
+	if out, err := seed.CombinedOutput(); err != nil {
+		t.Fatalf("seed branches: %v\n%s", err, out)
+	}
+	response, err := p.client.Get("http://run/github/heads")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var known struct {
+		Heads map[string]string `json:"heads"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&known); err != nil || len(known.Heads) != 3002 || known.Heads["refs/heads/ai/check/zz-last"] != published {
+		t.Fatalf("the run does not see every published branch: %v, %d branches", err, len(known.Heads))
+	}
+	_ = response.Body.Close()
+	git(t, p.checkout, "commit", "--quiet", "--amend", "--message", "rewritten")
+	before := len(p.github.requests())
+	if status, body := p.push("ai/check/zz-last", p.bundle("ai/check/zz-last", "--not", "main")); status != http.StatusForbidden || !strings.Contains(body, "append-only") || p.published("ai/check/zz-last") != published {
+		t.Fatalf("rewritten history was not refused by the host for a branch among thousands: %d %s", status, body)
+	}
+	for _, request := range p.github.requests()[before:] {
+		if request.Permissions["contents"] == "write" {
+			t.Fatal("a write credential was minted for history the host should have refused")
 		}
 	}
 }

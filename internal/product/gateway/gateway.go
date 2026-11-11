@@ -26,6 +26,7 @@ const (
 	bundlePattern      = "bundle-*"
 	quarantinePattern  = "quarantine-*"
 	interruptedFetches = "mirrors/*/*.git/objects/pack/tmp_*"
+	headsOutputLimit   = 64 << 20
 	minimumGitMajor    = 2
 	minimumGitMinor    = 46
 )
@@ -145,11 +146,9 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 	if decision.New, err = g.unbundle(ctx, quarantine, bundle); err != nil {
 		return decision, err
 	}
-	known, err := g.heads(ctx, quarantine, "refs/remotes/origin/")
-	if err != nil {
+	if decision.Old, err = g.publishedTip(ctx, quarantine, push.Branch); err != nil {
 		return decision, err
 	}
-	decision.Old = known["refs/remotes/origin/"+push.Branch]
 	if decision.Old == decision.New {
 		return decision, nil
 	}
@@ -266,8 +265,19 @@ func (g *Gateway) unbundle(ctx context.Context, quarantine, bundle string) (stri
 	return received, nil
 }
 
+func (g *Gateway) publishedTip(ctx context.Context, quarantine, branch string) (string, error) {
+	local := g.trusted("", "", localBudget)
+	published := "refs/remotes/origin/" + branch
+	if exists, err := local.succeeds(ctx, quarantine, "show-ref", "--verify", "--quiet", published); err != nil || !exists {
+		return "", err
+	}
+	return local.run(ctx, quarantine, "rev-parse", "--verify", published)
+}
+
 func (g *Gateway) heads(ctx context.Context, repository, prefix string) (map[string]string, error) {
-	listed, err := g.trusted("", "", localBudget).run(ctx, repository, "for-each-ref", "--format=%(objectname) %(refname)", prefix)
+	listing := g.trusted("", "", localBudget)
+	listing.outputLimit = headsOutputLimit
+	listed, err := listing.run(ctx, repository, "for-each-ref", "--format=%(objectname) %(refname)", prefix)
 	if err != nil {
 		return nil, err
 	}

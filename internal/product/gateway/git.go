@@ -47,9 +47,10 @@ func (l limits) arguments() []string {
 }
 
 type git struct {
-	limits    limits
-	transport string
-	token     string
+	limits      limits
+	transport   string
+	token       string
+	outputLimit int
 }
 
 func (g git) run(ctx context.Context, dir string, args ...string) (string, error) {
@@ -79,7 +80,7 @@ func (g git) run(ctx context.Context, dir string, args ...string) (string, error
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGKILL) }
 	command.WaitDelay = reapBudget
-	var output limitedBuffer
+	output := limitedBuffer{limit: max(g.outputLimit, gitOutputLimit)}
 	command.Stdout, command.Stderr = &output, &output
 	err := command.Start()
 	if err == nil {
@@ -95,6 +96,9 @@ func (g git) run(ctx context.Context, dir string, args ...string) (string, error
 	}
 	if err != nil {
 		return text, fmt.Errorf("git %s: %w: %s", args[0], err, text)
+	}
+	if output.cut {
+		return "", fmt.Errorf("git %s printed more than %d bytes", args[0], output.limit)
 	}
 	return text, nil
 }
@@ -133,12 +137,14 @@ func (g git) environment() []string {
 
 type limitedBuffer struct {
 	buffer bytes.Buffer
+	limit  int
+	cut    bool
 }
 
 func (b *limitedBuffer) Write(data []byte) (int, error) {
-	if room := gitOutputLimit - b.buffer.Len(); room > 0 {
-		_, _ = b.buffer.Write(data[:min(room, len(data))])
-	}
+	room := max(b.limit-b.buffer.Len(), 0)
+	b.cut = b.cut || len(data) > room
+	_, _ = b.buffer.Write(data[:min(room, len(data))])
 	return len(data), nil
 }
 
