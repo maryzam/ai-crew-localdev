@@ -18,6 +18,7 @@ import (
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
+	"github.com/maryzam/ai-crew-localdev/internal/product/gateway"
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
@@ -62,6 +63,7 @@ type Daemon struct {
 	githubAPI  *url.URL
 	githubMu   sync.Mutex
 	github     *github.App
+	gateway    *gateway.Gateway
 }
 
 func New(registry agents.Registry) (*Daemon, error) {
@@ -105,6 +107,17 @@ func New(registry agents.Registry) (*Daemon, error) {
 		if err := securefile.EnsureOwnerOnlyDir(dir); err != nil {
 			return nil, err
 		}
+	}
+	remote := gateway.DefaultRemote
+	if override := os.Getenv("AI_CREW_GITHUB_REMOTE"); override != "" {
+		remote = override
+	}
+	githubRemote, err := url.Parse(remote)
+	if err != nil {
+		return nil, fmt.Errorf("GitHub remote: %w", err)
+	}
+	if d.gateway, err = gateway.New(filepath.Join(d.stateDir, "git"), githubRemote); err != nil {
+		return nil, err
 	}
 	return d, nil
 }

@@ -135,6 +135,24 @@ func (a *App) ReadToken(ctx context.Context, repository string) (Token, error) {
 	return a.token(ctx, found.ID, repository, permissions)
 }
 
+func (a *App) PushToken(ctx context.Context, repository string) (Token, error) {
+	found, err := a.installation(ctx, repository)
+	if err != nil {
+		return Token{}, err
+	}
+	if found.Permissions["contents"] != "write" {
+		return Token{}, fmt.Errorf("the GitHub App installation on %s does not grant contents write access", repository)
+	}
+	return a.token(ctx, found.ID, repository, map[string]string{"metadata": "read", "contents": "write"})
+}
+
+func (a *App) Revoke(ctx context.Context, token Token) error {
+	if err := a.send(ctx, token.Value, http.MethodDelete, "/installation/token", nil, http.StatusNoContent, nil); err != nil {
+		return fmt.Errorf("revoke the GitHub token for %s: %w", token.Repository, err)
+	}
+	return nil
+}
+
 func (a *App) installation(ctx context.Context, repository string) (installation, error) {
 	var found installation
 	if err := ValidateRepository(repository); err != nil {
@@ -182,6 +200,10 @@ func (a *App) call(ctx context.Context, method, path string, body any, want int,
 	if err != nil {
 		return err
 	}
+	return a.send(ctx, assertion, method, path, body, want, out)
+}
+
+func (a *App) send(ctx context.Context, bearer, method, path string, body any, want int, out any) error {
 	var payload io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -195,7 +217,7 @@ func (a *App) call(ctx context.Context, method, path string, body any, want int,
 		return err
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
-	request.Header.Set("Authorization", "Bearer "+assertion)
+	request.Header.Set("Authorization", "Bearer "+bearer)
 	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	response, err := a.http.Do(request)
 	if err != nil {
@@ -212,6 +234,9 @@ func (a *App) call(ctx context.Context, method, path string, body any, want int,
 		}
 		_ = json.Unmarshal(data, &refusal)
 		return fmt.Errorf("GitHub answered %d %s", response.StatusCode, refusal.Message)
+	}
+	if out == nil {
+		return nil
 	}
 	return json.Unmarshal(data, out)
 }

@@ -8,12 +8,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maryzam/ai-crew-localdev/internal/product/gateway"
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 )
 
 const (
-	githubTokenRoute  = "POST /github/token"
 	githubReuseMargin = 10 * time.Minute
+	hostFailure       = "GitHub access failed on the host; the run's audit records why"
 )
 
 type githubAccess struct {
@@ -28,17 +29,106 @@ type githubRelease struct {
 	Minted bool `json:"minted"`
 }
 
-func (g *githubAccess) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	token, status, err := g.release(r.Context())
+type pushOutcome struct {
+	gateway.Decision
+	Reason string `json:"reason,omitempty"`
+}
+
+func (g *githubAccess) routes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /github/token", g.serveToken)
+	mux.HandleFunc("GET /github/heads", g.serveHeads)
+	mux.HandleFunc("POST /github/push", g.servePush)
+}
+
+func (g *githubAccess) serveToken(w http.ResponseWriter, r *http.Request) {
+	token, status, err := g.obtain(r.Context(), "github.token_released")
 	if err != nil {
 		http.Error(w, "ai broker: "+err.Error(), status)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"token": token.Value, "expires_at": token.ExpiresAt})
+	reply(w, map[string]any{"token": token.Value, "expires_at": token.ExpiresAt})
 }
 
-func (g *githubAccess) release(ctx context.Context) (github.Token, int, error) {
+func (g *githubAccess) serveHeads(w http.ResponseWriter, r *http.Request) {
+	token, status, err := g.obtain(r.Context(), "github.token_held")
+	if err != nil {
+		http.Error(w, "ai broker: "+err.Error(), status)
+		return
+	}
+	heads, err := g.daemon.gateway.Heads(r.Context(), g.spec.Repository, token.Value)
+	if err != nil {
+		g.fail(w, "github.heads_failed", pushOutcome{Reason: err.Error()})
+		return
+	}
+	reply(w, map[string]any{"repository": g.spec.Repository, "prefix": g.spec.Branch, "heads": heads})
+}
+
+func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
+	read, status, err := g.obtain(r.Context(), "github.token_held")
+	if err != nil {
+		http.Error(w, "ai broker: "+err.Error(), status)
+		return
+	}
+	var write github.Token
+	decision, err := g.daemon.gateway.Push(r.Context(), gateway.Push{
+		Repository: g.spec.Repository, Prefix: g.spec.Branch, Branch: r.URL.Query().Get("branch"), Bundle: r.Body, ReadToken: read.Value,
+		Authorize: func(decision gateway.Decision) (string, error) {
+			if err := g.daemon.audit.run(g.spec.Run, "github.push_authorized", decision); err != nil {
+				return "", err
+			}
+			app, err := g.daemon.githubApp()
+			if err != nil {
+				return "", err
+			}
+			write, err = app.PushToken(r.Context(), g.spec.Repository)
+			return write.Value, err
+		},
+	})
+	if write.Value != "" {
+		g.revoke(write)
+	}
+	var refusal gateway.Refusal
+	switch {
+	case errors.As(err, &refusal):
+		if recorded := g.daemon.audit.run(g.spec.Run, "github.push_refused", pushOutcome{Decision: decision, Reason: refusal.Reason}); recorded != nil {
+			http.Error(w, "ai broker: "+recorded.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "ai broker: push refused: "+refusal.Reason, http.StatusForbidden)
+	case err != nil:
+		g.fail(w, "github.push_failed", pushOutcome{Decision: decision, Reason: err.Error()})
+	default:
+		if write.Value != "" {
+			if recorded := g.daemon.audit.run(g.spec.Run, "github.pushed", decision); recorded != nil {
+				http.Error(w, "ai broker: "+recorded.Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
+		reply(w, decision)
+	}
+}
+
+func (g *githubAccess) revoke(token github.Token) {
+	app, err := g.daemon.githubApp()
+	if err == nil {
+		revoking, cancel := context.WithTimeout(context.Background(), requestBudget)
+		defer cancel()
+		err = app.Revoke(revoking, token)
+	}
+	if err != nil {
+		_ = g.daemon.audit.run(g.spec.Run, "github.revoke_failed", map[string]string{"reason": err.Error()})
+	}
+}
+
+func (g *githubAccess) fail(w http.ResponseWriter, event string, outcome pushOutcome) {
+	status := http.StatusBadGateway
+	if err := g.daemon.audit.run(g.spec.Run, event, outcome); err != nil {
+		status = http.StatusServiceUnavailable
+	}
+	http.Error(w, "ai broker: "+hostFailure, status)
+}
+
+func (g *githubAccess) obtain(ctx context.Context, event string) (github.Token, int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	token, minted, status, err := g.current(ctx)
@@ -46,9 +136,12 @@ func (g *githubAccess) release(ctx context.Context) (github.Token, int, error) {
 		if recorded := g.daemon.audit.run(g.spec.Run, "github.refused", map[string]string{"reason": err.Error()}); recorded != nil {
 			return github.Token{}, http.StatusServiceUnavailable, recorded
 		}
+		if status != http.StatusForbidden {
+			err = errors.New(hostFailure)
+		}
 		return github.Token{}, status, err
 	}
-	if err := g.daemon.audit.run(g.spec.Run, "github.token_released", githubRelease{Token: token, Minted: minted}); err != nil {
+	if err := g.daemon.audit.run(g.spec.Run, event, githubRelease{Token: token, Minted: minted}); err != nil {
 		return github.Token{}, http.StatusServiceUnavailable, err
 	}
 	g.held = token
@@ -64,7 +157,7 @@ func (g *githubAccess) current(ctx context.Context) (github.Token, bool, int, er
 	}
 	app, err := g.daemon.githubApp()
 	if errors.Is(err, github.ErrNotConfigured) {
-		return github.Token{}, false, http.StatusForbidden, err
+		return github.Token{}, false, http.StatusForbidden, github.ErrNotConfigured
 	}
 	if err != nil {
 		return github.Token{}, false, http.StatusServiceUnavailable, err
@@ -87,4 +180,9 @@ func (d *Daemon) githubApp() (*github.App, error) {
 		d.github = app
 	}
 	return app, err
+}
+
+func reply(w http.ResponseWriter, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(body)
 }

@@ -1,0 +1,181 @@
+package broker_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
+)
+
+type publishing struct {
+	t        *testing.T
+	host     *host
+	github   *fakeGitHub
+	remote   string
+	checkout string
+	client   *http.Client
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	command := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=agent", "-c", "user.email=agent@example.invalid", "-c", "protocol.file.allow=always"}, args...)...)
+	command.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	out, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func startPublishing(t *testing.T) *publishing {
+	t.Helper()
+	base := t.TempDir()
+	p := &publishing{t: t, remote: filepath.Join(base, "remote", "example", "demo.git"), checkout: filepath.Join(base, "checkout")}
+	if err := os.MkdirAll(filepath.Dir(p.remote), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	git(t, base, "init", "--quiet", "--bare", "--initial-branch=main", p.remote)
+	git(t, base, "init", "--quiet", "--initial-branch=main", p.checkout)
+	p.commit("base")
+	git(t, p.checkout, "remote", "add", "origin", p.remote)
+	git(t, p.checkout, "push", "--quiet", "origin", "main")
+	git(t, p.checkout, "fetch", "--quiet", "origin")
+	t.Setenv("AI_CREW_GITHUB_REMOTE", "file://"+filepath.Join(base, "remote"))
+	p.host, p.github = githubHost(t)
+	p.client = runClient(p.host.register("run-a"))
+	return p
+}
+
+func (p *publishing) commit(message string) string {
+	p.t.Helper()
+	if err := os.WriteFile(filepath.Join(p.checkout, "work.txt"), []byte(message+"\n"), 0o600); err != nil {
+		p.t.Fatal(err)
+	}
+	git(p.t, p.checkout, "add", "work.txt")
+	git(p.t, p.checkout, "commit", "--quiet", "--message", message)
+	return git(p.t, p.checkout, "rev-parse", "HEAD")
+}
+
+func (p *publishing) bundle(spec ...string) string {
+	p.t.Helper()
+	path := filepath.Join(p.t.TempDir(), "push.bundle")
+	git(p.t, p.checkout, append([]string{"bundle", "create", "--quiet", path}, spec...)...)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	return string(data)
+}
+
+func (p *publishing) push(branch, bundle string) (int, string) {
+	p.t.Helper()
+	return post(p.t, p.client, "/github/push?branch="+branch, "", "application/octet-stream", bundle)
+}
+
+func (p *publishing) published(branch string) string {
+	p.t.Helper()
+	out, _ := exec.Command("git", "-C", p.remote, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch).Output()
+	return strings.TrimSpace(string(out))
+}
+
+func (p *publishing) audit() string {
+	p.t.Helper()
+	return eventNames(events(p.t, filepath.Join(p.host.evidence, "runs", "run-a", evidence.AuditFile)))
+}
+
+func TestGatewayPublishesOnlyAppendOnlyHistoryUnderTheRunsPrefix(t *testing.T) {
+	p := startPublishing(t)
+	base := git(t, p.checkout, "rev-parse", "main")
+	response, err := p.client.Get("http://run/github/heads")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var known struct {
+		Repository string            `json:"repository"`
+		Prefix     string            `json:"prefix"`
+		Heads      map[string]string `json:"heads"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&known); err != nil || known.Repository != "example/demo" || known.Prefix != "ai/check/" || known.Heads["refs/heads/main"] != base {
+		t.Fatalf("the run does not see its repository, prefix, and published branches: %v %+v", err, known)
+	}
+	_ = response.Body.Close()
+
+	git(t, p.checkout, "switch", "--quiet", "--create", "ai/check/feature")
+	first := p.commit("first step")
+	if status, body := p.push("ai/check/feature", p.bundle("ai/check/feature", "--not", "origin/main")); status != http.StatusOK || p.published("ai/check/feature") != first {
+		t.Fatalf("a new branch under the prefix was not published: %d %s", status, body)
+	}
+	if names := p.audit(); !strings.Contains(names, "github.push_authorized,github.pushed") {
+		t.Fatalf("the push was not authorized in the audit before it happened: %s", names)
+	}
+	minted := p.github.requests()
+	write := minted[len(minted)-1]
+	if len(write.Repositories) != 1 || write.Repositories[0] != "demo" || write.Permissions["contents"] != "write" || write.Permissions["workflows"] != "" || write.Permissions["pull_requests"] != "" || write.Permissions["administration"] != "" {
+		t.Fatalf("the push credential is wider than contents on the run's repository: %+v", write)
+	}
+	if revoked := p.github.revocations(); len(revoked) != 1 {
+		t.Fatalf("the push credential was not revoked after use: %v", revoked)
+	}
+
+	before := len(p.github.requests())
+	if status, _ := p.push("ai/check/feature", p.bundle("ai/check/feature", "--not", "origin/main")); status != http.StatusOK || len(p.github.requests()) != before {
+		t.Fatalf("pushing published history again was not a no-op without a write credential: %d", status)
+	}
+	second := p.commit("second step")
+	if status, body := p.push("ai/check/feature", p.bundle("ai/check/feature", "--not", first)); status != http.StatusOK || p.published("ai/check/feature") != second {
+		t.Fatalf("an appended commit was not published: %d %s", status, body)
+	}
+
+	git(t, p.checkout, "commit", "--quiet", "--amend", "--message", "rewritten")
+	if status, body := p.push("ai/check/feature", p.bundle("ai/check/feature", "--not", "origin/main")); status != http.StatusForbidden || !strings.Contains(body, "append-only") || p.published("ai/check/feature") != second {
+		t.Fatalf("rewritten history replaced the published branch: %d %s", status, body)
+	}
+	for _, outside := range []string{"main", "ai/other/feature", "ai/check/", "ai/check/../../main"} {
+		if status, _ := p.push(outside, p.bundle("ai/check/feature", "--not", "origin/main")); status != http.StatusForbidden || p.published("main") != base || p.published("ai/other/feature") != "" {
+			t.Fatalf("a push to %q outside the run's prefix was accepted: %d", outside, status)
+		}
+	}
+	if names := p.audit(); strings.Count(names, "github.push_refused") != 5 {
+		t.Fatalf("each refused push was not audited: %s", names)
+	}
+}
+
+func TestGatewayRefusesBundlesThatDoNotBelongToThePublishedRepository(t *testing.T) {
+	p := startPublishing(t)
+	git(t, p.checkout, "switch", "--quiet", "--create", "ai/check/feature")
+	unpublished := p.commit("never published")
+	p.commit("built on it")
+	git(t, p.checkout, "branch", "ai/check/second")
+	for name, bundle := range map[string]string{
+		"a bundle that needs a commit GitHub does not have": p.bundle("ai/check/feature", "--not", unpublished),
+		"a bundle with two branches":                        p.bundle("ai/check/feature", "ai/check/second", "--not", "origin/main"),
+		"a body that is not a bundle":                       "not a bundle",
+	} {
+		if status, body := p.push("ai/check/feature", bundle); status != http.StatusForbidden || p.published("ai/check/feature") != "" {
+			t.Fatalf("%s was published: %d %s", name, status, body)
+		}
+	}
+	for _, request := range p.github.requests() {
+		if request.Permissions["contents"] == "write" {
+			t.Fatal("a write credential was minted for a refused push")
+		}
+	}
+}
+
+func TestPushIsBlockedWhenTheAuditCannotRecordIt(t *testing.T) {
+	p := startPublishing(t)
+	git(t, p.checkout, "switch", "--quiet", "--create", "ai/check/feature")
+	p.commit("first step")
+	bundle := p.bundle("ai/check/feature", "--not", "origin/main")
+	if err := os.Chmod(filepath.Join(p.host.evidence, "runs", "run-a", evidence.AuditFile), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := p.push("ai/check/feature", bundle); status != http.StatusServiceUnavailable || p.published("ai/check/feature") != "" {
+		t.Fatalf("a push happened without a durable audit record: %d", status)
+	}
+}

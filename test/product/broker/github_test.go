@@ -34,11 +34,18 @@ type tokenRequest struct {
 }
 
 type fakeGitHub struct {
-	server *httptest.Server
-	key    *rsa.PrivateKey
-	mu     sync.Mutex
-	minted []tokenRequest
-	widen  bool
+	server  *httptest.Server
+	key     *rsa.PrivateKey
+	mu      sync.Mutex
+	minted  []tokenRequest
+	revoked []string
+	widen   bool
+}
+
+func (g *fakeGitHub) revocations() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.revoked...)
 }
 
 func (g *fakeGitHub) requests() []tokenRequest {
@@ -76,6 +83,13 @@ func startGitHub(t *testing.T) *fakeGitHub {
 	}
 	g := &fakeGitHub{key: key}
 	g.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/installation/token" {
+			g.mu.Lock()
+			g.revoked = append(g.revoked, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+			g.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if !g.signedByTheApp(r) {
 			http.Error(w, `{"message":"bad credentials"}`, http.StatusUnauthorized)
 			return

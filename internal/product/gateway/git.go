@@ -1,0 +1,99 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+const (
+	gitBudget      = 5 * time.Minute
+	gitOutputLimit = 64 << 10
+)
+
+type git struct {
+	transport string
+	token     string
+}
+
+func (g git) run(ctx context.Context, dir string, args ...string) (string, error) {
+	full := []string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "credential.helper=",
+		"-c", "credential.interactive=never",
+		"-c", "http.followRedirects=false",
+		"-c", "protocol.allow=never",
+		"-c", "gc.auto=0",
+	}
+	if g.transport != "" {
+		full = append(full, "-c", "protocol."+g.transport+".allow=always")
+	}
+	full = append(append(full, "-C", dir), args...)
+	bounded, cancel := context.WithTimeout(ctx, gitBudget)
+	defer cancel()
+	command := exec.CommandContext(bounded, "git", full...)
+	command.Env = g.environment()
+	var output limitedBuffer
+	command.Stdout, command.Stderr = &output, &output
+	err := command.Run()
+	text := strings.TrimSpace(output.String())
+	if bounded.Err() != nil {
+		return text, fmt.Errorf("git %s exceeded %s", args[0], gitBudget)
+	}
+	if err != nil {
+		return text, fmt.Errorf("git %s: %w: %s", args[0], err, text)
+	}
+	return text, nil
+}
+
+func (g git) succeeds(ctx context.Context, dir string, args ...string) (bool, error) {
+	_, err := g.run(ctx, dir, args...)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (g git) environment() []string {
+	values := []string{
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=/bin/false",
+		"SSH_ASKPASS=/bin/false",
+		"GIT_SSH_COMMAND=false",
+		"LANG=C",
+		"LC_ALL=C",
+	}
+	for _, name := range []string{"PATH", "TMPDIR", "SSL_CERT_FILE"} {
+		if value := os.Getenv(name); value != "" {
+			values = append(values, name+"="+value)
+		}
+	}
+	if g.token != "" && g.transport == "https" {
+		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + g.token))
+		values = append(values, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic)
+	}
+	return values
+}
+
+type limitedBuffer struct {
+	buffer bytes.Buffer
+}
+
+func (b *limitedBuffer) Write(data []byte) (int, error) {
+	if room := gitOutputLimit - b.buffer.Len(); room > 0 {
+		_, _ = b.buffer.Write(data[:min(room, len(data))])
+	}
+	return len(data), nil
+}
+
+func (b *limitedBuffer) String() string { return b.buffer.String() }
