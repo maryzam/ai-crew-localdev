@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 	"golang.org/x/sys/unix"
@@ -32,6 +33,7 @@ var nameShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 type Profile struct {
 	Project             string   `json:"project"`
+	Repository          string   `json:"repository,omitempty"`
 	Caches              []string `json:"caches,omitempty"`
 	ContainerfileSHA256 string   `json:"containerfile_sha256,omitempty"`
 }
@@ -43,7 +45,16 @@ type Checkout struct {
 	Containerfile []byte
 }
 
-func Init(dir string, approveContainerfile bool) (Checkout, error) {
+type InitOptions struct {
+	ApproveContainerfile bool
+	Repository           string
+}
+
+func (o InitOptions) changesProfile() bool {
+	return o.ApproveContainerfile || o.Repository != ""
+}
+
+func Init(dir string, options InitOptions) (Checkout, error) {
 	root, err := gitRoot(dir)
 	if err != nil {
 		return Checkout{}, err
@@ -58,7 +69,7 @@ func Init(dir string, approveContainerfile bool) (Checkout, error) {
 	}
 	existing, err := checkout.readProfile(path)
 	switch {
-	case err == nil && !approveContainerfile:
+	case err == nil && !options.changesProfile():
 		return Checkout{}, fmt.Errorf("this checkout already has a profile at %s", path)
 	case err == nil:
 		checkout.Profile = existing
@@ -67,7 +78,13 @@ func Init(dir string, approveContainerfile bool) (Checkout, error) {
 	default:
 		return Checkout{}, err
 	}
-	if approveContainerfile {
+	if options.Repository != "" {
+		checkout.Profile.Repository = options.Repository
+	}
+	if err := checkout.Profile.validate(); err != nil {
+		return Checkout{}, err
+	}
+	if options.ApproveContainerfile {
 		if err := writeContainerfile(root); err != nil {
 			return Checkout{}, err
 		}
@@ -248,6 +265,11 @@ func (c *Checkout) verifyContainerfile() error {
 func (p Profile) validate() error {
 	if !nameShape.MatchString(p.Project) {
 		return fmt.Errorf("project %q must be 1 to 40 lowercase letters, digits, or hyphens", p.Project)
+	}
+	if p.Repository != "" {
+		if err := github.ValidateRepository(p.Repository); err != nil {
+			return err
+		}
 	}
 	for _, cache := range p.Caches {
 		if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || strings.Contains(cache, ":") || reserved(cache) {

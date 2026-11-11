@@ -23,7 +23,7 @@ func TestCheckoutThatWouldMountHomeOrHostStateIsRefused(t *testing.T) {
 	}
 
 	ordinary := checkoutAt("code", "demo")
-	if _, err := project.Init(ordinary, false); err != nil {
+	if _, err := project.Init(ordinary, project.InitOptions{}); err != nil {
 		t.Fatalf("an ordinary checkout under home was refused: %v", err)
 	}
 	if _, err := project.Load(ordinary); err != nil {
@@ -35,7 +35,7 @@ func TestCheckoutThatWouldMountHomeOrHostStateIsRefused(t *testing.T) {
 	if err := os.MkdirAll(folderInDotfilesRepo, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := project.Init(folderInDotfilesRepo, false); err == nil {
+	if _, err := project.Init(folderInDotfilesRepo, project.InitOptions{}); err == nil {
 		t.Fatal("a home directory tracked by git was accepted as the project to mount")
 	}
 
@@ -46,7 +46,7 @@ func TestCheckoutThatWouldMountHomeOrHostStateIsRefused(t *testing.T) {
 		{".claude"},
 		{".config", "gh", "extensions"},
 	} {
-		if _, err := project.Init(checkoutAt(hostState...), false); err == nil {
+		if _, err := project.Init(checkoutAt(hostState...), project.InitOptions{}); err == nil {
 			t.Fatalf("a checkout inside host state at %v was accepted", hostState)
 		}
 	}
@@ -66,10 +66,10 @@ func TestCheckoutInsideAnotherCheckoutIsRefused(t *testing.T) {
 		}
 	}
 
-	if _, err := project.Init(worktree, false); err != nil {
+	if _, err := project.Init(worktree, project.InitOptions{}); err != nil {
 		t.Fatalf("a worktree was refused before its enclosing checkout had a profile: %v", err)
 	}
-	if _, err := project.Init(outer, false); err != nil {
+	if _, err := project.Init(outer, project.InitOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := project.Load(worktree); err == nil {

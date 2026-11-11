@@ -13,6 +13,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
 	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
+	"github.com/maryzam/ai-crew-localdev/internal/product/shim"
 	"github.com/maryzam/ai-crew-localdev/internal/product/up"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
@@ -33,7 +34,7 @@ func NewRoot(registry agents.Registry, service loginService, tasks upService, ev
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetOut(out)
 	root.SetErr(errOut)
-	root.AddCommand(newInitCommand(out), newUpCommand(tasks), newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry))
+	root.AddCommand(newInitCommand(out), newUpCommand(tasks), newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry), newShimCommand())
 	return root
 }
 
@@ -59,21 +60,40 @@ func newLoginCommand(registry agents.Registry, service loginService, out io.Writ
 }
 
 func newInitCommand(out io.Writer) *cobra.Command {
-	var containerfile bool
+	var options project.InitOptions
 	command := &cobra.Command{
 		Use:   "init",
-		Short: "Create the AI Crew profile for this checkout",
+		Short: "Create or update the AI Crew profile for this checkout",
 		Args:  cobra.NoArgs,
 		RunE: func(*cobra.Command, []string) error {
-			checkout, err := project.Init(".", containerfile)
+			checkout, err := project.Init(".", options)
 			if err == nil {
 				_, err = fmt.Fprintf(out, "project %s profile saved for %s\n", checkout.Profile.Project, checkout.Root)
+			}
+			if err == nil && checkout.Profile.Repository != "" {
+				_, err = fmt.Fprintf(out, "task containers get read-only GitHub access to %s\n", checkout.Profile.Repository)
 			}
 			return err
 		},
 	}
-	command.Flags().BoolVar(&containerfile, "containerfile", false, "create or approve .ai-crew/Containerfile, layered on the task image")
+	command.Flags().BoolVar(&options.ApproveContainerfile, "containerfile", false, "create or approve .ai-crew/Containerfile, layered on the task image")
+	command.Flags().StringVar(&options.Repository, "repository", "", "GitHub repository as owner/name that task containers may read")
 	return command
+}
+
+func newShimCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:                "shim",
+		Short:              "Serve a wrapped tool inside a task container",
+		Hidden:             true,
+		DisableFlagParsing: true,
+		RunE: func(command *cobra.Command, args []string) error {
+			if code := shim.Default().Run(command.Context(), args); code != 0 {
+				return up.ExitError{Code: code}
+			}
+			return nil
+		},
+	}
 }
 
 func newUpCommand(tasks upService) *cobra.Command {
