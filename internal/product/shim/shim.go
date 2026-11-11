@@ -27,6 +27,7 @@ const (
 type Shim struct {
 	Socket string
 	GH     string
+	GitDir string
 	In     io.Reader
 	Out    io.Writer
 	Err    io.Writer
