@@ -109,6 +109,7 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/otlp/", receiver)
+	mux.Handle(githubTokenRoute, &githubAccess{daemon: d, spec: spec})
 	for agent, handler := range handlers {
 		prefix := modelRoutePrefix + agent
 		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, handler)))

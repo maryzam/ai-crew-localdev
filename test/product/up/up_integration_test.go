@@ -5,7 +5,9 @@ package up_test
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -26,6 +28,7 @@ import (
 const (
 	hostToken   = "sk-ant-oat01-host-only-credential-0123456789abcdef"
 	modelAnswer = "AI_CREW_MODEL_OK"
+	githubToken = "ghs_fake_read_token_for_the_run"
 )
 
 type scriptedModel struct {
@@ -98,7 +101,9 @@ func newOperator(t *testing.T) *operator {
 	o := &operator{t: t, ai: filepath.Join(base, "bin", "ai"), data: filepath.Join(base, "data"), checkout: filepath.Join(base, "demo"), model: newScriptedModel(t)}
 	o.evidence = filepath.Join(o.data, "ai-crew", "evidence")
 	o.config = filepath.Join(base, "config")
-	if out, err := exec.Command("go", "build", "-o", o.ai, "../../../cmd/ai").CombinedOutput(); err != nil {
+	build := exec.Command("go", "build", "-o", o.ai, "../../../cmd/ai")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build ai: %v\n%s", err, out)
 	}
 	podman, err := exec.LookPath("podman")
@@ -128,13 +133,43 @@ func newOperator(t *testing.T) *operator {
 	}
 	o.env = append(os.Environ(), "XDG_DATA_HOME="+o.data, "XDG_CONFIG_HOME="+filepath.Join(base, "config"), "XDG_RUNTIME_DIR="+filepath.Join(base, "rt"),
 		"PATH="+filepath.Join(base, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate)
+		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate, "AI_CREW_GITHUB_API="+o.installGitHubApp())
 	o.publishClaudeLogin()
 	if out, err := exec.Command("git", "init", "-q", o.checkout).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
 	}
 	t.Cleanup(o.cleanup)
 	return o
+}
+
+func (o *operator) installGitHubApp() string {
+	o.t.Helper()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"id":7,"permissions":{"metadata":"read","contents":"write"}}`)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": githubToken, "expires_at": time.Now().Add(time.Hour).UTC(), "permissions": map[string]string{"metadata": "read", "contents": "read"}, "repositories": []map[string]string{{"full_name": "example/demo"}}})
+	}))
+	o.t.Cleanup(server.Close)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	dir := filepath.Join(o.config, "ai-crew")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		o.t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "github-app.pem")
+	settings, _ := json.Marshal(map[string]string{"app_id": "4242", "private_key": keyPath})
+	for path, content := range map[string][]byte{keyPath: pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), filepath.Join(dir, "github-app.json"): settings} {
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			o.t.Fatal(err)
+		}
+	}
+	return server.URL
 }
 
 func (o *operator) run(args ...string) (string, error) {
@@ -240,7 +275,7 @@ func (o *operator) support(entries string) {
 
 func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	o := newOperator(t)
-	if _, err := o.run("init"); err != nil {
+	if _, err := o.run("init", "--repository", "example/demo"); err != nil {
 		t.Fatal(err)
 	}
 	planted := filepath.Join(o.checkout, ".ai-crew", "Containerfile")
@@ -292,6 +327,10 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	inside, err := o.run("up", "--task", "check", "--", "sh", "-c", "env; cat /proc/1/environ; grep -rs . /agent-home /etc/claude-code /etc/codex; echo kept >/agent-home/claude/replacement-marker")
 	if err != nil || strings.Contains(inside, hostToken) || strings.Contains(inside, hostToken[:20]) {
 		t.Fatalf("the agent can see the host credential: %v", err)
+	}
+	credential, err := o.run("up", "--task", "check", "--", "sh", "-c", `printf 'protocol=https\nhost=github.com\n\n' | git credential fill && gh --version >/dev/null`)
+	if err != nil || !strings.Contains(credential, "password="+githubToken) {
+		t.Fatalf("git and gh in the task container did not get the run's GitHub token: %v %q", err, credential)
 	}
 	if _, err := o.run("up", "--task", "other", "--", "true"); err == nil || !strings.Contains(err.Error(), "already runs for this checkout") {
 		t.Fatalf("a second task container on the checkout was not refused: %v", err)

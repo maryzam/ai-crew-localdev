@@ -229,7 +229,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if _, err := rand.Read(suffix); err != nil {
 		return broker.RunSpec{}, err
 	}
-	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported}
+	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Repository: checkout.Profile.Repository, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported}
 	registration, err := client.Create(ctx, spec)
 	if err != nil {
 		return broker.RunSpec{}, err

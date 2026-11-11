@@ -18,6 +18,7 @@ import (
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
+	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
@@ -58,6 +59,9 @@ type Daemon struct {
 	eventLog   atomic.Bool
 	codexMu    sync.Mutex
 	codex      *modelproxy.CodexAuthSource
+	githubAPI  *url.URL
+	githubMu   sync.Mutex
+	github     *github.App
 }
 
 func New(registry agents.Registry) (*Daemon, error) {
@@ -89,6 +93,13 @@ func New(registry agents.Registry) (*Daemon, error) {
 		if d.upstreams[agent], err = url.Parse(origin); err != nil {
 			return nil, fmt.Errorf("%s upstream: %w", agent, err)
 		}
+	}
+	githubAPI := github.DefaultAPI
+	if override := os.Getenv("AI_CREW_GITHUB_API"); override != "" {
+		githubAPI = override
+	}
+	if d.githubAPI, err = url.Parse(githubAPI); err != nil {
+		return nil, fmt.Errorf("GitHub API: %w", err)
 	}
 	for _, dir := range []string{data, d.stateDir, runtimeDir} {
 		if err := securefile.EnsureOwnerOnlyDir(dir); err != nil {

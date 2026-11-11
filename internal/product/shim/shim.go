@@ -1,0 +1,135 @@
+package shim
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
+)
+
+const (
+	RealGH        = "/usr/bin/gh"
+	requestBudget = 60 * time.Second
+	replyLimit    = 64 << 10
+	readOnlyHint  = "the GitHub token in this container is read-only, so a write cannot succeed here"
+)
+
+type Shim struct {
+	Socket string
+	GH     string
+	In     io.Reader
+	Out    io.Writer
+	Err    io.Writer
+}
+
+func Default() Shim {
+	return Shim{Socket: telemetry.ContainerRunSocket, GH: RealGH, In: os.Stdin, Out: os.Stdout, Err: os.Stderr}
+}
+
+func (s Shim) Run(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		return s.fail(errors.New("shim needs a command"))
+	}
+	switch args[0] {
+	case "git-credential":
+		return s.gitCredential(ctx, args[1:])
+	case "gh":
+		return s.gh(ctx, args[1:])
+	}
+	return s.fail(fmt.Errorf("unknown shim command %q", args[0]))
+}
+
+func (s Shim) fail(err error) int {
+	_, _ = fmt.Fprintf(s.Err, "ai: %v\n", err)
+	return 1
+}
+
+func (s Shim) gitCredential(ctx context.Context, args []string) int {
+	if len(args) != 1 || args[0] != "get" {
+		return 0
+	}
+	asked := map[string]string{}
+	lines := bufio.NewScanner(io.LimitReader(s.In, replyLimit))
+	for lines.Scan() {
+		if key, value, ok := strings.Cut(lines.Text(), "="); ok {
+			asked[key] = value
+		}
+	}
+	if asked["protocol"] != "https" || asked["host"] != "github.com" {
+		return 0
+	}
+	token, err := s.githubToken(ctx)
+	if err != nil {
+		return s.fail(err)
+	}
+	_, _ = fmt.Fprintf(s.Out, "username=x-access-token\npassword=%s\n", token)
+	return 0
+}
+
+func (s Shim) gh(ctx context.Context, args []string) int {
+	token, err := s.githubToken(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(s.Err, "ai: gh did not run: %v\n", err)
+		return 1
+	}
+	command := exec.CommandContext(ctx, s.GH, args...)
+	command.Stdin, command.Stdout, command.Stderr = s.In, s.Out, s.Err
+	command.Env = append(os.Environ(), "GH_TOKEN="+token, "GH_PROMPT_DISABLED=1")
+	err = command.Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &exit):
+		_, _ = fmt.Fprintf(s.Err, "ai: gh exited with status %d; %s\n", exit.ExitCode(), readOnlyHint)
+		return exit.ExitCode()
+	}
+	_, _ = fmt.Fprintf(s.Err, "ai: gh did not run: %v\n", err)
+	return 1
+}
+
+func (s Shim) githubToken(ctx context.Context) (string, error) {
+	var reply struct {
+		Token string `json:"token"`
+	}
+	if err := s.post(ctx, "/github/token", &reply); err != nil {
+		return "", err
+	}
+	if reply.Token == "" {
+		return "", errors.New("the broker returned no GitHub token")
+	}
+	return reply.Token, nil
+}
+
+func (s Shim) post(ctx context.Context, path string, out any) error {
+	client := &http.Client{Timeout: requestBudget, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", s.Socket)
+	}}}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://run"+path, nil)
+	if err != nil {
+		return err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return fmt.Errorf("the host broker is unreachable: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(response.Body, replyLimit))
+	if err != nil {
+		return err
+	}
+	if response.StatusCode != http.StatusOK {
+		return errors.New(strings.TrimSpace(string(body)))
+	}
+	return json.Unmarshal(body, out)
+}

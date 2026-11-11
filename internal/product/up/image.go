@@ -3,6 +3,7 @@ package up
 import (
 	"bytes"
 	"context"
+	"debug/elf"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,11 @@ const (
 	CodexPlaceholderEnv = "AI_CREW_CODEX_PLACEHOLDER"
 	modelBase           = telemetry.ContainerEndpoint + "/model/"
 	baseImage           = "localhost/ai-crew-task-base"
+	shimPath            = "/usr/local/bin/ai"
+	ghWrapperPath       = "/usr/local/bin/gh"
+	gitConfigPath       = "/etc/gitconfig"
+	gitConfig           = "[credential \"https://github.com\"]\n\thelper = " + shimPath + " shim git-credential\n" +
+		"[url \"https://github.com/\"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n"
 )
 
 func managedFiles() (map[string]telemetry.ImageFile, error) {
@@ -40,7 +46,32 @@ func managedFiles() (map[string]telemetry.ImageFile, error) {
 	codex := "model_provider = \"ai_crew\"\ncheck_for_update_on_startup = false\n\n" + string(telemetry.CodexManagedConfig()) +
 		"\n[model_providers.ai_crew]\nname = \"AI Crew model proxy\"\nbase_url = \"" + modelBase + "codex/backend-api/codex\"\nwire_api = \"responses\"\nenv_key = \"" + CodexPlaceholderEnv + "\"\nrequires_openai_auth = false\n"
 	files[telemetry.CodexManagedConfigPath] = telemetry.ImageFile{Content: []byte(codex), Mode: 0o644}
+	binary, err := staticExecutable()
+	if err != nil {
+		return nil, err
+	}
+	files[shimPath] = telemetry.ImageFile{Content: binary, Mode: 0o755}
+	files[ghWrapperPath] = telemetry.ImageFile{Content: []byte("#!/bin/sh\nexec " + shimPath + " shim gh \"$@\"\n"), Mode: 0o755}
+	files[gitConfigPath] = telemetry.ImageFile{Content: []byte(gitConfig), Mode: 0o644}
 	return files, nil
+}
+
+func staticExecutable() ([]byte, error) {
+	path, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	binary, err := elf.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s for the task image: %w", path, err)
+	}
+	defer func() { _ = binary.Close() }()
+	for _, program := range binary.Progs {
+		if program.Type == elf.PT_INTERP {
+			return nil, fmt.Errorf("%s is dynamically linked and cannot run inside the task image; build ai with CGO_ENABLED=0", path)
+		}
+	}
+	return os.ReadFile(path)
 }
 
 func (s *Service) taskImage(ctx context.Context, checkout project.Checkout) (string, error) {
