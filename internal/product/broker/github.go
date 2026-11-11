@@ -14,7 +14,10 @@ import (
 
 const (
 	githubReuseMargin = 10 * time.Minute
+	uploadBudget      = 2 * time.Minute
+	publishBudget     = 15 * time.Minute
 	hostFailure       = "GitHub access failed on the host; the run's audit records why"
+	auditFailure      = "the host could not record this in the run's audit, so nothing was released or published"
 )
 
 type githubAccess struct {
@@ -69,8 +72,11 @@ func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ai broker: "+err.Error(), status)
 		return
 	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(uploadBudget))
+	publishing, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), publishBudget)
+	defer cancel()
 	var write github.Token
-	decision, err := g.daemon.gateway.Push(r.Context(), gateway.Push{
+	decision, err := g.daemon.gateway.Push(publishing, gateway.Push{
 		Repository: g.spec.Repository, Prefix: g.spec.Branch, Branch: r.URL.Query().Get("branch"), Bundle: r.Body, ReadToken: read.Value,
 		Authorize: func(decision gateway.Decision) (string, error) {
 			if err := g.daemon.audit.run(g.spec.Run, "github.push_authorized", decision); err != nil {
@@ -80,7 +86,7 @@ func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return "", err
 			}
-			write, err = app.PushToken(r.Context(), g.spec.Repository)
+			write, err = app.PushToken(publishing, g.spec.Repository)
 			return write.Value, err
 		},
 	})
@@ -91,7 +97,7 @@ func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.As(err, &refusal):
 		if recorded := g.daemon.audit.run(g.spec.Run, "github.push_refused", pushOutcome{Decision: decision, Reason: refusal.Reason}); recorded != nil {
-			http.Error(w, "ai broker: "+recorded.Error(), http.StatusServiceUnavailable)
+			http.Error(w, "ai broker: "+auditFailure, http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, "ai broker: push refused: "+refusal.Reason, http.StatusForbidden)
@@ -100,7 +106,7 @@ func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
 	default:
 		if write.Value != "" {
 			if recorded := g.daemon.audit.run(g.spec.Run, "github.pushed", decision); recorded != nil {
-				http.Error(w, "ai broker: "+recorded.Error(), http.StatusServiceUnavailable)
+				http.Error(w, "ai broker: the branch was published, but the host could not record it in the run's audit", http.StatusServiceUnavailable)
 				return
 			}
 		}
@@ -134,7 +140,7 @@ func (g *githubAccess) obtain(ctx context.Context, event string) (github.Token, 
 	token, minted, status, err := g.current(ctx)
 	if err != nil {
 		if recorded := g.daemon.audit.run(g.spec.Run, "github.refused", map[string]string{"reason": err.Error()}); recorded != nil {
-			return github.Token{}, http.StatusServiceUnavailable, recorded
+			return github.Token{}, http.StatusServiceUnavailable, errors.New(auditFailure)
 		}
 		if status != http.StatusForbidden {
 			err = errors.New(hostFailure)
@@ -142,7 +148,7 @@ func (g *githubAccess) obtain(ctx context.Context, event string) (github.Token, 
 		return github.Token{}, status, err
 	}
 	if err := g.daemon.audit.run(g.spec.Run, event, githubRelease{Token: token, Minted: minted}); err != nil {
-		return github.Token{}, http.StatusServiceUnavailable, err
+		return github.Token{}, http.StatusServiceUnavailable, errors.New(auditFailure)
 	}
 	g.held = token
 	return token, 0, nil

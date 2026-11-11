@@ -2,13 +2,16 @@ package broker_test
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 )
 
@@ -164,6 +167,54 @@ func TestGatewayRefusesBundlesThatDoNotBelongToThePublishedRepository(t *testing
 		if request.Permissions["contents"] == "write" {
 			t.Fatal("a write credential was minted for a refused push")
 		}
+	}
+}
+
+func TestGatewayRefusesABundleThatNeedsMoreMemoryThanItsBudget(t *testing.T) {
+	t.Setenv("AI_CREW_GIT_MEMORY_MIB", "300")
+	p := startPublishing(t)
+	git(t, p.checkout, "switch", "--quiet", "--create", "ai/check/feature")
+	small := p.commit("fits the budget")
+	if status, body := p.push("ai/check/feature", p.bundle("ai/check/feature", "--not", "origin/main")); status != http.StatusOK || p.published("ai/check/feature") != small {
+		t.Fatalf("an ordinary push failed under the memory budget: %d %s", status, body)
+	}
+	inflating := filepath.Join(p.checkout, "inflating.bin")
+	if err := os.WriteFile(inflating, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(inflating, 400<<20); err != nil {
+		t.Fatal(err)
+	}
+	git(t, p.checkout, "add", "inflating.bin")
+	git(t, p.checkout, "commit", "--quiet", "--message", "small on the wire, large in memory")
+	bundle := p.bundle("ai/check/feature", "--not", small)
+	if len(bundle) > 8<<20 {
+		t.Fatalf("the bundle is %d bytes, too large to show that the wire size is not the limit", len(bundle))
+	}
+	if status, body := p.push("ai/check/feature", bundle); status != http.StatusForbidden || !strings.Contains(body, "memory") || p.published("ai/check/feature") != small {
+		t.Fatalf("a bundle that unpacks beyond the memory budget was not refused: %d %s", status, body)
+	}
+}
+
+func TestAStalledUploadDoesNotBlockOtherRuns(t *testing.T) {
+	p := startPublishing(t)
+	stalled, err := net.Dial("unix", filepath.Join(p.host.runtime, "ai-crew", "runs", "run-a", broker.RunSocketName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stalled.Close() }()
+	if _, err := stalled.Write([]byte("POST /github/push?branch=ai/check/feature HTTP/1.1\r\nHost: run\r\nContent-Length: 4096\r\n\r\npartial")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	other := runClient(p.host.register("run-b"))
+	response, err := other.Get("http://run/github/heads")
+	if err != nil {
+		t.Fatalf("another run's GitHub access hung behind a stalled upload: %v", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("another run's GitHub access failed behind a stalled upload: %d", response.StatusCode)
 	}
 }
 

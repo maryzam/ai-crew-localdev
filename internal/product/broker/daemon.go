@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -116,7 +117,8 @@ func New(registry agents.Registry) (*Daemon, error) {
 	if err != nil {
 		return nil, fmt.Errorf("GitHub remote: %w", err)
 	}
-	if d.gateway, err = gateway.New(filepath.Join(d.stateDir, "git"), githubRemote); err != nil {
+	memoryMiB, _ := strconv.Atoi(os.Getenv("AI_CREW_GIT_MEMORY_MIB"))
+	if d.gateway, err = gateway.New(context.Background(), gateway.Options{Dir: filepath.Join(d.stateDir, "git"), Remote: githubRemote, MemoryMiB: memoryMiB}); err != nil {
 		return nil, err
 	}
 	return d, nil
