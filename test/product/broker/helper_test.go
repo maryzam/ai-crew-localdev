@@ -3,6 +3,8 @@ package broker_test
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +20,25 @@ func (p *publishing) helper(remote, conversation string) (int, string) {
 	socket := filepath.Join(p.host.runtime, "ai-crew", "runs", "run-a", broker.RunSocketName)
 	code := shim.Shim{Socket: socket, GitDir: filepath.Join(p.checkout, ".git"), In: strings.NewReader(conversation), Out: &out, Err: &errOut}.Run(context.Background(), []string{"git-remote", "origin", remote})
 	return code, out.String() + errOut.String()
+}
+
+func TestPushHelperPublishesInARepositoryWithThousandsOfBranches(t *testing.T) {
+	p := startPublishing(t)
+	base := git(t, p.checkout, "rev-parse", "main")
+	var branches strings.Builder
+	for serial := range 3000 {
+		fmt.Fprintf(&branches, "create refs/heads/ai/check/earlier-%04d %s\ncreate refs/heads/archive/branch-%04d %s\n", serial, base, serial, base)
+	}
+	seed := exec.Command("git", "-C", p.remote, "update-ref", "--stdin")
+	seed.Stdin = strings.NewReader(branches.String())
+	if out, err := seed.CombinedOutput(); err != nil {
+		t.Fatalf("seed branches: %v\n%s", err, out)
+	}
+	git(t, p.checkout, "switch", "--quiet", "--create", "local-work", "main")
+	commit := p.commit("work among many branches")
+	if _, said := p.helper("aicrew://github.com/example/demo.git", "capabilities\nlist for-push\npush refs/heads/local-work:refs/heads/ai/check/work\n\n"); !strings.Contains(said, "ok refs/heads/ai/check/work") || strings.Count(said, "refs/heads/ai/check/earlier-") != 3000 || p.published("ai/check/work") != commit {
+		t.Fatalf("a push failed in a repository with thousands of branches: remote has %q, helper said %d bytes ending %q", p.published("ai/check/work"), len(said), said[max(0, len(said)-300):])
+	}
 }
 
 func TestPushHelperPublishesEachConcurrentPushAsItsOwnCommit(t *testing.T) {
