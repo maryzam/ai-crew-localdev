@@ -150,7 +150,7 @@ func (s Shim) send(ctx context.Context, remote published, intended, branch strin
 		return "", err
 	}
 	if count == "0" {
-		return "", errors.New("GitHub already has that commit, and a new branch needs a commit of its own; commit first")
+		return "", errors.New("GitHub already has that commit on another branch, and the host publishes only new commits; commit first")
 	}
 	reader, writer := io.Pipe()
 	create := s.gitCommand(ctx, "bundle", "create", "--quiet", "-", "--stdin")

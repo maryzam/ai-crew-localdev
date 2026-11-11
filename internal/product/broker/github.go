@@ -21,10 +21,11 @@ const (
 )
 
 type githubAccess struct {
-	daemon *Daemon
-	spec   RunSpec
-	mu     sync.Mutex
-	held   github.Token
+	daemon  *Daemon
+	spec    RunSpec
+	mu      sync.Mutex
+	held    github.Token
+	pushing chan struct{}
 }
 
 type githubRelease struct {
@@ -70,6 +71,12 @@ func (g *githubAccess) serveHeads(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
+	select {
+	case g.pushing <- struct{}{}:
+		defer func() { <-g.pushing }()
+	case <-r.Context().Done():
+		return
+	}
 	read, status, err := g.obtain(r.Context(), "github.token_held")
 	if err != nil {
 		http.Error(w, "ai broker: "+err.Error(), status)

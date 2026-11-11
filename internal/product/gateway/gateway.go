@@ -11,21 +11,24 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 )
 
 const (
-	BundleLimit     = 100 << 20
-	DefaultRemote   = "https://github.com"
-	incomingRef     = "refs/heads/incoming"
-	mirrorHeads     = "+refs/heads/*:refs/heads/*"
-	knownHeads      = "+refs/heads/*:refs/remotes/origin/*"
-	bundlePattern   = "bundle-*"
-	quarantineGlob  = "quarantine-*"
-	minimumGitMajor = 2
-	minimumGitMinor = 46
+	BundleLimit        = 100 << 20
+	DefaultRemote      = "https://github.com"
+	incomingRef        = "refs/heads/incoming"
+	mirrorHeads        = "+refs/heads/*:refs/heads/*"
+	knownHeads         = "+refs/heads/*:refs/remotes/origin/*"
+	bundlePattern      = "bundle-*"
+	quarantinePattern  = "quarantine-*"
+	interruptedFetches = "mirrors/*/*.git/objects/pack/tmp_*"
+	headsOutputLimit   = 64 << 20
+	minimumGitMajor    = 2
+	minimumGitMinor    = 46
 )
 
 var refShape = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
@@ -37,16 +40,18 @@ func (r Refusal) Error() string { return r.Reason }
 func refuse(format string, args ...any) error { return Refusal{Reason: fmt.Sprintf(format, args...)} }
 
 type Options struct {
-	Dir       string
-	Remote    *url.URL
-	MemoryMiB int
+	Dir        string
+	Remote     *url.URL
+	MemoryMiB  int
+	CPUSeconds int
 }
 
 type Gateway struct {
-	dir       string
-	remote    *url.URL
-	memoryMiB int
-	mu        sync.Mutex
+	dir     string
+	remote  *url.URL
+	budget  limits
+	mu      sync.Mutex
+	mirrors map[string]*sync.Mutex
 }
 
 type Push struct {
@@ -72,11 +77,14 @@ func New(ctx context.Context, options Options) (*Gateway, error) {
 	if options.MemoryMiB <= 0 {
 		options.MemoryMiB = DefaultMemoryMiB
 	}
-	g := &Gateway{dir: options.Dir, remote: options.Remote, memoryMiB: options.MemoryMiB}
+	if options.CPUSeconds <= 0 {
+		options.CPUSeconds = DefaultCPUSeconds
+	}
+	g := &Gateway{dir: options.Dir, remote: options.Remote, budget: limits{memoryMiB: options.MemoryMiB, cpuSeconds: options.CPUSeconds}, mirrors: map[string]*sync.Mutex{}}
 	if err := securefile.EnsureOwnerOnlyDir(g.dir); err != nil {
 		return nil, err
 	}
-	for _, pattern := range []string{bundlePattern, quarantineGlob} {
+	for _, pattern := range []string{bundlePattern, quarantinePattern, interruptedFetches} {
 		leftovers, _ := filepath.Glob(filepath.Join(g.dir, pattern))
 		for _, leftover := range leftovers {
 			if err := os.RemoveAll(leftover); err != nil {
@@ -88,7 +96,7 @@ func New(ctx context.Context, options Options) (*Gateway, error) {
 }
 
 func (g *Gateway) requireGit(ctx context.Context) error {
-	reported, err := g.git("", "").run(ctx, g.dir, "version")
+	reported, err := g.trusted("", "", localBudget).run(ctx, g.dir, "version")
 	var major, minor int
 	if _, scanned := fmt.Sscanf(reported, "git version %d.%d", &major, &minor); err != nil || scanned != nil {
 		return errors.Join(errors.New("the write gateway needs git on the host"), err, scanned)
@@ -99,18 +107,21 @@ func (g *Gateway) requireGit(ctx context.Context) error {
 	return nil
 }
 
-func (g *Gateway) git(transport, token string) git {
-	return git{memoryMiB: g.memoryMiB, transport: transport, token: token}
+func (g *Gateway) trusted(transport, token string, wall time.Duration) git {
+	return git{limits: limits{memoryMiB: g.budget.memoryMiB, wall: wall}, transport: transport, token: token}
+}
+
+func (g *Gateway) untrusted() git {
+	return git{limits: limits{memoryMiB: g.budget.memoryMiB, cpuSeconds: g.budget.cpuSeconds, fileMiB: importFileMiB, wall: importBudget}, transport: "file"}
 }
 
 func (g *Gateway) Heads(ctx context.Context, repository, readToken string) (map[string]string, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	mirror, err := g.refresh(ctx, repository, readToken)
-	if err != nil {
-		return nil, err
-	}
-	return g.heads(ctx, mirror, "refs/heads/")
+	var found map[string]string
+	err := g.withFreshMirror(ctx, repository, readToken, func(mirror string) (err error) {
+		found, err = g.heads(ctx, mirror, "refs/heads/")
+		return err
+	})
+	return found, err
 }
 
 func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
@@ -123,36 +134,28 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 		return decision, err
 	}
 	defer func() { _ = os.Remove(bundle) }()
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	mirror, err := g.refresh(ctx, push.Repository, push.ReadToken)
-	if err != nil {
-		return decision, err
-	}
-	quarantine, err := g.quarantine(ctx, mirror)
+	quarantine, err := g.quarantine(ctx, push.Repository, push.ReadToken)
 	if err != nil {
 		return decision, err
 	}
 	defer func() { _ = os.RemoveAll(quarantine) }()
-	local := g.git("file", "")
-	if valid, err := local.succeeds(ctx, quarantine, "check-ref-format", "refs/heads/"+push.Branch); err != nil || !valid {
+	inspect := g.untrusted()
+	if valid, err := inspect.succeeds(ctx, quarantine, "check-ref-format", "refs/heads/"+push.Branch); err != nil || !valid {
 		return decision, errors.Join(refuse("branch %q is not a valid branch name", push.Branch), err)
 	}
 	if decision.New, err = g.unbundle(ctx, quarantine, bundle); err != nil {
 		return decision, err
 	}
-	known, err := g.heads(ctx, quarantine, "refs/remotes/origin/")
-	if err != nil {
+	if decision.Old, err = g.publishedTip(ctx, quarantine, push.Branch); err != nil {
 		return decision, err
 	}
-	decision.Old = known["refs/remotes/origin/"+push.Branch]
 	if decision.Old == decision.New {
 		return decision, nil
 	}
 	if decision.Old != "" {
-		descends, err := local.succeeds(ctx, quarantine, "merge-base", "--is-ancestor", decision.Old, decision.New)
+		descends, err := inspect.succeeds(ctx, quarantine, "merge-base", "--is-ancestor", decision.Old, decision.New)
 		if err != nil {
-			return decision, err
+			return decision, refuse("the host could not relate the new commit to the published branch within its budget")
 		}
 		if !descends {
 			return decision, refuse("%s does not descend from the published branch %s; published history is append-only, so add a new or revert commit", decision.New, push.Branch)
@@ -163,28 +166,38 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 		return decision, err
 	}
 	target := g.remote.JoinPath(push.Repository + ".git").String()
-	_, err = g.git(g.remote.Scheme, writeToken).run(ctx, quarantine, "push", "--no-verify", "--atomic", target, decision.New+":refs/heads/"+push.Branch)
+	publish := git{limits: limits{memoryMiB: g.budget.memoryMiB, cpuSeconds: g.budget.cpuSeconds, wall: networkBudget}, transport: g.remote.Scheme, token: writeToken}
+	_, err = publish.run(ctx, quarantine, "push", "--no-verify", "--atomic", target, decision.New+":refs/heads/"+push.Branch)
 	return decision, err
 }
 
-func (g *Gateway) refresh(ctx context.Context, repository, readToken string) (string, error) {
+func (g *Gateway) withFreshMirror(ctx context.Context, repository, readToken string, use func(mirror string) error) error {
 	if err := github.ValidateRepository(repository); err != nil {
-		return "", err
+		return err
 	}
+	g.mu.Lock()
+	lock, ok := g.mirrors[repository]
+	if !ok {
+		lock = &sync.Mutex{}
+		g.mirrors[repository] = lock
+	}
+	g.mu.Unlock()
+	lock.Lock()
+	defer lock.Unlock()
 	mirror := filepath.Join(g.dir, "mirrors", repository+".git")
 	if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(filepath.Dir(mirror), 0o700); err != nil {
-			return "", err
+			return err
 		}
-		if _, err := g.git("", "").run(ctx, g.dir, "init", "--quiet", "--bare", mirror); err != nil {
-			return "", err
+		if _, err := g.trusted("", "", localBudget).run(ctx, g.dir, "init", "--quiet", "--bare", mirror); err != nil {
+			return err
 		}
 	}
 	source := g.remote.JoinPath(repository + ".git").String()
-	if _, err := g.git(g.remote.Scheme, readToken).run(ctx, mirror, "fetch", "--quiet", "--prune", "--no-tags", source, mirrorHeads); err != nil {
-		return "", fmt.Errorf("refresh the host mirror of %s: %w", repository, err)
+	if _, err := g.trusted(g.remote.Scheme, readToken, networkBudget).run(ctx, mirror, "fetch", "--quiet", "--prune", "--no-tags", source, mirrorHeads); err != nil {
+		return fmt.Errorf("refresh the host mirror of %s: %w", repository, err)
 	}
-	return mirror, nil
+	return use(mirror)
 }
 
 func (g *Gateway) receive(body io.Reader) (string, error) {
@@ -206,18 +219,21 @@ func (g *Gateway) receive(body io.Reader) (string, error) {
 	return file.Name(), nil
 }
 
-func (g *Gateway) quarantine(ctx context.Context, mirror string) (string, error) {
-	dir, err := os.MkdirTemp(g.dir, quarantineGlob)
+func (g *Gateway) quarantine(ctx context.Context, repository, readToken string) (string, error) {
+	dir, err := os.MkdirTemp(g.dir, quarantinePattern)
 	if err != nil {
 		return "", err
 	}
-	local := g.git("file", "")
+	local := g.trusted("file", "", localBudget)
 	_, err = local.run(ctx, g.dir, "init", "--quiet", "--bare", dir)
 	if err == nil {
-		err = os.WriteFile(filepath.Join(dir, "objects", "info", "alternates"), []byte(filepath.Join(mirror, "objects")+"\n"), 0o600)
-	}
-	if err == nil {
-		_, err = local.run(ctx, dir, "fetch", "--quiet", "--no-tags", mirror, knownHeads)
+		err = g.withFreshMirror(ctx, repository, readToken, func(mirror string) error {
+			if err := os.WriteFile(filepath.Join(dir, "objects", "info", "alternates"), []byte(filepath.Join(mirror, "objects")+"\n"), 0o600); err != nil {
+				return err
+			}
+			_, err := local.run(ctx, dir, "fetch", "--quiet", "--no-tags", mirror, knownHeads)
+			return err
+		})
 	}
 	if err != nil {
 		_ = os.RemoveAll(dir)
@@ -227,30 +243,41 @@ func (g *Gateway) quarantine(ctx context.Context, mirror string) (string, error)
 }
 
 func (g *Gateway) unbundle(ctx context.Context, quarantine, bundle string) (string, error) {
-	local := g.git("file", "")
-	if _, err := local.run(ctx, quarantine, "bundle", "verify", "--quiet", bundle); err != nil {
+	inspect := g.untrusted()
+	if _, err := inspect.run(ctx, quarantine, "bundle", "verify", "--quiet", bundle); err != nil {
 		return "", refuse("the bundle does not apply to the published repository; fetch and push again")
 	}
-	listed, err := local.run(ctx, quarantine, "bundle", "list-heads", bundle)
+	listed, err := inspect.run(ctx, quarantine, "bundle", "list-heads", bundle)
 	if err != nil {
-		return "", err
+		return "", refuse("the bundle's branch list is not readable")
 	}
 	tip, name, single := strings.Cut(listed, " ")
 	if !single || strings.Contains(name, "\n") || !safeRef(name) {
 		return "", refuse("the bundle must carry exactly one branch")
 	}
-	if _, err := local.run(ctx, quarantine, "-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", bundle, name+":"+incomingRef); err != nil {
-		return "", refuse("the bundle holds objects Git refuses, or objects that need more than %d MiB of memory to unpack", g.memoryMiB)
+	if _, err := inspect.run(ctx, quarantine, "-c", "fetch.fsckObjects=true", "-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1", "fetch", "--quiet", "--no-tags", bundle, name+":"+incomingRef); err != nil {
+		return "", refuse("the bundle holds objects Git refuses, or unpacking it needs more than %d MiB of memory, %d seconds of processor time, or %s", g.budget.memoryMiB, g.budget.cpuSeconds, importBudget)
 	}
-	received, err := local.run(ctx, quarantine, "rev-parse", "--verify", incomingRef+"^{commit}")
+	received, err := inspect.run(ctx, quarantine, "rev-parse", "--verify", incomingRef+"^{commit}")
 	if err != nil || received != tip {
-		return "", errors.Join(refuse("the bundle does not carry the commit it names"), err)
+		return "", refuse("the bundle does not carry the commit it names")
 	}
 	return received, nil
 }
 
+func (g *Gateway) publishedTip(ctx context.Context, quarantine, branch string) (string, error) {
+	local := g.trusted("", "", localBudget)
+	published := "refs/remotes/origin/" + branch
+	if exists, err := local.succeeds(ctx, quarantine, "show-ref", "--verify", "--quiet", published); err != nil || !exists {
+		return "", err
+	}
+	return local.run(ctx, quarantine, "rev-parse", "--verify", published)
+}
+
 func (g *Gateway) heads(ctx context.Context, repository, prefix string) (map[string]string, error) {
-	listed, err := g.git("", "").run(ctx, repository, "for-each-ref", "--format=%(objectname) %(refname)", prefix)
+	listing := g.trusted("", "", localBudget)
+	listing.outputLimit = headsOutputLimit
+	listed, err := listing.run(ctx, repository, "for-each-ref", "--format=%(objectname) %(refname)", prefix)
 	if err != nil {
 		return nil, err
 	}

@@ -20,7 +20,7 @@ import (
 const (
 	RealGH        = "/usr/bin/gh"
 	requestBudget = 60 * time.Second
-	replyLimit    = 64 << 10
+	replyLimit    = 64 << 20
 	readOnlyHint  = "if that was a write, it cannot succeed here: the GitHub token in this container is read-only. The host performs only git push to this run's branch prefix, gh pr create, gh pr edit, and gh pr comment"
 )
 
@@ -130,9 +130,12 @@ func (s Shim) call(ctx context.Context, method, path string, payload io.Reader, 
 		return fmt.Errorf("the host broker is unreachable: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	answer, err := io.ReadAll(io.LimitReader(response.Body, replyLimit))
+	answer, err := io.ReadAll(io.LimitReader(response.Body, replyLimit+1))
 	if err != nil {
 		return err
+	}
+	if len(answer) > replyLimit {
+		return fmt.Errorf("the host broker's reply is larger than %d MiB", replyLimit>>20)
 	}
 	if response.StatusCode != http.StatusOK {
 		return errors.New(strings.TrimSpace(string(answer)))

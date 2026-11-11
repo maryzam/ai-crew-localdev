@@ -118,7 +118,8 @@ func New(registry agents.Registry) (*Daemon, error) {
 		return nil, fmt.Errorf("GitHub remote: %w", err)
 	}
 	memoryMiB, _ := strconv.Atoi(os.Getenv("AI_CREW_GIT_MEMORY_MIB"))
-	if d.gateway, err = gateway.New(context.Background(), gateway.Options{Dir: filepath.Join(d.stateDir, "git"), Remote: githubRemote, MemoryMiB: memoryMiB}); err != nil {
+	cpuSeconds, _ := strconv.Atoi(os.Getenv("AI_CREW_GIT_CPU_SECONDS"))
+	if d.gateway, err = gateway.New(context.Background(), gateway.Options{Dir: filepath.Join(d.stateDir, "git"), Remote: githubRemote, MemoryMiB: memoryMiB, CPUSeconds: cpuSeconds}); err != nil {
 		return nil, err
 	}
 	return d, nil

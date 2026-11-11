@@ -34,9 +34,9 @@ type tokenRequest struct {
 }
 
 type fakeGitHub struct {
-	server  *httptest.Server
-	key     *rsa.PrivateKey
-	mu      sync.Mutex
+	server   *httptest.Server
+	key      *rsa.PrivateKey
+	mu       sync.Mutex
 	minted   []tokenRequest
 	revoked  []string
 	widen    bool
