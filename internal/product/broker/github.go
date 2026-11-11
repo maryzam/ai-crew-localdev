@@ -41,6 +41,9 @@ func (g *githubAccess) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /github/token", g.serveToken)
 	mux.HandleFunc("GET /github/heads", g.serveHeads)
 	mux.HandleFunc("POST /github/push", g.servePush)
+	mux.HandleFunc("POST /github/pulls", g.servePull(pullCreate))
+	mux.HandleFunc("POST /github/pulls/edit", g.servePull(pullEdit))
+	mux.HandleFunc("POST /github/pulls/comment", g.servePull(pullComment))
 }
 
 func (g *githubAccess) serveToken(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +129,7 @@ func (g *githubAccess) revoke(token github.Token) {
 	}
 }
 
-func (g *githubAccess) fail(w http.ResponseWriter, event string, outcome pushOutcome) {
+func (g *githubAccess) fail(w http.ResponseWriter, event string, outcome any) {
 	status := http.StatusBadGateway
 	if err := g.daemon.audit.run(g.spec.Run, event, outcome); err != nil {
 		status = http.StatusServiceUnavailable

@@ -13,7 +13,7 @@ const (
 
 func OwnsBranch(prefix, branch string) error {
 	if prefix == "" || !strings.HasPrefix(branch, prefix) || len(branch) == len(prefix) || !safeRef(branch) {
-		return refuse("branch %q is outside this run's prefix %s", branch, prefix)
+		return refuse("branch %q is outside this run's prefix; use %s<name>", branch, prefix)
 	}
 	return nil
 }
