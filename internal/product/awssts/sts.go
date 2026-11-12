@@ -18,13 +18,14 @@ const (
 	sessionPrefix   = "ai-crew-"
 	sessionNameMax  = 64
 	callBudget      = time.Minute
+	reapBudget      = 5 * time.Second
 	lifetimeMargin  = 5 * time.Minute
 	diagnosticLimit = 2 << 10
 )
 
 var (
 	roleShape    = regexp.MustCompile(`^arn:(aws|aws-cn|aws-us-gov):iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_/-]{1,128})$`)
-	profileShape = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	profileShape = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
 	regionShape  = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]$`)
 )
 
@@ -52,7 +53,7 @@ func ValidateRole(role string) error {
 
 func ValidateProfile(profile string) error {
 	if !profileShape.MatchString(profile) {
-		return fmt.Errorf("AWS profile %q must be 1 to 64 letters, digits, dots, underscores, or hyphens", profile)
+		return fmt.Errorf("AWS profile %q must be 1 to 64 letters, digits, dots, underscores, or hyphens, and must not start with a dot or hyphen", profile)
 	}
 	return nil
 }
@@ -84,6 +85,7 @@ func Assume(ctx context.Context, request Request) (Session, error) {
 	bounded, cancel := context.WithTimeout(ctx, callBudget)
 	defer cancel()
 	command := exec.CommandContext(bounded, "aws", args...)
+	command.WaitDelay = reapBudget
 	var diagnostic bytes.Buffer
 	command.Stderr = &diagnostic
 	out, err := command.Output()
@@ -116,6 +118,8 @@ func Assume(ctx context.Context, request Request) (Session, error) {
 		return Session{}, fmt.Errorf("AWS returned a session for %s instead of %s", answer.AssumedRoleUser.ARN, request.Role)
 	case answer.SourceIdentity != request.SourceIdentity:
 		return Session{}, fmt.Errorf("AWS returned a session with source identity %q instead of %q", answer.SourceIdentity, request.SourceIdentity)
+	case !time.Now().Before(issued.Expiration):
+		return Session{}, errors.New("AWS returned a session with no expiry or one that has already passed")
 	case time.Until(issued.Expiration) > SessionSeconds*time.Second+lifetimeMargin:
 		return Session{}, fmt.Errorf("AWS returned a session that lasts until %s, longer than the %d seconds requested", issued.Expiration.Format(time.RFC3339), SessionSeconds)
 	}
