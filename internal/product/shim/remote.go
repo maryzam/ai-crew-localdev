@@ -103,13 +103,11 @@ func (p published) listing() string {
 }
 
 func (s Shim) publish(ctx context.Context, remote published, refspec string, dryRun bool) string {
-	source, destination, _ := strings.Cut(refspec, ":")
+	source, destination, _ := strings.Cut(strings.TrimPrefix(refspec, "+"), ":")
 	refuse := func(reason string) string {
 		return "error " + destination + " " + strings.Join(strings.Fields(reason), " ")
 	}
 	switch {
-	case strings.HasPrefix(source, "+"):
-		return refuse("force pushes are not supported; published history is append-only, so add a new or revert commit")
 	case source == "":
 		return refuse("deleting a published branch is not supported")
 	case !strings.HasPrefix(destination, headsPrefix+remote.Prefix):
@@ -184,13 +182,16 @@ func (s Shim) unpublished(ctx context.Context, ref string, heads map[string]stri
 	if err != nil {
 		return "", err
 	}
-	selection := ref + "\n"
+	var selection strings.Builder
+	selection.WriteString(ref + "\n")
+	excluded := map[string]bool{}
 	for _, line := range strings.Split(checked, "\n") {
-		if fields := strings.Fields(line); len(fields) == 3 && fields[1] == "commit" {
-			selection += "^" + fields[0] + "\n"
+		if fields := strings.Fields(line); len(fields) == 3 && fields[1] == "commit" && !excluded[fields[0]] {
+			excluded[fields[0]] = true
+			selection.WriteString("^" + fields[0] + "\n")
 		}
 	}
-	return selection, nil
+	return selection.String(), nil
 }
 
 func (s Shim) gitCommand(ctx context.Context, args ...string) *exec.Cmd {
@@ -203,10 +204,11 @@ func (s Shim) gitCommand(ctx context.Context, args ...string) *exec.Cmd {
 
 func (s Shim) git(ctx context.Context, input io.Reader, args ...string) (string, error) {
 	command := s.gitCommand(ctx, args...)
-	command.Stdin = input
-	out, err := command.CombinedOutput()
+	var complaint strings.Builder
+	command.Stdin, command.Stderr = input, &complaint
+	out, err := command.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(complaint.String()))
 	}
 	return strings.TrimSpace(string(out)), nil
 }
