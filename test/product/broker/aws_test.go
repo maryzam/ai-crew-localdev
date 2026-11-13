@@ -102,7 +102,7 @@ func TestRunSocketReleasesOnlyShortReadOnlySessionsForTheRunsRole(t *testing.T) 
 	if len(calls) != 1 {
 		t.Fatalf("aws was called %d times", len(calls))
 	}
-	for _, want := range []string{"sts assume-role", "--role-arn " + awsRole, "--source-identity run-a", "--duration-seconds 900", "--policy-arns arn=arn:aws:iam::aws:policy/ReadOnlyAccess", "--profile work"} {
+	for _, want := range []string{"sts assume-role", "--role-arn " + awsRole, "--source-identity run-a", "--duration-seconds 900", "--policy-arns arn=arn:aws:iam::aws:policy/ReadOnlyAccess", `"Effect":"Deny","Action":"sts:AssumeRole*"`, "--profile work"} {
 		if !strings.Contains(calls[0], want) {
 			t.Fatalf("the host did not ask AWS for %q: %s", want, calls[0])
 		}

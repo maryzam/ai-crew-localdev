@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -15,6 +16,7 @@ import (
 const (
 	SessionSeconds  = 900
 	ReadOnlyPolicy  = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+	NoRoleChaining  = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"sts:AssumeRole*","Resource":"*"}]}`
 	sessionPrefix   = "ai-crew-"
 	sessionNameMax  = 64
 	callBudget      = time.Minute
@@ -75,7 +77,8 @@ func Assume(ctx context.Context, request Request) (Session, error) {
 		"--role-session-name", name[:min(len(name), sessionNameMax)],
 		"--source-identity", request.SourceIdentity,
 		"--duration-seconds", fmt.Sprint(SessionSeconds),
-		"--policy-arns", "arn=" + ReadOnlyPolicy}
+		"--policy-arns", "arn=" + ReadOnlyPolicy,
+		"--policy", NoRoleChaining}
 	if request.Profile != "" {
 		if err := ValidateProfile(request.Profile); err != nil {
 			return Session{}, err
@@ -85,6 +88,7 @@ func Assume(ctx context.Context, request Request) (Session, error) {
 	bounded, cancel := context.WithTimeout(ctx, callBudget)
 	defer cancel()
 	command := exec.CommandContext(bounded, "aws", args...)
+	command.Env = append(os.Environ(), "AWS_PAGER=", "AWS_CLI_AUTO_PROMPT=off")
 	command.WaitDelay = reapBudget
 	var diagnostic bytes.Buffer
 	command.Stderr = &diagnostic
