@@ -88,7 +88,7 @@ func New(registry agents.Registry) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Daemon{registry: registry, root: root, audit: &audit{root: root}, runtimeDir: runtimeDir, configDir: configDir, stateDir: filepath.Join(data, "broker"), upstreams: map[string]*url.URL{}, runs: map[string]*runServer{}}
+	d := &Daemon{registry: registry, root: root, audit: &audit{root: root, runBudget: DefaultRunAuditBudget, spent: map[string]bool{}}, runtimeDir: runtimeDir, configDir: configDir, stateDir: filepath.Join(data, "broker"), upstreams: map[string]*url.URL{}, runs: map[string]*runServer{}}
 	for agent, origin := range defaultUpstreams {
 		if override := os.Getenv("AI_CREW_" + strings.ToUpper(agent) + "_UPSTREAM"); override != "" {
 			origin = override
@@ -96,6 +96,9 @@ func New(registry agents.Registry) (*Daemon, error) {
 		if d.upstreams[agent], err = url.Parse(origin); err != nil {
 			return nil, fmt.Errorf("%s upstream: %w", agent, err)
 		}
+	}
+	if override, _ := strconv.ParseInt(os.Getenv("AI_CREW_RUN_AUDIT_BYTES"), 10, 64); override > 0 {
+		d.audit.runBudget = override
 	}
 	githubAPI := github.DefaultAPI
 	if override := os.Getenv("AI_CREW_GITHUB_API"); override != "" {
