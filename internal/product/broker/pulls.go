@@ -63,17 +63,22 @@ func (g *githubAccess) servePull(action string) http.HandlerFunc {
 		}
 		acting, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestBudget)
 		defer cancel()
-		record := pullRecord{Action: action, Number: asked.Number, Head: asked.Head, Base: text(asked.Base), Title: text(asked.Title), Bytes: len(text(asked.Body))}
-		app, err := g.daemon.githubApp()
+		record := pullRecord{Action: action, Number: asked.Number, Bytes: len(text(asked.Body))}
+		var app *github.App
 		var write pullWrite
+		err = gateway.FitsPull(asked.Head, text(asked.Base), text(asked.Title), text(asked.Body))
+		if err == nil {
+			record.Head, record.Base, record.Title = asked.Head, text(asked.Base), text(asked.Title)
+			app, err = g.daemon.githubApp()
+		}
 		if err == nil {
 			write, err = g.planPull(acting, app, read, action, asked, &record)
 		}
 		var refusal gateway.Refusal
 		if errors.As(err, &refusal) {
 			record.Reason = refusal.Reason
-			if recorded := g.daemon.audit.run(g.spec.Run, "github.pull_refused", record); recorded != nil {
-				http.Error(w, "ai broker: "+auditFailure, http.StatusServiceUnavailable)
+			if recorded := g.daemon.audit.request(g.spec.Run, "github.pull_refused", record); recorded != nil {
+				http.Error(w, "ai broker: "+unrecorded(recorded).Error(), http.StatusServiceUnavailable)
 				return
 			}
 			http.Error(w, "ai broker: refused: "+refusal.Reason, http.StatusForbidden)
@@ -92,12 +97,16 @@ func (g *githubAccess) servePull(action string) http.HandlerFunc {
 }
 
 func (g *githubAccess) planPull(ctx context.Context, app *github.App, read github.Token, action string, asked pullRequest, record *pullRecord) (pullWrite, error) {
-	if err := gateway.FitsText(text(asked.Title), text(asked.Body)); err != nil {
-		return nil, err
-	}
 	target, found, err := g.findPull(ctx, app, read, asked)
 	if err != nil {
 		return nil, err
+	}
+	base := ""
+	if asked.Base != nil || (!found && action == pullCreate) {
+		if base, err = g.pullBase(ctx, app, read, text(asked.Base)); err != nil {
+			return nil, err
+		}
+		record.Base = base
 	}
 	record.Number, record.Head = target.Number, target.HeadRef
 	if !found {
@@ -126,18 +135,25 @@ func (g *githubAccess) planPull(ctx context.Context, app *github.App, read githu
 	case asked.Title == nil:
 		return nil, gateway.Refusal{Reason: "a new pull request needs a title"}
 	}
-	base := text(asked.Base)
-	if base == "" {
-		if base, err = app.DefaultBranch(ctx, read); err != nil {
-			return nil, err
-		}
-		record.Base = base
-	}
 	record.Outcome = "created draft"
 	return func(ctx context.Context, app *github.App, write github.Token) (int, string, error) {
 		created, err := app.CreateDraftPull(ctx, write, asked.Head, base, *asked.Title, text(asked.Body))
 		return created.Number, created.URL, err
 	}, nil
+}
+
+func (g *githubAccess) pullBase(ctx context.Context, app *github.App, read github.Token, asked string) (string, error) {
+	if asked != "" && gateway.OwnsBranch(g.spec.Branch, asked) == nil {
+		return asked, nil
+	}
+	trunk, err := app.DefaultBranch(ctx, read)
+	if err != nil {
+		return "", err
+	}
+	if asked != "" && asked != trunk {
+		return "", gateway.Refusal{Reason: "a pull request from this run can target only " + trunk + " or a branch under " + g.spec.Branch}
+	}
+	return trunk, nil
 }
 
 func (g *githubAccess) findPull(ctx context.Context, app *github.App, read github.Token, asked pullRequest) (github.Pull, bool, error) {
@@ -159,7 +175,7 @@ func (g *githubAccess) findPull(ctx context.Context, app *github.App, read githu
 }
 
 func (g *githubAccess) writePull(ctx context.Context, app *github.App, write pullWrite, record *pullRecord) error {
-	if err := g.daemon.audit.run(g.spec.Run, "github.pull_authorized", record); err != nil {
+	if err := g.daemon.audit.request(g.spec.Run, "github.pull_authorized", record); err != nil {
 		return err
 	}
 	token, err := app.PullToken(ctx, g.spec.Repository)
@@ -170,5 +186,5 @@ func (g *githubAccess) writePull(ctx context.Context, app *github.App, write pul
 	if record.Number, record.URL, err = write(ctx, app, token); err != nil {
 		return err
 	}
-	return g.daemon.audit.run(g.spec.Run, "github.pull_written", record)
+	return g.daemon.audit.request(g.spec.Run, "github.pull_written", record)
 }

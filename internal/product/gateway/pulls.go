@@ -35,7 +35,10 @@ func Editable(pull github.Pull) error {
 	return nil
 }
 
-func FitsText(title, body string) error {
+func FitsPull(head, base, title, body string) error {
+	if len(head) > BranchLimit || len(base) > BranchLimit {
+		return refuse("a branch name is longer than %d bytes", BranchLimit)
+	}
 	if len(title) > TitleLimit || strings.ContainsAny(title, "\r\n") {
 		return refuse("the title must be one line of at most %d bytes", TitleLimit)
 	}

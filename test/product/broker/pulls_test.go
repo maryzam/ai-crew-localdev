@@ -168,6 +168,8 @@ func TestHostWritesOnlyTheRunsOwnDraftPullRequest(t *testing.T) {
 		"a comment on a closed pull request":                {"/github/pulls/comment", `{"number":4,"body":"hello"}`},
 		"an edit of a pull request that is no longer draft": {"/github/pulls/edit", `{"number":5,"title":"changed after review started"}`},
 		"an edit with no pull request for the branch":       {"/github/pulls/edit", `{"head":"ai/check/nothing","title":"x"}`},
+		"a pull request onto a branch the run does not own": {"/github/pulls", `{"head":"ai/check/second","base":"release","title":"x"}`},
+		"a move onto a branch the run does not own":         {"/github/pulls/edit", `{"number":1,"base":"release"}`},
 	} {
 		before := len(g.requests())
 		if status, said := ask(attempt[0], attempt[1]); status != http.StatusForbidden {
@@ -179,6 +181,9 @@ func TestHostWritesOnlyTheRunsOwnDraftPullRequest(t *testing.T) {
 			}
 		}
 	}
+	if status, said := ask("/github/pulls/edit", `{"number":1,"base":"ai/check/earlier"}`); status != http.StatusOK || g.pull(1).Base != "ai/check/earlier" {
+		t.Fatalf("stacking the draft on the run's own branch failed: %d %s", status, said)
+	}
 	if g.pull(2).Title != "" || g.pull(3).Title != "" || g.pull(5).Title != "" || len(g.comments[2])+len(g.comments[4]) != 0 || g.pull(6).Number != 0 {
 		t.Fatal("a refused request changed GitHub")
 	}
@@ -188,7 +193,7 @@ func TestHostWritesOnlyTheRunsOwnDraftPullRequest(t *testing.T) {
 
 	auditPath := filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)
 	names := eventNames(events(t, auditPath))
-	if strings.Count(names, "github.pull_authorized,github.pull_written") != 5 || strings.Count(names, "github.pull_refused") != 9 {
+	if strings.Count(names, "github.pull_authorized,github.pull_written") != 6 || strings.Count(names, "github.pull_refused") != 11 {
 		t.Fatalf("the audit does not show each write authorized before it happened and each refusal: %s", names)
 	}
 	if recorded, err := os.ReadFile(auditPath); err != nil || bytes.Contains(recorded, []byte("BODY-TEXT")) || bytes.Contains(recorded, []byte("ghs_fake")) {
@@ -216,7 +221,7 @@ func TestGhWrapperSendsOnlyPullRequestWritesToTheHost(t *testing.T) {
 		code := shim.Shim{Socket: socket, GH: fakeGH, GitDir: filepath.Join(p.checkout, ".git"), In: strings.NewReader(input), Out: &out, Err: &errOut}.Run(context.Background(), append([]string{"gh"}, args...))
 		return code, out.String(), errOut.String()
 	}
-	if code, out, said := gh("", "pr", "create", "--fill", "--draft"); code != 0 || !strings.Contains(out, "/pull/1") || !strings.Contains(said, "created draft pull request #1") || strings.Contains(out, "real gh ran") {
+	if code, out, said := gh("", "pr", "new", "--fill", "--draft"); code != 0 || !strings.Contains(out, "/pull/1") || !strings.Contains(said, "created draft pull request #1") || strings.Contains(out, "real gh ran") {
 		t.Fatalf("gh pr create did not go to the host: %d %q %q", code, out, said)
 	}
 	if created := p.github.pull(1); created.Head != "ai/check/feature" || created.Title != "Subject from the commit" || created.Body != "Body from the commit" {

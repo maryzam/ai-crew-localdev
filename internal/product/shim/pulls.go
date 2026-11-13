@@ -43,8 +43,12 @@ func hostPullAction(args []string) (string, bool) {
 	if len(args) < 2 || args[0] != "pr" {
 		return "", false
 	}
-	_, known := pullFlags[args[1]]
-	return args[1], known
+	action := args[1]
+	if action == "new" {
+		action = "create"
+	}
+	_, known := pullFlags[action]
+	return action, known
 }
 
 func (s Shim) hostPull(ctx context.Context, action string, args []string) int {
