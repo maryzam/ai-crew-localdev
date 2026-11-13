@@ -116,8 +116,11 @@ func (s Shim) publish(ctx context.Context, remote published, refspec string, dry
 		return "ok " + destination
 	}
 	intended, err := s.git(ctx, nil, "rev-parse", "--verify", source+"^{commit}")
-	if err != nil {
+	switch {
+	case err != nil:
 		return refuse(err.Error())
+	case remote.Heads[destination] == intended:
+		return "ok " + destination
 	}
 	published, err := s.send(ctx, remote, intended, strings.TrimPrefix(destination, headsPrefix))
 	switch {

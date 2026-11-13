@@ -73,12 +73,14 @@ func TestPushHelperPublishesEachConcurrentPushAsItsOwnCommit(t *testing.T) {
 	if _, said := p.helper(ownRemote, "capabilities\noption dry-run true\nlist for-push\npush refs/heads/local-left:refs/heads/ai/check/rehearsal\n\n"); !strings.Contains(said, "ok refs/heads/ai/check/rehearsal") || p.published("ai/check/rehearsal") != "" {
 		t.Fatalf("a dry run published something or was not accepted: %q", said)
 	}
+	if _, said := p.helper(ownRemote, "capabilities\nlist for-push\npush +refs/heads/local-left:refs/heads/ai/check/left\n\n"); !strings.Contains(said, "ok refs/heads/ai/check/left") {
+		t.Fatalf("a forced push of the published commit was not accepted as nothing to do: %q", said)
+	}
 	for refspec, want := range map[string]string{
-		"+refs/heads/local-left:refs/heads/ai/check/left": "append-only",
-		":refs/heads/ai/check/left":                       "not supported",
-		"refs/heads/local-left:refs/heads/main":           "ai/check/",
-		"refs/heads/local-left:refs/tags/v1":              "ai/check/",
-		"refs/heads/main:refs/heads/ai/check/copy":        "commit first",
+		":refs/heads/ai/check/left":                "not supported",
+		"refs/heads/local-left:refs/heads/main":    "ai/check/",
+		"refs/heads/local-left:refs/tags/v1":       "ai/check/",
+		"refs/heads/main:refs/heads/ai/check/copy": "commit first",
 	} {
 		if _, said := p.helper(ownRemote, "capabilities\nlist for-push\npush "+refspec+"\n\n"); !strings.Contains(said, "error ") || !strings.Contains(said, want) {
 			t.Fatalf("push %q was not refused with a hint containing %q: %q", refspec, want, said)
