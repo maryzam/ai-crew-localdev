@@ -25,6 +25,7 @@ const (
 	shimPath            = "/usr/local/bin/ai"
 	ghWrapperPath       = "/usr/local/bin/gh"
 	gitConfigPath       = "/etc/gitconfig"
+	awsConfigPath       = "/etc/ai-crew/aws-config"
 	gitConfig           = "[credential \"https://github.com\"]\n\thelper = " + shimPath + " shim git-credential\n" +
 		"[url \"https://github.com/\"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n"
 )
@@ -56,6 +57,7 @@ func managedFiles() (map[string]telemetry.ImageFile, error) {
 	files[shimPath] = telemetry.ImageFile{Content: binary, Mode: 0o755}
 	files[ghWrapperPath] = telemetry.ImageFile{Content: []byte("#!/bin/sh\nexec " + shimPath + " shim gh \"$@\"\n"), Mode: 0o755}
 	files[gitConfigPath] = telemetry.ImageFile{Content: []byte(gitConfig), Mode: 0o644}
+	files[awsConfigPath] = telemetry.ImageFile{Content: []byte("[default]\ncredential_process = " + shimPath + " shim aws-credentials\n"), Mode: 0o644}
 	return files, nil
 }
 
@@ -95,7 +97,7 @@ func (s *Service) taskImage(ctx context.Context, checkout project.Checkout) (str
 	if err != nil {
 		return "", err
 	}
-	managed := "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\nCOPY . /\nENV CLAUDE_CONFIG_DIR=/agent-home/claude CODEX_HOME=/agent-home/codex " + strings.Join(telemetry.ImageEnv(), " ") +
+	managed := "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\nCOPY . /\nENV CLAUDE_CONFIG_DIR=/agent-home/claude CODEX_HOME=/agent-home/codex AWS_CONFIG_FILE=" + awsConfigPath + " " + strings.Join(telemetry.ImageEnv(), " ") +
 		"\nUSER root\nENTRYPOINT [\"" + telemetry.OTLPForwarderPath + "\"]\nCMD [\"sleep\", \"infinity\"]\n"
 	return s.build(ctx, "localhost/ai-crew-task-"+checkout.ID, []byte(managed), files, "AI_CREW_BASE="+strings.TrimPrefix(base, "sha256:"))
 }

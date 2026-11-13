@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/maryzam/ai-crew-localdev/internal/product/awssts"
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
@@ -34,6 +35,9 @@ var nameShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 type Profile struct {
 	Project             string   `json:"project"`
 	Repository          string   `json:"repository,omitempty"`
+	AWSRole             string   `json:"aws_role,omitempty"`
+	AWSProfile          string   `json:"aws_profile,omitempty"`
+	AWSRegion           string   `json:"aws_region,omitempty"`
 	Caches              []string `json:"caches,omitempty"`
 	ContainerfileSHA256 string   `json:"containerfile_sha256,omitempty"`
 }
@@ -48,10 +52,13 @@ type Checkout struct {
 type InitOptions struct {
 	ApproveContainerfile bool
 	Repository           string
+	AWSRole              string
+	AWSProfile           string
+	AWSRegion            string
 }
 
 func (o InitOptions) changesProfile() bool {
-	return o.ApproveContainerfile || o.Repository != ""
+	return o.ApproveContainerfile || o.Repository != "" || o.AWSRole != "" || o.AWSProfile != "" || o.AWSRegion != ""
 }
 
 func Init(dir string, options InitOptions) (Checkout, error) {
@@ -78,8 +85,13 @@ func Init(dir string, options InitOptions) (Checkout, error) {
 	default:
 		return Checkout{}, err
 	}
-	if options.Repository != "" {
-		checkout.Profile.Repository = options.Repository
+	for _, change := range []struct {
+		given string
+		field *string
+	}{{options.Repository, &checkout.Profile.Repository}, {options.AWSRole, &checkout.Profile.AWSRole}, {options.AWSProfile, &checkout.Profile.AWSProfile}, {options.AWSRegion, &checkout.Profile.AWSRegion}} {
+		if change.given != "" {
+			*change.field = change.given
+		}
 	}
 	if err := checkout.Profile.validate(); err != nil {
 		return Checkout{}, err
@@ -266,10 +278,18 @@ func (p Profile) validate() error {
 	if !nameShape.MatchString(p.Project) {
 		return fmt.Errorf("project %q must be 1 to 40 lowercase letters, digits, or hyphens", p.Project)
 	}
-	if p.Repository != "" {
-		if err := github.ValidateRepository(p.Repository); err != nil {
-			return err
+	for _, check := range []struct {
+		value    string
+		validate func(string) error
+	}{{p.Repository, github.ValidateRepository}, {p.AWSRole, awssts.ValidateRole}, {p.AWSProfile, awssts.ValidateProfile}, {p.AWSRegion, awssts.ValidateRegion}} {
+		if check.value != "" {
+			if err := check.validate(check.value); err != nil {
+				return err
+			}
 		}
+	}
+	if p.AWSRole == "" && (p.AWSProfile != "" || p.AWSRegion != "") {
+		return errors.New("an AWS profile or region needs an AWS role; set it with 'ai init --aws-role <role ARN>'")
 	}
 	for _, cache := range p.Caches {
 		if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || strings.Contains(cache, ":") || reserved(cache) {

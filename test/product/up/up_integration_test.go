@@ -32,6 +32,8 @@ const (
 	toolPrompt  = "RUN_THE_SCRIPTED_TOOL"
 	toolCall    = "toolu_scripted_up_1"
 	toolCommand = "echo ran-without-approval >/tmp/scripted-tool-marker"
+
+	awsSessionSecret = "fake-secret-access-key-for-the-run"
 )
 
 type scriptedModel struct {
@@ -132,6 +134,11 @@ func newOperator(t *testing.T) *operator {
 	}
 	wrapper := "#!/bin/sh\nexec env " + strings.Join(restore, " ") + " " + podman + " \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(base, "bin", "podman"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostAWS := "#!/bin/sh\nidentity=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --source-identity ] && identity=\"$2\"; shift; done\n" +
+		"echo \"{\\\"Credentials\\\":{\\\"AccessKeyId\\\":\\\"ASIAFAKEKEY\\\",\\\"SecretAccessKey\\\":\\\"" + awsSessionSecret + "\\\",\\\"SessionToken\\\":\\\"fake-session-token\\\",\\\"Expiration\\\":\\\"$(date -u -d '+15 minutes' +%Y-%m-%dT%H:%M:%S+00:00)\\\"},\\\"AssumedRoleUser\\\":{\\\"Arn\\\":\\\"arn:aws:sts::123456789012:assumed-role/reader/ai-crew-$identity\\\"},\\\"SourceIdentity\\\":\\\"$identity\\\"}\"\n"
+	if err := os.WriteFile(filepath.Join(base, "bin", "aws"), []byte(hostAWS), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	certificate := filepath.Join(base, "model.pem")
@@ -287,7 +294,7 @@ func (o *operator) support(entries string) {
 
 func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	o := newOperator(t)
-	if _, err := o.run("init", "--repository", "example/demo"); err != nil {
+	if _, err := o.run("init", "--repository", "example/demo", "--aws-role", "arn:aws:iam::123456789012:role/reader", "--aws-region", "eu-west-1"); err != nil {
 		t.Fatal(err)
 	}
 	planted := filepath.Join(o.checkout, ".ai-crew", "Containerfile")
@@ -343,6 +350,10 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	credential, err := o.run("up", "--task", "check", "--", "sh", "-c", `printf 'protocol=https\nhost=github.com\n\n' | git credential fill && gh --version >/dev/null`)
 	if err != nil || !strings.Contains(credential, "password="+githubToken) {
 		t.Fatalf("git and gh in the task container did not get the run's GitHub token: %v %q", err, credential)
+	}
+	session, err := o.run("up", "--task", "check", "--", "sh", "-c", `echo "region=$AWS_REGION"; $(sed -n 's/^credential_process = //p' "$AWS_CONFIG_FILE")`)
+	if err != nil || !strings.Contains(session, "region=eu-west-1") || !strings.Contains(session, awsSessionSecret) {
+		t.Fatalf("the task container's AWS configuration did not yield the run's session: %v %q", err, session)
 	}
 	if out, err := o.run("up", "--task", "check", "--", "claude", "-p", toolPrompt, "--output-format", "text"); err != nil || !strings.Contains(out, modelAnswer) {
 		t.Fatalf("claude did not finish a turn that uses a tool: %v %q", err, out)
