@@ -73,11 +73,17 @@ func newInitCommand(out io.Writer) *cobra.Command {
 			if err == nil && checkout.Profile.Repository != "" {
 				_, err = fmt.Fprintf(out, "task containers get read-only GitHub access to %s\n", checkout.Profile.Repository)
 			}
+			if err == nil && checkout.Profile.AWSRole != "" {
+				_, err = fmt.Fprintf(out, "task containers get short read-only AWS sessions for %s\n", checkout.Profile.AWSRole)
+			}
 			return err
 		},
 	}
 	command.Flags().BoolVar(&options.ApproveContainerfile, "containerfile", false, "create or approve .ai-crew/Containerfile, layered on the task image")
 	command.Flags().StringVar(&options.Repository, "repository", "", "GitHub repository as owner/name that task containers may read")
+	command.Flags().StringVar(&options.AWSRole, "aws-role", "", "IAM role ARN that task containers may use through short read-only sessions")
+	command.Flags().StringVar(&options.AWSProfile, "aws-profile", "", "host AWS CLI profile the broker uses to assume the role")
+	command.Flags().StringVar(&options.AWSRegion, "aws-region", "", "AWS region set in task containers")
 	return command
 }
 

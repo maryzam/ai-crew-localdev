@@ -35,6 +35,8 @@ type RunSpec struct {
 	Repository  string            `json:"repository,omitempty"`
 	Branch      string            `json:"branch,omitempty"`
 	ImageDigest string            `json:"image_digest,omitempty"`
+	AWSRole     string            `json:"aws_role,omitempty"`
+	AWSProfile  string            `json:"aws_profile,omitempty"`
 	EgressMode  string            `json:"egress_mode"`
 	Agents      map[string]string `json:"agents"`
 }
@@ -110,6 +112,7 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	mux := http.NewServeMux()
 	mux.Handle("/otlp/", receiver)
 	(&githubAccess{daemon: d, spec: spec, job: make(chan struct{}, 1)}).routes(mux)
+	mux.Handle(awsCredentialsRoute, &awsAccess{daemon: d, spec: spec})
 	for agent, handler := range handlers {
 		prefix := modelRoutePrefix + agent
 		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, handler)))

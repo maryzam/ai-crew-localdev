@@ -48,6 +48,8 @@ func (s Shim) Run(ctx context.Context, args []string) int {
 		return s.gh(ctx, args[1:])
 	case "git-remote":
 		return s.gitRemote(ctx, args[1:])
+	case "aws-credentials":
+		return s.awsCredentials(ctx)
 	}
 	return s.fail(fmt.Errorf("unknown shim command %q", args[0]))
 }

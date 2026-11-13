@@ -229,7 +229,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if _, err := rand.Read(suffix); err != nil {
 		return broker.RunSpec{}, err
 	}
-	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Repository: checkout.Profile.Repository, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported}
+	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Repository: checkout.Profile.Repository, AWSRole: checkout.Profile.AWSRole, AWSProfile: checkout.Profile.AWSProfile, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported}
 	registration, err := client.Create(ctx, spec)
 	if err != nil {
 		return broker.RunSpec{}, err
@@ -253,6 +253,9 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	placeholderEnv := map[string]string{"claude": "CLAUDE_CODE_OAUTH_TOKEN", "codex": CodexPlaceholderEnv}
 	for agent := range supported {
 		args = append(args, "--volume", namespace+"-home-"+agent+":"+containerHome+agent, "--env", placeholderEnv[agent]+"="+broker.Placeholder(agent))
+	}
+	if region := checkout.Profile.AWSRegion; region != "" {
+		args = append(args, "--env", "AWS_REGION="+region, "--env", "AWS_DEFAULT_REGION="+region)
 	}
 	for index, cache := range checkout.Profile.Caches {
 		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+strconv.Itoa(index)+":"+cache)
