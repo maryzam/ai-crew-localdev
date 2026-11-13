@@ -13,7 +13,6 @@ const (
 	awsCredentialsRoute = "POST /aws/credentials"
 	awsReuseMargin      = 5 * time.Minute
 	awsHostFailure      = "AWS access failed on the host; the run's audit records why"
-	awsAuditFailure     = "the host could not record this in the run's audit, so no AWS session was released"
 	awsNoRole           = "this run has no AWS role; run 'ai init --aws-role <role ARN>' on the host and start a new run"
 )
 
@@ -33,8 +32,8 @@ func (a *awsAccess) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	refuse := func(status int, shown, reason string) {
-		if err := a.daemon.audit.run(a.spec.Run, "aws.refused", map[string]string{"reason": reason}); err != nil {
-			status, shown = http.StatusServiceUnavailable, awsAuditFailure
+		if err := a.daemon.audit.charged(a.spec.Run, "aws.refused", map[string]string{"reason": reason}); err != nil {
+			status, shown = http.StatusServiceUnavailable, unrecorded(err).Error()
 		}
 		http.Error(w, "ai broker: "+shown, status)
 	}
@@ -51,8 +50,8 @@ func (a *awsAccess) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		minted = true
 	}
-	if err := a.daemon.audit.run(a.spec.Run, "aws.session_released", awsRelease{Session: session, Minted: minted}); err != nil {
-		http.Error(w, "ai broker: "+awsAuditFailure, http.StatusServiceUnavailable)
+	if err := a.daemon.audit.charged(a.spec.Run, "aws.session_released", awsRelease{Session: session, Minted: minted}); err != nil {
+		http.Error(w, "ai broker: "+unrecorded(err).Error(), http.StatusServiceUnavailable)
 		return
 	}
 	a.held = session

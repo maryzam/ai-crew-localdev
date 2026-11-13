@@ -179,6 +179,21 @@ func (r *Root) AppendAudit(run, event string, data any) error {
 	return AppendLine(filepath.Join(dir, AuditFile), line, true)
 }
 
+func (r *Root) AuditSize(run string) (int64, error) {
+	dir, err := r.RunDir(run)
+	if err != nil {
+		return 0, err
+	}
+	info, err := os.Stat(filepath.Join(dir, AuditFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
 func encodeRunEvent(event string, data any) ([]byte, error) {
 	encoded, err := json.Marshal(data)
 	if err != nil {

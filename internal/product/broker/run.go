@@ -111,7 +111,7 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/otlp/", receiver)
-	mux.Handle(githubTokenRoute, &githubAccess{daemon: d, spec: spec})
+	(&githubAccess{daemon: d, spec: spec, job: make(chan struct{}, 1)}).routes(mux)
 	mux.Handle(awsCredentialsRoute, &awsAccess{daemon: d, spec: spec})
 	for agent, handler := range handlers {
 		prefix := modelRoutePrefix + agent
