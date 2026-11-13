@@ -158,7 +158,7 @@ The `gh` wrapper adds a fresh read token to every call. Only `git push`, `gh pr 
 
 Evidence comes in two kinds with different guarantees.
 
-**Audit** covers credential issuance, policy decisions, refusals, and host actions. The broker appends it to the run's audit file and fsyncs before releasing a credential or acting; if the write fails, the action fails. An audit write failure stops the broker's audit logger, and the broker refuses further credentials and host actions until storage is fixed and the broker restarts.
+**Audit** covers credential issuance, policy decisions, refusals, and host actions. The broker appends it to the run's audit file and fsyncs before releasing a credential or acting; if the write fails, the action fails. An audit write failure stops the broker's audit logger, and the broker refuses further credentials and host actions until storage is fixed and the broker restarts. Records a container causes count against a 256 MiB audit budget per run; past it the broker records that once and releases and publishes nothing more for that run, while other runs carry on.
 
 **Telemetry** covers the CLIs' OpenTelemetry signals, hook events, and wire capture. It is best-effort, because native exporters do not wait for acknowledgement. Anything the run socket sees but cannot store is counted per run and shown by `ai logs`, and pruning is recorded, so nothing is dropped silently. The CLIs export logs and spans every second and metrics every 10 seconds, so a killed container loses at most its last interval.
 
@@ -208,6 +208,7 @@ The wait is bounded and visible. `ai up` resumes one command at most five times 
 - A vendor change to subscription login can stop a CLI until the proxy is updated; pinned versions limit this to upgrades.
 - Usage-limit responses are vendor internals and cannot be triggered on demand, so the hermetic proofs use a scripted refusal in the form the pinned CLIs handle. A vendor change can stop unattended resume, which then shows as a limit recorded without a reset time; recognition is checked against captured real refusals when they occur.
 - An interactive Codex session does not continue by itself after a reset.
+- One run can slow the host gateway, or other runs on the same repository. v0 serves one operator whose runs are all their own agents, so availability between runs is bounded by fixed caps instead of isolation: one gateway job per run at a time, a 100 MiB bundle, a 200-byte branch name, memory, processor, and time limits on host Git, and the audit budget per run. Scope and credential guarantees do not depend on these caps.
 - CI triggered by `ai/**` pushes runs agent-written code with whatever authority the project's workflows grant.
 - Telemetry can be lost before it reaches the host; loss the run socket sees is counted, not prevented.
 - Telemetry and wire capture hold everything exchanged with model providers, including command output and any secrets in it. It stays on the owner-only local disk next to the native transcripts, and readers that send it elsewhere filter first.

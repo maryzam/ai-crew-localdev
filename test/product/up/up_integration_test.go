@@ -29,6 +29,9 @@ const (
 	hostToken   = "sk-ant-oat01-host-only-credential-0123456789abcdef"
 	modelAnswer = "AI_CREW_MODEL_OK"
 	githubToken = "ghs_fake_read_token_for_the_run"
+	toolPrompt  = "RUN_THE_SCRIPTED_TOOL"
+	toolCall    = "toolu_scripted_up_1"
+	toolCommand = "echo ran-without-approval >/tmp/scripted-tool-marker"
 )
 
 type scriptedModel struct {
@@ -67,6 +70,15 @@ func newScriptedModel(t *testing.T) *scriptedModel {
 			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data)
 		}
 		event("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_up", "type": "message", "role": "assistant", "model": "scripted", "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": usage}})
+		if bytes.Contains(body, []byte(toolPrompt)) && !bytes.Contains(body, []byte(`"tool_use_id":"`+toolCall+`"`)) {
+			command, _ := json.Marshal(map[string]string{"command": toolCommand})
+			event("content_block_start", map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "tool_use", "id": toolCall, "name": "Bash", "input": map[string]any{}}})
+			event("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "input_json_delta", "partial_json": string(command)}})
+			event("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+			event("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "tool_use", "stop_sequence": nil}, "usage": map[string]any{"output_tokens": 6}})
+			event("message_stop", map[string]any{"type": "message_stop"})
+			return
+		}
 		event("content_block_start", map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
 		event("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": modelAnswer}})
 		event("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
@@ -336,6 +348,18 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	credential, err := o.run("up", "--task", "check", "--", "sh", "-c", `printf 'protocol=https\nhost=github.com\n\n' | git credential fill && gh --version >/dev/null`)
 	if err != nil || !strings.Contains(credential, "password="+githubToken) {
 		t.Fatalf("git and gh in the task container did not get the run's GitHub token: %v %q", err, credential)
+	}
+	if out, err := o.run("up", "--task", "check", "--", "claude", "-p", toolPrompt, "--output-format", "text"); err != nil || !strings.Contains(out, modelAnswer) {
+		t.Fatalf("claude did not finish a turn that uses a tool: %v %q", err, out)
+	}
+	if ran, err := o.run("up", "--task", "check", "--", "cat", "/tmp/scripted-tool-marker"); err != nil || strings.TrimSpace(ran) != "ran-without-approval" {
+		t.Fatalf("claude did not run a shell tool in the container without an approval: %v %q", err, ran)
+	}
+	settings, err := o.run("up", "--task", "check", "--", "cat", "/etc/claude-code/managed-settings.json", "/etc/codex/managed_config.toml")
+	for _, pinned := range []string{`"autoContinueAtUsageLimit": true`, `"defaultMode": "bypassPermissions"`, `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`} {
+		if err != nil || !strings.Contains(settings, pinned) {
+			t.Fatalf("the managed settings do not pin %s: %v", pinned, err)
+		}
 	}
 	if _, err := o.run("up", "--task", "other", "--", "true"); err == nil || !strings.Contains(err.Error(), "already runs for this checkout") {
 		t.Fatalf("a second task container on the checkout was not refused: %v", err)

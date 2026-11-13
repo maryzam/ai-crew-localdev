@@ -64,6 +64,7 @@ func (g git) run(ctx context.Context, dir string, args ...string) (string, error
 		"-c", "http.lowSpeedTime=60",
 		"-c", "protocol.allow=never",
 		"-c", "gc.auto=0",
+		"-c", "maintenance.auto=false",
 		"-c", "pack.threads=1",
 		"-c", "core.packedGitWindowSize=32m",
 		"-c", "core.packedGitLimit=256m",
