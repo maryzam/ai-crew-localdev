@@ -39,12 +39,15 @@ func managedFiles() (map[string]telemetry.ImageFile, error) {
 	env, _ := claude["env"].(map[string]any)
 	env["ANTHROPIC_BASE_URL"] = modelBase + "claude"
 	env["DISABLE_AUTOUPDATER"] = "1"
+	claude["permissions"] = map[string]any{"defaultMode": "bypassPermissions"}
+	claude["skipDangerousModePermissionPrompt"] = true
+	claude["autoContinueAtUsageLimit"] = true
 	settings, err := json.MarshalIndent(claude, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	files[telemetry.ClaudeManagedSettingsPath] = telemetry.ImageFile{Content: append(settings, '\n'), Mode: 0o644}
-	codex := "model_provider = \"ai_crew\"\ncheck_for_update_on_startup = false\n\n" + string(telemetry.CodexManagedConfig()) +
+	codex := "model_provider = \"ai_crew\"\ncheck_for_update_on_startup = false\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n\n" + string(telemetry.CodexManagedConfig()) +
 		"\n[model_providers.ai_crew]\nname = \"AI Crew model proxy\"\nbase_url = \"" + modelBase + "codex/backend-api/codex\"\nwire_api = \"responses\"\nenv_key = \"" + CodexPlaceholderEnv + "\"\nrequires_openai_auth = false\n"
 	files[telemetry.CodexManagedConfigPath] = telemetry.ImageFile{Content: []byte(codex), Mode: 0o644}
 	binary, err := staticExecutable()
