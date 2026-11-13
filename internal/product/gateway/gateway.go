@@ -19,6 +19,7 @@ import (
 
 const (
 	BundleLimit        = 100 << 20
+	BranchLimit        = 200
 	DefaultRemote      = "https://github.com"
 	incomingRef        = "refs/heads/incoming"
 	mirrorHeads        = "+refs/heads/*:refs/heads/*"
@@ -125,6 +126,9 @@ func (g *Gateway) Heads(ctx context.Context, repository, readToken string) (map[
 }
 
 func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
+	if len(push.Branch) > BranchLimit {
+		return Decision{Repository: push.Repository}, refuse("the branch name is longer than %d bytes", BranchLimit)
+	}
 	decision := Decision{Repository: push.Repository, Branch: push.Branch}
 	if err := OwnsBranch(push.Prefix, push.Branch); err != nil {
 		return decision, err

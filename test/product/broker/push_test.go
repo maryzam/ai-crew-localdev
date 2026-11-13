@@ -288,6 +288,9 @@ func TestAStalledUploadDoesNotBlockOtherRuns(t *testing.T) {
 	if status, _ := post(t, queued, "/github/push?branch=ai/check/feature", "", "application/octet-stream", "second upload"); status != 0 {
 		t.Fatalf("a second push of the same run did not wait for the first: %d", status)
 	}
+	if _, err := queued.Get("http://run/github/heads"); err == nil {
+		t.Fatal("a branch listing of the same run did not wait for its push")
+	}
 	if spooled, _ := filepath.Glob(filepath.Join(p.host.data, "ai-crew", "broker", "git", "bundle-*")); len(spooled) != 1 {
 		t.Fatalf("the run holds %d spooled uploads on the host instead of one", len(spooled))
 	}
@@ -312,5 +315,37 @@ func TestPushIsBlockedWhenTheAuditCannotRecordIt(t *testing.T) {
 	}
 	if status, _ := p.push("ai/check/feature", bundle); status != http.StatusServiceUnavailable || p.published("ai/check/feature") != "" {
 		t.Fatalf("a push happened without a durable audit record: %d", status)
+	}
+}
+
+func TestOneRunCannotFillTheAuditForOtherRuns(t *testing.T) {
+	t.Setenv("AI_CREW_RUN_AUDIT_BYTES", "4096")
+	p := startPublishing(t)
+	auditPath := filepath.Join(p.host.evidence, "runs", "run-a", evidence.AuditFile)
+	endless := strings.Repeat("x", 1000)
+	if status, body := p.push("ai/check/"+endless, "bundle"); status != http.StatusForbidden || !strings.Contains(body, "longer than") {
+		t.Fatalf("an oversized branch name was not refused: %d %s", status, body)
+	}
+	if recorded, err := os.ReadFile(auditPath); err != nil || strings.Contains(string(recorded), endless) {
+		t.Fatalf("the audit holds the oversized branch name: %v", err)
+	}
+	status, body := http.StatusOK, ""
+	for attempt := 0; attempt < 200 && status == http.StatusOK; attempt++ {
+		status, body = post(t, p.client, "/github/token", "", "", "")
+	}
+	if status != http.StatusServiceUnavailable || !strings.Contains(body, "audit budget") {
+		t.Fatalf("the run kept receiving tokens past its audit budget: %d %s", status, body)
+	}
+	if status, _ := post(t, p.client, "/github/token", "", "", ""); status != http.StatusServiceUnavailable {
+		t.Fatalf("a run past its audit budget received a token: %d", status)
+	}
+	if names := p.audit(); strings.Count(names, "audit.budget_spent") != 1 {
+		t.Fatalf("the spent budget was not recorded exactly once: %s", names)
+	}
+	if info, err := os.Stat(auditPath); err != nil || info.Size() > 2*4096 {
+		t.Fatalf("the run's audit grew past its budget: %v", err)
+	}
+	if status, body := post(t, runClient(p.host.register("run-b")), "/github/token", "", "", ""); status != http.StatusOK {
+		t.Fatalf("one run's spent audit budget stopped another run: %d %s", status, body)
 	}
 }
