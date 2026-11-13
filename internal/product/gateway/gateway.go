@@ -137,8 +137,8 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 		return Decision{Repository: push.Repository}, refuse("the branch name is longer than %d bytes", BranchLimit)
 	}
 	decision := Decision{Repository: push.Repository, Branch: push.Branch}
-	if push.Prefix == "" || !strings.HasPrefix(push.Branch, push.Prefix) || len(push.Branch) == len(push.Prefix) || !safeRef(push.Branch) {
-		return decision, refuse("branch %q is outside this run's prefix; push to %s<name>", push.Branch, push.Prefix)
+	if err := OwnsBranch(push.Prefix, push.Branch); err != nil {
+		return decision, err
 	}
 	bundle, err := g.receive(push.Bundle)
 	if err != nil {

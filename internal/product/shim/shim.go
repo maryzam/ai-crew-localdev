@@ -21,7 +21,7 @@ const (
 	RealGH        = "/usr/bin/gh"
 	requestBudget = 60 * time.Second
 	replyLimit    = 64 << 20
-	readOnlyHint  = "if that was a write, it cannot succeed here: the GitHub token in this container is read-only, and the host publishes only git pushes to this run's branch prefix"
+	readOnlyHint  = "if that was a write, it cannot succeed here: the GitHub token in this container is read-only. The host performs only git push to this run's branch prefix, gh pr create, gh pr edit, and gh pr comment"
 )
 
 type Shim struct {
@@ -82,6 +82,9 @@ func (s Shim) gitCredential(ctx context.Context, args []string) int {
 }
 
 func (s Shim) gh(ctx context.Context, args []string) int {
+	if action, hosted := hostPullAction(args); hosted {
+		return s.hostPull(ctx, action, args[2:])
+	}
 	token, err := s.githubToken(ctx)
 	if err != nil {
 		_, _ = fmt.Fprintf(s.Err, "ai: gh did not run: %v\n", err)
