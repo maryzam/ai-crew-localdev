@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,6 +123,9 @@ func TestGatewayPublishesOnlyAppendOnlyHistoryUnderTheRunsPrefix(t *testing.T) {
 	if len(write.Repositories) != 1 || write.Repositories[0] != "demo" || write.Permissions["contents"] != "write" || write.Permissions["workflows"] != "" || write.Permissions["pull_requests"] != "" || write.Permissions["administration"] != "" {
 		t.Fatalf("the push credential is wider than contents on the run's repository: %+v", write)
 	}
+	if recorded, err := os.ReadFile(filepath.Join(p.host.evidence, "runs", "run-a", evidence.AuditFile)); err != nil || strings.Contains(string(recorded), "ghs_fake") {
+		t.Fatalf("the audit holds a GitHub token: %v", err)
+	}
 	if revoked := p.github.revocations(); len(revoked) != 1 {
 		t.Fatalf("the push credential was not revoked after use: %v", revoked)
 	}
@@ -159,10 +163,20 @@ func TestGatewayRefusesBundlesThatDoNotBelongToThePublishedRepository(t *testing
 		"a bundle that needs a commit GitHub does not have": p.bundle("ai/check/feature", "--not", unpublished),
 		"a bundle with two branches":                        p.bundle("ai/check/feature", "ai/check/second", "--not", "origin/main"),
 		"a body that is not a bundle":                       "not a bundle",
+		"a bundle whose head is a tag":                      p.bundle(git(t, p.checkout, "tag", "--annotate", "--message", "tagged", "v1")+"v1", "--not", "origin/main"),
 	} {
 		if status, body := p.push("ai/check/feature", bundle); status != http.StatusForbidden || p.published("ai/check/feature") != "" {
 			t.Fatalf("%s was published: %d %s", name, status, body)
 		}
+	}
+	whole := p.bundle("ai/check/feature", "--not", "origin/main")
+	for _, branch := range []string{"main", "ai/other/feature", "ai/check/", "ai/check/../../main", "ai/check/feature.lock", "ai/check/@{1}"} {
+		if status, body := p.push(url.PathEscape(branch), whole); status != http.StatusForbidden {
+			t.Fatalf("a push to %q was not refused: %d %s", branch, status, body)
+		}
+	}
+	if heads := git(t, p.remote, "for-each-ref", "--format=%(refname)", "refs/"); heads != "refs/heads/main" {
+		t.Fatalf("a refused push changed the remote: %s", heads)
 	}
 	for _, request := range p.github.requests() {
 		if request.Permissions["contents"] == "write" {

@@ -44,7 +44,7 @@ func (a *audit) run(run, event string, data any) error {
 	return a.write(func() error { return a.root.AppendAudit(run, event, data) })
 }
 
-func (a *audit) request(run, event string, data any) error {
+func (a *audit) charged(run, event string, data any) error {
 	over := false
 	err := a.write(func() error {
 		used, err := a.root.AuditSize(run)
@@ -74,7 +74,7 @@ type modelAudit struct {
 }
 
 func (m modelAudit) Record(event modelproxy.Event) error {
-	return m.audit.request(m.run, "model."+m.agent, event)
+	return m.audit.charged(m.run, "model."+m.agent, event)
 }
 
 type refreshAudit struct {
