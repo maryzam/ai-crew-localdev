@@ -53,6 +53,8 @@ type Gateway struct {
 	budget  limits
 	mu      sync.Mutex
 	mirrors map[string]*sync.Mutex
+	checked sync.Once
+	missing error
 }
 
 type Push struct {
@@ -71,7 +73,7 @@ type Decision struct {
 	New        string `json:"new"`
 }
 
-func New(ctx context.Context, options Options) (*Gateway, error) {
+func New(options Options) (*Gateway, error) {
 	if options.Remote.Scheme != "https" && options.Remote.Scheme != "file" {
 		return nil, fmt.Errorf("the GitHub remote %s must use https", options.Remote)
 	}
@@ -93,11 +95,16 @@ func New(ctx context.Context, options Options) (*Gateway, error) {
 			}
 		}
 	}
-	return g, g.requireGit(ctx)
+	return g, nil
 }
 
-func (g *Gateway) requireGit(ctx context.Context) error {
-	reported, err := g.trusted("", "", localBudget).run(ctx, g.dir, "version")
+func (g *Gateway) usable() error {
+	g.checked.Do(func() { g.missing = g.requireGit() })
+	return g.missing
+}
+
+func (g *Gateway) requireGit() error {
+	reported, err := g.trusted("", "", localBudget).run(context.Background(), g.dir, "version")
 	var major, minor int
 	if _, scanned := fmt.Sscanf(reported, "git version %d.%d", &major, &minor); err != nil || scanned != nil {
 		return errors.Join(errors.New("the write gateway needs git on the host"), err, scanned)
@@ -176,7 +183,7 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 }
 
 func (g *Gateway) withFreshMirror(ctx context.Context, repository, readToken string, use func(mirror string) error) error {
-	if err := github.ValidateRepository(repository); err != nil {
+	if err := errors.Join(g.usable(), github.ValidateRepository(repository)); err != nil {
 		return err
 	}
 	g.mu.Lock()

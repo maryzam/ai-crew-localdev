@@ -77,19 +77,20 @@ func (g *githubAccess) servePull(action string) http.HandlerFunc {
 		var refusal gateway.Refusal
 		if errors.As(err, &refusal) {
 			record.Reason = refusal.Reason
-			if recorded := g.daemon.audit.request(g.spec.Run, "github.pull_refused", record); recorded != nil {
+			if recorded := g.daemon.audit.charged(g.spec.Run, "github.pull_refused", record); recorded != nil {
 				http.Error(w, "ai broker: "+unrecorded(recorded).Error(), http.StatusServiceUnavailable)
 				return
 			}
 			http.Error(w, "ai broker: refused: "+refusal.Reason, http.StatusForbidden)
 			return
 		}
+		authorized := false
 		if err == nil {
-			err = g.writePull(acting, app, write, &record)
+			authorized, err = g.writePull(acting, app, write, &record)
 		}
 		if err != nil {
 			record.Reason = err.Error()
-			g.fail(w, "github.pull_failed", record)
+			g.fail(w, "github.pull_failed", record, authorized)
 			return
 		}
 		reply(w, map[string]any{"outcome": record.Outcome, "number": record.Number, "url": record.URL})
@@ -174,17 +175,17 @@ func (g *githubAccess) findPull(ctx context.Context, app *github.App, read githu
 	return target, true, gateway.OwnsPull(g.spec.Repository, g.spec.Branch, target)
 }
 
-func (g *githubAccess) writePull(ctx context.Context, app *github.App, write pullWrite, record *pullRecord) error {
-	if err := g.daemon.audit.request(g.spec.Run, "github.pull_authorized", record); err != nil {
-		return err
+func (g *githubAccess) writePull(ctx context.Context, app *github.App, write pullWrite, record *pullRecord) (authorized bool, err error) {
+	if err := g.daemon.audit.charged(g.spec.Run, "github.pull_authorized", record); err != nil {
+		return false, err
 	}
 	token, err := app.PullToken(ctx, g.spec.Repository)
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer g.revoke(token)
 	if record.Number, record.URL, err = write(ctx, app, token); err != nil {
-		return err
+		return true, err
 	}
-	return g.daemon.audit.request(g.spec.Run, "github.pull_written", record)
+	return true, g.daemon.audit.run(g.spec.Run, "github.pull_written", record)
 }

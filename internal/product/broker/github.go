@@ -77,7 +77,7 @@ func (g *githubAccess) serveHeads(w http.ResponseWriter, r *http.Request) {
 	}
 	heads, err := g.daemon.gateway.Heads(r.Context(), g.spec.Repository, token.Value)
 	if err != nil {
-		g.fail(w, "github.heads_failed", pushOutcome{Reason: err.Error()})
+		g.fail(w, "github.heads_failed", pushOutcome{Reason: err.Error()}, false)
 		return
 	}
 	reply(w, map[string]any{"repository": g.spec.Repository, "prefix": g.spec.Branch, "heads": heads})
@@ -100,7 +100,7 @@ func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
 	decision, err := g.daemon.gateway.Push(publishing, gateway.Push{
 		Repository: g.spec.Repository, Prefix: g.spec.Branch, Branch: r.URL.Query().Get("branch"), Bundle: r.Body, ReadToken: read.Value,
 		Authorize: func(decision gateway.Decision) (string, error) {
-			if err := g.daemon.audit.request(g.spec.Run, "github.push_authorized", decision); err != nil {
+			if err := g.daemon.audit.charged(g.spec.Run, "github.push_authorized", decision); err != nil {
 				return "", err
 			}
 			app, err := g.daemon.githubApp()
@@ -117,16 +117,16 @@ func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
 	var refusal gateway.Refusal
 	switch {
 	case errors.As(err, &refusal):
-		if recorded := g.daemon.audit.request(g.spec.Run, "github.push_refused", pushOutcome{Decision: decision, Reason: refusal.Reason}); recorded != nil {
+		if recorded := g.daemon.audit.charged(g.spec.Run, "github.push_refused", pushOutcome{Decision: decision, Reason: refusal.Reason}); recorded != nil {
 			http.Error(w, "ai broker: "+auditFailure, http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, "ai broker: push refused: "+refusal.Reason, http.StatusForbidden)
 	case err != nil:
-		g.fail(w, "github.push_failed", pushOutcome{Decision: decision, Reason: err.Error()})
+		g.fail(w, "github.push_failed", pushOutcome{Decision: decision, Reason: err.Error()}, write.Value != "")
 	default:
 		if write.Value != "" {
-			if recorded := g.daemon.audit.request(g.spec.Run, "github.pushed", decision); recorded != nil {
+			if recorded := g.daemon.audit.run(g.spec.Run, "github.pushed", decision); recorded != nil {
 				http.Error(w, "ai broker: the branch was published, but the host could not record it in the run's audit", http.StatusServiceUnavailable)
 				return
 			}
@@ -150,13 +150,17 @@ func (g *githubAccess) revoke(token github.Token) {
 		err = app.Revoke(revoking, token)
 	}
 	if err != nil {
-		_ = g.daemon.audit.request(g.spec.Run, "github.revoke_failed", map[string]string{"reason": err.Error()})
+		_ = g.daemon.audit.run(g.spec.Run, "github.revoke_failed", map[string]string{"reason": err.Error()})
 	}
 }
 
-func (g *githubAccess) fail(w http.ResponseWriter, event string, outcome any) {
+func (g *githubAccess) fail(w http.ResponseWriter, event string, outcome any, authorized bool) {
 	status := http.StatusBadGateway
-	if err := g.daemon.audit.request(g.spec.Run, event, outcome); err != nil {
+	record := g.daemon.audit.charged
+	if authorized {
+		record = g.daemon.audit.run
+	}
+	if err := record(g.spec.Run, event, outcome); err != nil {
 		status = http.StatusServiceUnavailable
 	}
 	http.Error(w, "ai broker: "+hostFailure, status)
@@ -167,7 +171,7 @@ func (g *githubAccess) obtain(ctx context.Context, event string) (github.Token, 
 	defer g.mu.Unlock()
 	token, minted, status, err := g.current(ctx)
 	if err != nil {
-		if recorded := g.daemon.audit.request(g.spec.Run, "github.refused", map[string]string{"reason": err.Error()}); recorded != nil {
+		if recorded := g.daemon.audit.charged(g.spec.Run, "github.refused", map[string]string{"reason": err.Error()}); recorded != nil {
 			return github.Token{}, http.StatusServiceUnavailable, unrecorded(recorded)
 		}
 		if status != http.StatusForbidden {
@@ -175,7 +179,7 @@ func (g *githubAccess) obtain(ctx context.Context, event string) (github.Token, 
 		}
 		return github.Token{}, status, err
 	}
-	if err := g.daemon.audit.request(g.spec.Run, event, githubRelease{Token: token, Minted: minted}); err != nil {
+	if err := g.daemon.audit.charged(g.spec.Run, event, githubRelease{Token: token, Minted: minted}); err != nil {
 		return github.Token{}, http.StatusServiceUnavailable, unrecorded(err)
 	}
 	g.held = token

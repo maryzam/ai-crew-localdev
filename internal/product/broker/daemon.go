@@ -122,7 +122,7 @@ func New(registry agents.Registry) (*Daemon, error) {
 	}
 	memoryMiB, _ := strconv.Atoi(os.Getenv("AI_CREW_GIT_MEMORY_MIB"))
 	cpuSeconds, _ := strconv.Atoi(os.Getenv("AI_CREW_GIT_CPU_SECONDS"))
-	if d.gateway, err = gateway.New(context.Background(), gateway.Options{Dir: filepath.Join(d.stateDir, "git"), Remote: githubRemote, MemoryMiB: memoryMiB, CPUSeconds: cpuSeconds}); err != nil {
+	if d.gateway, err = gateway.New(gateway.Options{Dir: filepath.Join(d.stateDir, "git"), Remote: githubRemote, MemoryMiB: memoryMiB, CPUSeconds: cpuSeconds}); err != nil {
 		return nil, err
 	}
 	return d, nil
