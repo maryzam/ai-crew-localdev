@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
+	"github.com/maryzam/ai-crew-localdev/internal/product/gateway"
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
@@ -62,6 +64,7 @@ type Daemon struct {
 	githubAPI  *url.URL
 	githubMu   sync.Mutex
 	github     *github.App
+	gateway    *gateway.Gateway
 }
 
 func New(registry agents.Registry) (*Daemon, error) {
@@ -85,7 +88,7 @@ func New(registry agents.Registry) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Daemon{registry: registry, root: root, audit: &audit{root: root}, runtimeDir: runtimeDir, configDir: configDir, stateDir: filepath.Join(data, "broker"), upstreams: map[string]*url.URL{}, runs: map[string]*runServer{}}
+	d := &Daemon{registry: registry, root: root, audit: &audit{root: root, runBudget: DefaultRunAuditBudget, spent: map[string]bool{}}, runtimeDir: runtimeDir, configDir: configDir, stateDir: filepath.Join(data, "broker"), upstreams: map[string]*url.URL{}, runs: map[string]*runServer{}}
 	for agent, origin := range defaultUpstreams {
 		if override := os.Getenv("AI_CREW_" + strings.ToUpper(agent) + "_UPSTREAM"); override != "" {
 			origin = override
@@ -93,6 +96,9 @@ func New(registry agents.Registry) (*Daemon, error) {
 		if d.upstreams[agent], err = url.Parse(origin); err != nil {
 			return nil, fmt.Errorf("%s upstream: %w", agent, err)
 		}
+	}
+	if override, _ := strconv.ParseInt(os.Getenv("AI_CREW_RUN_AUDIT_BYTES"), 10, 64); override > 0 {
+		d.audit.runBudget = override
 	}
 	githubAPI := github.DefaultAPI
 	if override := os.Getenv("AI_CREW_GITHUB_API"); override != "" {
@@ -105,6 +111,19 @@ func New(registry agents.Registry) (*Daemon, error) {
 		if err := securefile.EnsureOwnerOnlyDir(dir); err != nil {
 			return nil, err
 		}
+	}
+	remote := gateway.DefaultRemote
+	if override := os.Getenv("AI_CREW_GITHUB_REMOTE"); override != "" {
+		remote = override
+	}
+	githubRemote, err := url.Parse(remote)
+	if err != nil {
+		return nil, fmt.Errorf("GitHub remote: %w", err)
+	}
+	memoryMiB, _ := strconv.Atoi(os.Getenv("AI_CREW_GIT_MEMORY_MIB"))
+	cpuSeconds, _ := strconv.Atoi(os.Getenv("AI_CREW_GIT_CPU_SECONDS"))
+	if d.gateway, err = gateway.New(gateway.Options{Dir: filepath.Join(d.stateDir, "git"), Remote: githubRemote, MemoryMiB: memoryMiB, CPUSeconds: cpuSeconds}); err != nil {
+		return nil, err
 	}
 	return d, nil
 }

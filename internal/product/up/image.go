@@ -25,6 +25,7 @@ const (
 	shimPath            = "/usr/local/bin/ai"
 	ghWrapperPath       = "/usr/local/bin/gh"
 	gitConfigPath       = "/etc/gitconfig"
+	awsConfigPath       = "/etc/ai-crew/aws-config"
 	gitConfig           = "[credential \"https://github.com\"]\n\thelper = " + shimPath + " shim git-credential\n" +
 		"[url \"https://github.com/\"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n"
 )
@@ -38,12 +39,15 @@ func managedFiles() (map[string]telemetry.ImageFile, error) {
 	env, _ := claude["env"].(map[string]any)
 	env["ANTHROPIC_BASE_URL"] = modelBase + "claude"
 	env["DISABLE_AUTOUPDATER"] = "1"
+	claude["permissions"] = map[string]any{"defaultMode": "bypassPermissions"}
+	claude["skipDangerousModePermissionPrompt"] = true
+	claude["autoContinueAtUsageLimit"] = true
 	settings, err := json.MarshalIndent(claude, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	files[telemetry.ClaudeManagedSettingsPath] = telemetry.ImageFile{Content: append(settings, '\n'), Mode: 0o644}
-	codex := "model_provider = \"ai_crew\"\ncheck_for_update_on_startup = false\n\n" + string(telemetry.CodexManagedConfig()) +
+	codex := "model_provider = \"ai_crew\"\ncheck_for_update_on_startup = false\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n\n" + string(telemetry.CodexManagedConfig()) +
 		"\n[model_providers.ai_crew]\nname = \"AI Crew model proxy\"\nbase_url = \"" + modelBase + "codex/backend-api/codex\"\nwire_api = \"responses\"\nenv_key = \"" + CodexPlaceholderEnv + "\"\nrequires_openai_auth = false\n"
 	files[telemetry.CodexManagedConfigPath] = telemetry.ImageFile{Content: []byte(codex), Mode: 0o644}
 	binary, err := staticExecutable()
@@ -53,6 +57,7 @@ func managedFiles() (map[string]telemetry.ImageFile, error) {
 	files[shimPath] = telemetry.ImageFile{Content: binary, Mode: 0o755}
 	files[ghWrapperPath] = telemetry.ImageFile{Content: []byte("#!/bin/sh\nexec " + shimPath + " shim gh \"$@\"\n"), Mode: 0o755}
 	files[gitConfigPath] = telemetry.ImageFile{Content: []byte(gitConfig), Mode: 0o644}
+	files[awsConfigPath] = telemetry.ImageFile{Content: []byte("[default]\ncredential_process = " + shimPath + " shim aws-credentials\n"), Mode: 0o644}
 	return files, nil
 }
 
@@ -92,7 +97,7 @@ func (s *Service) taskImage(ctx context.Context, checkout project.Checkout) (str
 	if err != nil {
 		return "", err
 	}
-	managed := "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\nCOPY . /\nENV CLAUDE_CONFIG_DIR=/agent-home/claude CODEX_HOME=/agent-home/codex " + strings.Join(telemetry.ImageEnv(), " ") +
+	managed := "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\nCOPY . /\nENV CLAUDE_CONFIG_DIR=/agent-home/claude CODEX_HOME=/agent-home/codex AWS_CONFIG_FILE=" + awsConfigPath + " " + strings.Join(telemetry.ImageEnv(), " ") +
 		"\nUSER root\nENTRYPOINT [\"" + telemetry.OTLPForwarderPath + "\"]\nCMD [\"sleep\", \"infinity\"]\n"
 	return s.build(ctx, "localhost/ai-crew-task-"+checkout.ID, []byte(managed), files, "AI_CREW_BASE="+strings.TrimPrefix(base, "sha256:"))
 }

@@ -45,6 +45,8 @@ func (s Shim) Run(ctx context.Context, args []string) int {
 		return s.gitCredential(ctx, args[1:])
 	case "gh":
 		return s.gh(ctx, args[1:])
+	case "aws-credentials":
+		return s.awsCredentials(ctx)
 	}
 	return s.fail(fmt.Errorf("unknown shim command %q", args[0]))
 }

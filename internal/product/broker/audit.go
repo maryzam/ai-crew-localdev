@@ -9,14 +9,22 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
 )
 
-const refreshJournal = "refresh.jsonl"
+const (
+	refreshJournal        = "refresh.jsonl"
+	DefaultRunAuditBudget = 256 << 20
+)
 
-var ErrAuditStopped = errors.New("audit storage failed; fix the evidence volume and restart the broker")
+var (
+	ErrAuditStopped   = errors.New("audit storage failed; fix the evidence volume and restart the broker")
+	ErrRunAuditBudget = errors.New("this run has used its audit budget, so the host releases and publishes nothing more for it; start a new run")
+)
 
 type audit struct {
-	root   *evidence.Root
-	mu     sync.Mutex
-	broken bool
+	root      *evidence.Root
+	runBudget int64
+	mu        sync.Mutex
+	broken    bool
+	spent     map[string]bool
 }
 
 func (a *audit) write(append func() error) error {
@@ -36,6 +44,29 @@ func (a *audit) run(run, event string, data any) error {
 	return a.write(func() error { return a.root.AppendAudit(run, event, data) })
 }
 
+func (a *audit) charged(run, event string, data any) error {
+	over := false
+	err := a.write(func() error {
+		used, err := a.root.AuditSize(run)
+		if err != nil {
+			return err
+		}
+		if used < a.runBudget {
+			return a.root.AppendAudit(run, event, data)
+		}
+		over = true
+		if a.spent[run] {
+			return nil
+		}
+		a.spent[run] = true
+		return a.root.AppendAudit(run, "audit.budget_spent", map[string]int64{"bytes": used, "budget": a.runBudget})
+	})
+	if err == nil && over {
+		return ErrRunAuditBudget
+	}
+	return err
+}
+
 type modelAudit struct {
 	audit *audit
 	run   string
@@ -43,7 +74,7 @@ type modelAudit struct {
 }
 
 func (m modelAudit) Record(event modelproxy.Event) error {
-	return m.audit.run(m.run, "model."+m.agent, event)
+	return m.audit.charged(m.run, "model."+m.agent, event)
 }
 
 type refreshAudit struct {
