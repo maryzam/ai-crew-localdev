@@ -20,13 +20,14 @@ import (
 const (
 	RealGH        = "/usr/bin/gh"
 	requestBudget = 60 * time.Second
-	replyLimit    = 64 << 10
-	readOnlyHint  = "the GitHub token in this container is read-only, so a write cannot succeed here"
+	replyLimit    = 64 << 20
+	readOnlyHint  = "if that was a write, it cannot succeed here: the GitHub token in this container is read-only. The host performs only git push to this run's branch prefix, gh pr create, gh pr edit, and gh pr comment"
 )
 
 type Shim struct {
 	Socket string
 	GH     string
+	GitDir string
 	In     io.Reader
 	Out    io.Writer
 	Err    io.Writer
@@ -45,6 +46,8 @@ func (s Shim) Run(ctx context.Context, args []string) int {
 		return s.gitCredential(ctx, args[1:])
 	case "gh":
 		return s.gh(ctx, args[1:])
+	case "git-remote":
+		return s.gitRemote(ctx, args[1:])
 	case "aws-credentials":
 		return s.awsCredentials(ctx)
 	}
@@ -79,6 +82,9 @@ func (s Shim) gitCredential(ctx context.Context, args []string) int {
 }
 
 func (s Shim) gh(ctx context.Context, args []string) int {
+	if action, hosted := hostPullAction(args); hosted {
+		return s.hostPull(ctx, action, args[2:])
+	}
 	token, err := s.githubToken(ctx)
 	if err != nil {
 		_, _ = fmt.Fprintf(s.Err, "ai: gh did not run: %v\n", err)
@@ -104,7 +110,7 @@ func (s Shim) githubToken(ctx context.Context) (string, error) {
 	var reply struct {
 		Token string `json:"token"`
 	}
-	if err := s.post(ctx, "/github/token", &reply); err != nil {
+	if err := s.call(ctx, http.MethodPost, "/github/token", nil, requestBudget, &reply); err != nil {
 		return "", err
 	}
 	if reply.Token == "" {
@@ -113,11 +119,11 @@ func (s Shim) githubToken(ctx context.Context) (string, error) {
 	return reply.Token, nil
 }
 
-func (s Shim) post(ctx context.Context, path string, out any) error {
-	client := &http.Client{Timeout: requestBudget, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+func (s Shim) call(ctx context.Context, method, path string, payload io.Reader, budget time.Duration, out any) error {
+	client := &http.Client{Timeout: budget, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", s.Socket)
 	}}}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://run"+path, nil)
+	request, err := http.NewRequestWithContext(ctx, method, "http://run"+path, payload)
 	if err != nil {
 		return err
 	}
@@ -126,12 +132,18 @@ func (s Shim) post(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("the host broker is unreachable: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(response.Body, replyLimit))
+	answer, err := io.ReadAll(io.LimitReader(response.Body, replyLimit+1))
 	if err != nil {
 		return err
 	}
-	if response.StatusCode != http.StatusOK {
-		return errors.New(strings.TrimSpace(string(body)))
+	if len(answer) > replyLimit {
+		return fmt.Errorf("the host broker's reply is larger than %d MiB", replyLimit>>20)
 	}
-	return json.Unmarshal(body, out)
+	if response.StatusCode != http.StatusOK {
+		return errors.New(strings.TrimSpace(string(answer)))
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(answer, out)
 }

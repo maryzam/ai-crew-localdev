@@ -181,7 +181,8 @@ func newOperator(t *testing.T) *operator {
 	}
 	o.env = append(os.Environ(), "XDG_DATA_HOME="+o.data, "XDG_CONFIG_HOME="+filepath.Join(base, "config"), "XDG_RUNTIME_DIR="+filepath.Join(base, "rt"),
 		"PATH="+filepath.Join(base, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate, "AI_CREW_GITHUB_API="+o.installGitHubApp())
+		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate, "AI_CREW_GITHUB_API="+o.installGitHubApp(),
+		"AI_CREW_GITHUB_REMOTE=file://"+filepath.Join(base, "remote"))
 	o.publishClaudeLogin()
 	if out, err := exec.Command("git", "init", "-q", o.checkout).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
@@ -199,7 +200,11 @@ func (o *operator) installGitHubApp() string {
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"token": githubToken, "expires_at": time.Now().Add(time.Hour).UTC(), "permissions": map[string]string{"metadata": "read", "contents": "read"}, "repositories": []map[string]string{{"full_name": "example/demo"}}})
+		var asked struct {
+			Permissions map[string]string `json:"permissions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&asked)
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": githubToken, "expires_at": time.Now().Add(time.Hour).UTC(), "permissions": asked.Permissions, "repositories": []map[string]string{{"full_name": "example/demo"}}})
 	}))
 	o.t.Cleanup(server.Close)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
