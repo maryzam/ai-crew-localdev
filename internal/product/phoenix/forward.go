@@ -42,7 +42,7 @@ func (v View) Follow(ctx context.Context, telemetryPath string) Forwarded {
 			defer cancel()
 			offset = v.forward(draining, client, telemetryPath, offset, &done)
 			if info, err := os.Stat(telemetryPath); err == nil {
-				done.PendingBytes = info.Size() - offset
+				done.PendingBytes = max(info.Size()-offset, 0)
 			}
 			return done
 		case <-time.After(pollInterval):
