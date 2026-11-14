@@ -32,7 +32,7 @@ func startAWSHost(t *testing.T) awsHost {
 	base := filepath.Dir(h.podman)
 	script := "#!/bin/sh\ncd \"" + base + "\"\necho \"$*\" >>aws-calls\nidentity=\"\"\n" +
 		"while [ $# -gt 0 ]; do [ \"$1\" = --source-identity ] && identity=\"$2\"; shift; done\n" +
-		"[ -e aws-fails ] && { echo \"AccessDenied reading /home/operator/.aws/credentials\" >&2; exit 254; }\n" +
+		"[ -e aws-fails ] && { echo \"AccessDenied reading /home/user/.aws/credentials\" >&2; exit 254; }\n" +
 		"assumed=\"arn:aws:sts::123456789012:assumed-role/reader/ai-crew-$identity\"\n" +
 		"[ -e aws-other-role ] && assumed=\"arn:aws:sts::123456789012:assumed-role/admin/ai-crew-$identity\"\n" +
 		"[ -e aws-other-identity ] && identity=someone-else\n" +
@@ -142,7 +142,7 @@ func TestAWSSessionIsWithheldWhenItIsNotTheOneRequestedOrCannotBeAudited(t *test
 		a.behave(t, marker, true)
 		client := runClient(a.run(t, "run-"+string(rune('a'+serial)), awsRole))
 		status, body := post(t, client, "/aws/credentials", "", "", "")
-		if status != http.StatusBadGateway || strings.Contains(body, awsSecret) || strings.Contains(body, "/home/operator") || strings.Contains(body, "admin") {
+		if status != http.StatusBadGateway || strings.Contains(body, awsSecret) || strings.Contains(body, "/home/user") || strings.Contains(body, "admin") {
 			t.Fatalf("with %s the session was released or host details reached the container: %d %s", marker, status, body)
 		}
 		a.behave(t, marker, false)
