@@ -213,7 +213,10 @@ func (a *App) send(ctx context.Context, bearer, method, path string, body any, w
 		}
 		payload = bytes.NewReader(encoded)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, a.api.JoinPath(path).String(), payload)
+	path, query, _ := strings.Cut(path, "?")
+	target := a.api.JoinPath(path)
+	target.RawQuery = query
+	request, err := http.NewRequestWithContext(ctx, method, target.String(), payload)
 	if err != nil {
 		return err
 	}
