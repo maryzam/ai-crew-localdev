@@ -1,6 +1,6 @@
 # Running Agents with `ai`
 
-**Scope: the one path from a fresh checkout to Claude Code or Codex working in a task container with the greenfield `ai` command.** Login details are in [Agent Login](login.md) and evidence details in [Telemetry and Wire Capture](telemetry.md). The legacy `ai-agent` commands are described in the [CLI Reference](cli-reference.md).
+**Scope: the one path from a fresh checkout to Claude Code or Codex working in a task container.** Login details are in [Agent Login](login.md) and evidence details in [Telemetry and Wire Capture](telemetry.md).
 
 ## What you get
 
@@ -16,8 +16,7 @@
 You need Linux, rootless Podman, Git 2.46 or newer, and Go to build the tool. For AWS access the host also needs the `aws` CLI, signed in as someone who may assume the project's role.
 
 ```text
-make build-ai
-install -m 0755 bin/ai ~/.local/bin/ai
+make install
 ```
 
 ## Host setup, once

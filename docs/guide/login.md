@@ -1,6 +1,6 @@
 # Agent Login
 
-**Scope: creating the broker-held subscription login for Claude Code and Codex with the greenfield `ai` command.** The legacy `ai-agent` commands are described in the [CLI Reference](cli-reference.md).
+**Scope: creating the broker-held subscription login for Claude Code and Codex.**
 
 ## `ai login`
 

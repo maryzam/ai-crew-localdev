@@ -1,8 +1,6 @@
 # Telemetry and Wire Capture
 
-**Scope: reading a run's evidence with the greenfield `ai` command.** The legacy `ai-agent logs` command is described in the [CLI Reference](cli-reference.md).
-
-`ai up` does not exist yet, so no real run records this evidence until it lands. The storage, the commands, and the agent settings below are ready for it.
+**Scope: reading a run's evidence.** Starting a run is covered in [Running Agents with `ai`](ai.md).
 
 ## What is stored
 
@@ -10,9 +8,10 @@ Every path is under `${XDG_DATA_HOME:-~/.local/share}/ai-crew/evidence`, and eve
 
 | Path | Contents | Pruned |
 |------|----------|--------|
-| `runs/<run>/otel.jsonl` | Everything the native CLIs emit over OpenTelemetry, with host-stamped `ai.*` context | Yes |
+| `runs/<run>/audit.jsonl` | Every credential release, refusal, and host action, written before it takes effect | No |
+| `runs/<run>/otel.jsonl` | Everything the native CLIs emit over OpenTelemetry and every hook payload, with host-stamped `ai.*` context | Yes |
 | `runs/<run>/wire/` | Exact model requests and responses, when wire capture is on | Yes |
-| `runs/<run>/run.jsonl` | Telemetry and capture counters | No |
+| `runs/<run>/run.jsonl` | Container lifecycle, usage limits, waits and resumes, and telemetry, capture, and Phoenix counters | No |
 | `pruning.jsonl` | One record for each deletion, written after the data is set aside and before it is removed; an interrupted prune is finished and recorded by the next one | No |
 
 ## `ai logs`
@@ -21,7 +20,7 @@ Every path is under `${XDG_DATA_HOME:-~/.local/share}/ai-crew/evidence`, and eve
 ai logs [run-id]
 ```
 
-Shows the latest run or the one you name: stored records, receiver losses, capture counts and losses, and one usage row per agent, session, and model with tokens, cache reads and writes, cache hit share, and estimated cost. A value a CLI did not report shows as `-` rather than zero. Claude Code reports an estimated cost; Codex reports none.
+Shows the latest run or the one you name: stored records, receiver losses, capture counts and losses, what was forwarded to Phoenix, and one usage row per agent, session, and model with tokens, cache reads and writes, cache hit share, and estimated cost. A value a CLI did not report shows as `-` rather than zero. Claude Code reports an estimated cost; Codex reports none.
 
 ## `ai capture`
 
@@ -46,7 +45,7 @@ Authentication headers, cookies, and URL query strings are never stored. Capture
 
 | Situation | Limit | What happens |
 |-----------|-------|--------------|
-| All telemetry and capture | 50 GiB | Before each run, `ai up` will delete and record the oldest finished runs' `otel.jsonl` and `wire/`, and refuse to start if active runs alone exceed the budget |
+| All telemetry and capture | 50 GiB | Before each run, `ai up` deletes and records the oldest finished runs' `otel.jsonl` and `wire/`, and refuses to start if active runs alone exceed the budget |
 | Free space on the evidence volume | 1 GiB | Telemetry and capture stop and are counted as failed; the agent keeps working |
 | One request or response body | 64 MiB | The traffic passes untouched; only the first 64 MiB is kept and the exchange is marked incomplete |
 | Bodies held in memory | About 256 MiB across running requests | The traffic passes untouched; further bytes are not kept and those exchanges are marked incomplete |
