@@ -50,6 +50,8 @@ func (s Shim) Run(ctx context.Context, args []string) int {
 		return s.gitRemote(ctx, args[1:])
 	case "aws-credentials":
 		return s.awsCredentials(ctx)
+	case "hook":
+		return s.hook(ctx, args[1:])
 	}
 	return s.fail(fmt.Errorf("unknown shim command %q", args[0]))
 }
@@ -120,12 +122,19 @@ func (s Shim) githubToken(ctx context.Context) (string, error) {
 }
 
 func (s Shim) call(ctx context.Context, method, path string, payload io.Reader, budget time.Duration, out any) error {
+	return s.exchange(ctx, method, path, "", payload, budget, out)
+}
+
+func (s Shim) exchange(ctx context.Context, method, path, contentType string, payload io.Reader, budget time.Duration, out any) error {
 	client := &http.Client{Timeout: budget, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", s.Socket)
 	}}}
 	request, err := http.NewRequestWithContext(ctx, method, "http://run"+path, payload)
 	if err != nil {
 		return err
+	}
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
 	}
 	response, err := client.Do(request)
 	if err != nil {

@@ -33,6 +33,31 @@ const (
 	remoteHelperPath = "/usr/local/bin/git-remote-" + shim.RemoteScheme
 )
 
+var (
+	claudeHookEvents = []string{"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
+		"SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Notification", "Stop", "StopFailure"}
+	codexHookEvents = []string{"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Stop"}
+)
+
+func hookCommand(agent string) string { return shimPath + " shim hook " + agent }
+
+func claudeHooks() map[string]any {
+	recorded := []any{map[string]any{"hooks": []any{map[string]string{"type": "command", "command": hookCommand("claude")}}}}
+	hooks := map[string]any{}
+	for _, event := range claudeHookEvents {
+		hooks[event] = recorded
+	}
+	return hooks
+}
+
+func codexHooks() string {
+	var hooks strings.Builder
+	for _, event := range codexHookEvents {
+		hooks.WriteString("\n[[hooks." + event + "]]\n[[hooks." + event + ".hooks]]\ntype = \"command\"\ncommand = \"" + hookCommand("codex") + "\"\n")
+	}
+	return hooks.String()
+}
+
 func managedFiles() (map[string]telemetry.ImageFile, error) {
 	files := telemetry.ImageFiles()
 	var claude map[string]any
@@ -45,13 +70,14 @@ func managedFiles() (map[string]telemetry.ImageFile, error) {
 	claude["permissions"] = map[string]any{"defaultMode": "bypassPermissions"}
 	claude["skipDangerousModePermissionPrompt"] = true
 	claude["autoContinueAtUsageLimit"] = true
+	claude["hooks"] = claudeHooks()
 	settings, err := json.MarshalIndent(claude, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	files[telemetry.ClaudeManagedSettingsPath] = telemetry.ImageFile{Content: append(settings, '\n'), Mode: 0o644}
 	codex := "model_provider = \"ai_crew\"\ncheck_for_update_on_startup = false\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n\n" + string(telemetry.CodexManagedConfig()) +
-		"\n[model_providers.ai_crew]\nname = \"AI Crew model proxy\"\nbase_url = \"" + modelBase + "codex/backend-api/codex\"\nwire_api = \"responses\"\nenv_key = \"" + CodexPlaceholderEnv + "\"\nrequires_openai_auth = false\n"
+		"\n[model_providers.ai_crew]\nname = \"AI Crew model proxy\"\nbase_url = \"" + modelBase + "codex/backend-api/codex\"\nwire_api = \"responses\"\nenv_key = \"" + CodexPlaceholderEnv + "\"\nrequires_openai_auth = false\n" + codexHooks()
 	files[telemetry.CodexManagedConfigPath] = telemetry.ImageFile{Content: []byte(codex), Mode: 0o644}
 	binary, err := staticExecutable()
 	if err != nil {
