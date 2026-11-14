@@ -24,11 +24,13 @@ type UsageLimit struct {
 }
 
 type limitWatch struct {
-	agent   string
-	next    http.Handler
-	record  func(event string, limit UsageLimit) error
-	mu      sync.Mutex
-	limited bool
+	agent    string
+	next     http.Handler
+	record   func(event string, limit UsageLimit) error
+	mu       sync.Mutex
+	requests int
+	limited  bool
+	refused  int
 }
 
 func (d *Daemon) watchLimits(run, agent string, next http.Handler) http.Handler {
@@ -38,6 +40,10 @@ func (d *Daemon) watchLimits(run, agent string, next http.Handler) http.Handler 
 }
 
 func (l *limitWatch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	l.mu.Lock()
+	l.requests++
+	started := l.requests
+	l.mu.Unlock()
 	seen := &observedResponse{ResponseWriter: w}
 	l.next.ServeHTTP(seen, r)
 	limit, refused := l.refusal(seen)
@@ -47,9 +53,9 @@ func (l *limitWatch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch {
 	case refused:
-		l.limited = true
+		l.limited, l.refused = true, l.requests
 		err = l.record(UsageLimitEvent, limit)
-	case generated && l.limited:
+	case generated && l.limited && started > l.refused:
 		l.limited = false
 		err = l.record(UsageLimitClearedEvent, UsageLimit{Agent: l.agent})
 	}

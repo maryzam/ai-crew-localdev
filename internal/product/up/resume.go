@@ -103,9 +103,13 @@ func (s *Service) continueAfterLimits(ctx context.Context, root *evidence.Root, 
 		wake := limit.resetAt.Add(resumeMargin)
 		note("run.limit_wait", map[string]any{"reset_at": limit.resetAt, "resume": resumes + 1})
 		_, _ = fmt.Fprintf(s.console.Err, "ai: %s hit its usage limit; resuming at %s (interrupt to cancel)\n", agent.Name, wake.Local().Format(time.RFC1123))
+		reset := time.NewTimer(time.Until(wake))
 		select {
-		case <-time.After(time.Until(wake)):
+		case <-reset.C:
 		case <-ctx.Done():
+		}
+		reset.Stop()
+		if ctx.Err() != nil {
 			note("run.limit_wait_cancelled", map[string]any{"reset_at": limit.resetAt})
 			return failure
 		}
