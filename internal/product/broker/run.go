@@ -112,7 +112,7 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	mux.Handle(githubTokenRoute, &githubAccess{daemon: d, spec: spec})
 	for agent, handler := range handlers {
 		prefix := modelRoutePrefix + agent
-		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, handler)))
+		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, d.watchLimits(spec.Run, agent, handler))))
 	}
 	statsCtx, stopStats := context.WithCancel(context.Background())
 	run := &runServer{spec: spec, dir: dir, listener: listener, recorder: recorder, stopStats: stopStats, statsDone: make(chan error, 1),

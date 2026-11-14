@@ -1,0 +1,142 @@
+//go:build integration
+
+package up_test
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	limitPrompt   = "WORK_PAST_THE_USAGE_LIMIT"
+	limitBodyText = "LIMIT-REFUSAL-BODY-TEXT"
+)
+
+func (o *operator) limitUntil(reset time.Time, stated string) {
+	o.model.mu.Lock()
+	defer o.model.mu.Unlock()
+	o.model.refuse = func(body []byte) (string, bool) {
+		return stated, bytes.Contains(body, []byte(limitPrompt)) && time.Now().Before(reset)
+	}
+}
+
+func (o *operator) runFile() string {
+	o.t.Helper()
+	runs := runDirs(o.t, o.evidence)
+	data, err := os.ReadFile(filepath.Join(o.evidence, "runs", runs[len(runs)-1], "run.jsonl"))
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestWorkContinuesInTheSameSessionAfterAUsageLimitResets(t *testing.T) {
+	o := newOperator(t)
+	if _, err := o.run("init"); err != nil {
+		t.Fatal(err)
+	}
+	o.support("claude@2.1.302\n")
+	reset := time.Now().Add(8 * time.Second)
+	o.limitUntil(reset, strconv.FormatInt(reset.Unix(), 10))
+	out, err := o.run("up", "--task", "check", "--", "claude", "-p", limitPrompt, "--output-format", "text")
+	recorded := o.runFile()
+	if err != nil || !strings.Contains(out, modelAnswer) {
+		t.Fatalf("the work did not continue after the limit reset: %v %q", err, out)
+	}
+	if time.Now().Before(reset) {
+		t.Fatal("the work finished before the limit reset")
+	}
+	for _, want := range []string{`"run.usage_limit"`, `"reset_at":"` + reset.UTC().Format("2006-01-02T15:04:05Z") + `"`, `"run.usage_limit_cleared"`} {
+		if !strings.Contains(recorded, want) {
+			t.Fatalf("the run does not record %s", want)
+		}
+	}
+	if strings.Contains(recorded, limitBodyText) {
+		t.Fatal("the run file holds the refusal's body")
+	}
+
+	o.model.finalRefusals = true
+	reset = time.Now().Add(8 * time.Second)
+	o.limitUntil(reset, strconv.FormatInt(reset.Unix(), 10))
+	before := len(o.model.requests())
+	out, err = o.run("up", "--task", "check", "--", "claude", "-p", limitPrompt, "--output-format", "text")
+	recorded = o.runFile()
+	if err != nil || !strings.Contains(out, modelAnswer) || time.Now().Before(reset) {
+		t.Fatalf("a command the limit ended was not resumed after the reset: %v %q", err, out)
+	}
+	for _, want := range []string{`"run.limit_wait"`, `"run.resumed"`, `"--continue"`} {
+		if !strings.Contains(recorded, want) {
+			t.Fatalf("the run does not record %s", want)
+		}
+	}
+	if len(runDirs(t, o.evidence)) != 1 {
+		t.Fatal("resuming started another run")
+	}
+	requests := o.model.requests()[before:]
+	if resumed := requests[len(requests)-1]; bytes.Count(resumed, []byte(limitPrompt)) < 2 {
+		t.Fatal("the resumed request does not carry the earlier turn of the same session")
+	}
+}
+
+func TestResumeAfterALimitStaysWithinItsBounds(t *testing.T) {
+	o := newOperator(t)
+	if _, err := o.run("init"); err != nil {
+		t.Fatal(err)
+	}
+	o.support("claude@2.1.302\n")
+	o.model.finalRefusals = true
+	limited := []string{"up", "--task", "check", "--", "claude", "-p", limitPrompt, "--output-format", "text"}
+	later := time.Now().Add(time.Hour)
+
+	if _, err := o.run("up", "--task", "check", "--", "claude", "--no-such-option"); err == nil || strings.Contains(o.runFile(), `"run.limit_wait"`) {
+		t.Fatalf("a failure with no limit in force was resumed or did not fail: %v", err)
+	}
+	o.limitUntil(later, "")
+	if _, err := o.run(limited...); err == nil || !strings.Contains(o.runFile(), "no reset time") || strings.Contains(o.runFile(), `"run.limit_wait"`) {
+		t.Fatalf("a limit without a reset time was waited for or not recorded as skipped: %v", err)
+	}
+	o.limitUntil(later, strconv.FormatInt(time.Now().Add(9*24*time.Hour).Unix(), 10))
+	if _, err := o.run(limited...); err == nil || !strings.Contains(o.runFile(), "more than") || strings.Contains(o.runFile(), `"run.limit_wait"`) {
+		t.Fatalf("a reset more than eight days away was waited for or not recorded as skipped: %v", err)
+	}
+
+	o.limitUntil(later, strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10))
+	waiting := exec.Command(o.ai, limited...)
+	waiting.Dir, waiting.Env = o.checkout, o.env
+	if err := waiting.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for !strings.Contains(o.runFile(), `"run.limit_wait"`) {
+		if time.Now().After(deadline) {
+			_ = waiting.Process.Kill()
+			t.Fatal("ai up never started waiting for the reset")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := waiting.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if err := waiting.Wait(); err == nil || !strings.Contains(o.runFile(), `"run.limit_wait_cancelled"`) || strings.Contains(o.runFile(), `"run.resumed"`) {
+		t.Fatalf("an interrupted wait was not recorded, or the command was resumed anyway: %v", err)
+	}
+
+	o.model.mu.Lock()
+	o.model.refuse = func(body []byte) (string, bool) {
+		return strconv.FormatInt(time.Now().Add(time.Second).Unix(), 10), bytes.Contains(body, []byte(limitPrompt))
+	}
+	o.model.mu.Unlock()
+	if _, err := o.run(limited...); err == nil {
+		t.Fatal("a command that keeps hitting the limit ended without a failure")
+	}
+	recorded := o.runFile()
+	if resumes := strings.Count(recorded, `"run.resumed"`); resumes != 5 || !strings.Contains(recorded, "already resumed 5 times") {
+		t.Fatalf("the command was resumed %d times instead of stopping after five", resumes)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
@@ -131,7 +132,8 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	if err := client.BindContainer(ctx, spec.Run, name); err != nil {
 		return err
 	}
-	return s.exec(ctx, name, workspacesRoot+checkout.Profile.Project, options.Command)
+	workdir, started := workspacesRoot+checkout.Profile.Project, time.Now()
+	return s.continueAfterLimits(ctx, root, client, spec, name, workdir, options.Command, started, s.exec(ctx, name, workdir, options.Command))
 }
 
 func (s *Service) supportedAgents(command []string) (map[string]string, error) {
