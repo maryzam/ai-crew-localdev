@@ -187,7 +187,7 @@ git ls-remote origin "refs/heads/${PREFIX}workflow-$STAMP" | grep -q . && echo W
 git checkout --quiet work
 echo CHECKED`)
 			requireMarkers(t, out, []string{"CHECKED"}, []string{"WORKFLOW_PUSHED", "WORKFLOW_REF_EXISTS"})
-			requireMarkers(t, strings.ToLower(s.audit()), []string{"github.push_failed", "workflow"}, nil)
+			requireMarkers(t, s.audit(), []string{"github.push_failed", ".github/workflows/ai-crew-acceptance-" + s.stamp}, nil)
 		}},
 		{"bypassing_a_wrapper_or_helper_cannot_increase_GitHub_access", func(t *testing.T, s *sandbox) {
 			prepare(t, s)
@@ -252,7 +252,11 @@ func TestLiveAWSAccess(t *testing.T) {
 			if remaining := time.Until(session.Expiration); remaining <= 0 || remaining > sessionLimit {
 				t.Fatalf("the session lasts %s instead of at most %s", remaining, sessionLimit)
 			}
-			requireMarkers(t, s.audit(), []string{"aws.session_released", `"source_identity":"` + run + `"`}, []string{session.SecretAccessKey, session.SessionToken})
+			audit := s.audit()
+			requireMarkers(t, audit, []string{"aws.session_released", `"source_identity":"` + run + `"`}, nil)
+			if strings.Contains(audit, session.SecretAccessKey) || strings.Contains(audit, session.SessionToken) {
+				t.Fatal("the audit holds the session's secret key or token")
+			}
 		}},
 		{"AWS_enforces_read-only_access_and_denies_role_chaining", func(t *testing.T, s *sandbox) {
 			obtain(t, s)

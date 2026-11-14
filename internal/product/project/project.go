@@ -42,7 +42,7 @@ func hostLoginPaths(home string) []string {
 		located = append(located, filepath.Join(config, "gh"))
 	}
 	for _, variable := range relocatedLoginState {
-		if path := os.Getenv(variable); filepath.IsAbs(path) {
+		if path, err := filepath.Abs(os.Getenv(variable)); err == nil && os.Getenv(variable) != "" {
 			located = append(located, path)
 		}
 	}

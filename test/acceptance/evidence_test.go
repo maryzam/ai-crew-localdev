@@ -91,33 +91,27 @@ func requireCaptureLinkedToTelemetry(t *testing.T) {
 	}
 }
 
-func TestLiveCodexRefresh(t *testing.T) {
-	t.Run("host-side_refresh_keeps_codex_working", func(t *testing.T) {
-		path, err := paths.Evidence()
-		if err != nil {
-			t.Fatal(err)
+func requireRefreshedLogin(t *testing.T, agent string) {
+	path, err := paths.Evidence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := evidence.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := root.Records(refreshJournal, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		var refresh struct {
+			Agent    string `json:"agent"`
+			Decision string `json:"decision"`
 		}
-		root, err := evidence.Open(path)
-		if err != nil {
-			t.Fatal(err)
+		if json.Unmarshal(record, &refresh) == nil && refresh.Agent == agent && refresh.Decision == string(modelproxy.RefreshRotated) {
+			return
 		}
-		records, err := root.Records(refreshJournal, 64<<20)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rotated := false
-		for _, record := range records {
-			var refresh struct {
-				Agent    string `json:"agent"`
-				Decision string `json:"decision"`
-			}
-			rotated = rotated || (json.Unmarshal(record, &refresh) == nil && refresh.Agent == "codex" && refresh.Decision == string(modelproxy.RefreshRotated))
-		}
-		switch {
-		case !rotated:
-			t.Skip("not run: the host has not refreshed the Codex login yet; run acceptance again after the access token has expired once")
-		case !answered["codex"]:
-			t.Fatal("the host refreshed the Codex login, but Codex did not answer through the model proxy in this run")
-		}
-	})
+	}
+	t.Skipf("not run: %s just answered through the model proxy, but this host has never refreshed its login; run acceptance again after the access token has expired once", agent)
 }

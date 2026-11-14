@@ -102,6 +102,9 @@ func TestProjectContainerfileIsNeverReachedThroughALink(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := project.Init(checkout, project.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(elsewhere, filepath.Join(checkout, ".ai-crew")); err != nil {
 		t.Fatal(err)
 	}
@@ -110,5 +113,11 @@ func TestProjectContainerfileIsNeverReachedThroughALink(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
 		t.Fatalf("approval wrote outside the checkout: %v %v", entries, err)
+	}
+	if err := os.WriteFile(filepath.Join(elsewhere, "Containerfile"), []byte("FROM scratch\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := project.Load(checkout); err == nil {
+		t.Fatal("a checkout whose Containerfile sits behind a linked directory was loaded for ai up")
 	}
 }

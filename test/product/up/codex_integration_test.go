@@ -119,6 +119,12 @@ func TestThinUpCarriesTheGenuineCodexCLIThroughTheModelProxy(t *testing.T) {
 	if err != nil || !strings.Contains(out, modelAnswer) {
 		t.Fatalf("codex did not return the scripted answer: %v %q", err, out)
 	}
+	pinned, err := o.run("up", "--task", "check", "--", "sh", "-c", "codex exec 'Reply with the marker.' 2>&1")
+	for _, setting := range []string{"approval: never", "sandbox: danger-full-access"} {
+		if err != nil || !strings.Contains(pinned, setting) {
+			t.Fatalf("codex did not load %q from its managed settings: %v %q", setting, err, pinned)
+		}
+	}
 	calls, _ := o.model.codexCalls()
 	for _, auth := range calls {
 		if auth != "Bearer "+hostCredential {
