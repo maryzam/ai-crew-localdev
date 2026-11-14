@@ -1,4 +1,2 @@
 bin/
 .claude/
-contrib/langfuse/.env
-dist/

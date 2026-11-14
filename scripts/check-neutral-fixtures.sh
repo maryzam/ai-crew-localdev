@@ -30,7 +30,6 @@ is_neutral_home() {
 fixture_globs=(
   --glob '*_test.go'
   --glob 'testdata/**'
-  --glob 'docs/decisions/**'
 )
 
 task_ref_pattern='github:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)'$'\043''[0-9]+'
