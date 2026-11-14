@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -100,6 +101,18 @@ type operator struct {
 	evidence string
 	checkout string
 	model    *scriptedModel
+	phoenix  string
+}
+
+func unusedPort(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	return port
 }
 
 func newOperator(t *testing.T) *operator {
@@ -153,7 +166,8 @@ func newOperator(t *testing.T) *operator {
 	o.env = append(os.Environ(), "XDG_DATA_HOME="+o.data, "XDG_CONFIG_HOME="+filepath.Join(base, "config"), "XDG_RUNTIME_DIR="+filepath.Join(base, "rt"),
 		"PATH="+filepath.Join(base, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate, "AI_CREW_GITHUB_API="+o.installGitHubApp(),
-		"AI_CREW_GITHUB_REMOTE=file://"+filepath.Join(base, "remote"))
+		"AI_CREW_GITHUB_REMOTE=file://"+filepath.Join(base, "remote"), "AI_CREW_PHOENIX_PORT="+unusedPort(t), "AI_CREW_PHOENIX_COLLECTOR_PORT="+unusedPort(t))
+	o.phoenix = "http://127.0.0.1:" + strings.TrimPrefix(o.env[len(o.env)-2], "AI_CREW_PHOENIX_PORT=")
 	o.publishClaudeLogin()
 	if out, err := exec.Command("git", "init", "-q", o.checkout).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
@@ -248,8 +262,7 @@ func (o *operator) cleanup() {
 	for _, name := range o.containers() {
 		_ = exec.Command("podman", "rm", "--force", "--time", "0", name).Run()
 	}
-	digest := sha256.Sum256([]byte(filepath.Join(o.data, "ai-crew")))
-	namespace := "ai-crew-" + hex.EncodeToString(digest[:4])
+	namespace := o.namespace()
 	for _, agent := range []string{"claude", "codex"} {
 		_ = exec.Command("podman", "volume", "rm", "--force", namespace+"-home-"+agent).Run()
 	}
@@ -257,6 +270,22 @@ func (o *operator) cleanup() {
 		o.t.Logf("broker log:\n%s", broker)
 	}
 	_ = exec.Command("pkill", "-f", o.ai+" broker").Run()
+	for stopping := time.Now().Add(15 * time.Second); exec.Command("pgrep", "-f", o.ai+" broker").Run() == nil && time.Now().Before(stopping); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	view := o.viewContainers()
+	_ = exec.Command("podman", append([]string{"rm", "--force", "--ignore", "--time", "0"}, view...)...).Run()
+	_ = exec.Command("podman", "network", "rm", "--force", view[1]).Run()
+	_ = exec.Command("podman", "volume", "rm", "--force", view[1]).Run()
+}
+
+func (o *operator) namespace() string {
+	digest := sha256.Sum256([]byte(filepath.Join(o.data, "ai-crew")))
+	return "ai-crew-" + hex.EncodeToString(digest[:4])
+}
+
+func (o *operator) viewContainers() []string {
+	return []string{o.namespace() + "-phoenix-collector", o.namespace() + "-phoenix"}
 }
 
 func (o *operator) stopBroker() {

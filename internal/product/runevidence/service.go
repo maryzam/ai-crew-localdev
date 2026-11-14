@@ -1,11 +1,13 @@
 package runevidence
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
+	"github.com/maryzam/ai-crew-localdev/internal/product/phoenix"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
 )
@@ -13,8 +15,10 @@ import (
 type Exchange = wirecapture.Exchange
 
 type Logs struct {
-	Telemetry telemetry.Summary
-	Wire      wirecapture.Summary
+	Telemetry  telemetry.Summary
+	Wire       wirecapture.Summary
+	Phoenix    *phoenix.Forwarded
+	PhoenixURL string
 }
 
 type Service struct{}
@@ -34,7 +38,17 @@ func (Service) Logs(run string) (Logs, error) {
 	if err != nil {
 		return Logs{}, err
 	}
-	return Logs{Telemetry: collected, Wire: wire}, nil
+	logs := Logs{Telemetry: collected, Wire: wire}
+	if view, err := phoenix.Local(); err == nil {
+		logs.PhoenixURL = view.URL()
+	}
+	_, err = root.RunEvents(run, func(event evidence.RunEvent) {
+		var forwarded phoenix.Forwarded
+		if event.Event == phoenix.ForwardedEvent && json.Unmarshal(event.Data, &forwarded) == nil {
+			logs.Phoenix = &forwarded
+		}
+	})
+	return logs, err
 }
 
 func (Service) Export(run string, visit func(Exchange, []byte, []byte) error) error {

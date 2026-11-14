@@ -24,6 +24,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
+	"github.com/maryzam/ai-crew-localdev/internal/product/phoenix"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 )
 
@@ -65,6 +66,8 @@ type Daemon struct {
 	githubMu   sync.Mutex
 	github     *github.App
 	gateway    *gateway.Gateway
+	view       phoenix.View
+	viewStart  sync.Mutex
 }
 
 func New(registry agents.Registry) (*Daemon, error) {
@@ -100,6 +103,9 @@ func New(registry agents.Registry) (*Daemon, error) {
 	if override, _ := strconv.ParseInt(os.Getenv("AI_CREW_RUN_AUDIT_BYTES"), 10, 64); override > 0 {
 		d.audit.runBudget = override
 	}
+	if d.view, err = phoenix.Local(); err != nil {
+		return nil, err
+	}
 	githubAPI := github.DefaultAPI
 	if override := os.Getenv("AI_CREW_GITHUB_API"); override != "" {
 		githubAPI = override
@@ -126,6 +132,18 @@ func New(registry agents.Registry) (*Daemon, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+func (d *Daemon) startView() {
+	if !d.viewStart.TryLock() {
+		return
+	}
+	go func() {
+		defer d.viewStart.Unlock()
+		if err := d.view.Start(context.Background(), os.Stderr); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "Phoenix is not available; run evidence is still stored and ai logs shows it: %v\n", err)
+		}
+	}()
 }
 
 func (d *Daemon) Serve(ctx context.Context) error {
@@ -183,6 +201,7 @@ func (d *Daemon) handleRegister(create bool) http.HandlerFunc {
 			http.Error(w, err.Error(), status)
 			return
 		}
+		d.startView()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(registration)
 	}
