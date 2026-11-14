@@ -15,6 +15,7 @@ import (
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
+	"github.com/maryzam/ai-crew-localdev/internal/product/phoenix"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
 )
@@ -53,6 +54,7 @@ type runServer struct {
 	recorder  *wirecapture.Recorder
 	stopStats context.CancelFunc
 	statsDone chan error
+	viewDone  chan error
 	watch     *containerWatch
 	container containerBinding
 }
@@ -79,6 +81,10 @@ func (d *Daemon) socketDir(spec RunSpec) (string, error) {
 
 func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	receiver, err := telemetry.NewReceiver(spec.telemetryContext(), d.root)
+	if err != nil {
+		return nil, err
+	}
+	telemetryPath, err := d.root.TelemetryPath(spec.Run)
 	if err != nil {
 		return nil, err
 	}
@@ -118,9 +124,12 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, d.watchLimits(spec.Run, agent, handler))))
 	}
 	statsCtx, stopStats := context.WithCancel(context.Background())
-	run := &runServer{spec: spec, dir: dir, listener: listener, recorder: recorder, stopStats: stopStats, statsDone: make(chan error, 1),
+	run := &runServer{spec: spec, dir: dir, listener: listener, recorder: recorder, stopStats: stopStats, statsDone: make(chan error, 1), viewDone: make(chan error, 1),
 		server: &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: runSocketHeaderMax}}
 	go func() { run.statsDone <- receiver.RecordStats(statsCtx, statsInterval) }()
+	go func() {
+		run.viewDone <- d.root.AppendRunEvent(spec.Run, phoenix.ForwardedEvent, d.view.Follow(statsCtx, telemetryPath))
+	}()
 	go func() { _ = run.server.Serve(listener) }()
 	return run, nil
 }
@@ -140,7 +149,7 @@ func (r *runServer) drain() error {
 		err = r.server.Close()
 	}
 	r.stopStats()
-	return errors.Join(err, <-r.statsDone, r.recorder.Close())
+	return errors.Join(err, <-r.statsDone, <-r.viewDone, r.recorder.Close())
 }
 
 type history struct {
