@@ -126,7 +126,7 @@ The agent is trusted inside its container: it can install dependencies, run any 
 
 ### 2. External access
 
-Long-lived GitHub App keys, AWS credentials, private keys, and similar authority stay on the host in one broker daemon. `ai up` starts it as a user service when it is not running.
+Long-lived GitHub App keys, AWS credentials, private keys, and similar authority stay on the host in one broker daemon. `ai up` starts it in the background when it is not running.
 
 Before starting the container, `ai up` asks the broker for a socket bound to the run and mounts only that socket. The broker fixes the repository, branch prefix, and AWS role for the socket's lifetime and takes all authority from the socket a request arrives on; requests never name a repository or role. The socket is removed when the container stops. Rootless Podman maps container processes to the operator's user ID, so the caller's user ID cannot tell containers apart and is never used for authorization.
 

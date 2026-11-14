@@ -70,7 +70,7 @@ ai up -- claude                         Claude Code, interactive
 ai up --task fix-login -- codex exec "Fix the login test"
 ```
 
-One task container runs per checkout. `ai up` with the same task label attaches to it; use another clone or worktree for a second task. The container, its run ID, and its evidence last until the container is replaced. Both CLIs are installed in every container, and their settings and session history live in volumes that survive replacement.
+One task container runs per checkout. `ai up` with the same task label attaches to it; use another clone or worktree for a second task. The container, its run ID, and its evidence last until the container is replaced. To pick up a changed Containerfile or a newer `ai` build, stop the container (`podman ps --filter name=ai-crew-` lists them, `podman stop <name>` ends one); the next `ai up` replaces it and starts a new run. Both CLIs are installed in every container, and their settings and session history live in volumes that survive replacement.
 
 Inside the container, agents publish with ordinary commands: `git push origin HEAD:ai/<task>/<name>`, then `gh pr create`, `gh pr edit`, and `gh pr comment`. Published history is append-only: a rewritten branch, a push outside the prefix, or a pull request aimed at anything but the default branch or the run's own branches is refused with the supported alternative. Other `gh` commands run with the read-only token.
 

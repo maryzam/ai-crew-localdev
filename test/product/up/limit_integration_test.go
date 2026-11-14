@@ -45,6 +45,19 @@ func (o *operator) limitFromFirstRequest(window time.Duration) func() time.Time 
 	}
 }
 
+func (o *operator) containerID() string {
+	o.t.Helper()
+	names := o.containers()
+	if len(names) != 1 {
+		o.t.Fatalf("task containers = %v", names)
+	}
+	id, err := exec.Command("podman", "inspect", "--format", "{{.Id}}", names[0]).Output()
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	return strings.TrimSpace(string(id))
+}
+
 func (o *operator) runFile() string {
 	o.t.Helper()
 	return o.latestRunFile("run.jsonl")
@@ -88,6 +101,10 @@ func TestWorkContinuesInTheSameSessionAfterAUsageLimitResets(t *testing.T) {
 	if strings.Contains(recorded, limitBodyText) {
 		t.Fatal("the run file holds the refusal's body")
 	}
+	if strings.Contains(recorded, `"run.resumed"`) {
+		t.Fatal("ai up intervened although the CLI waited for the reset by itself")
+	}
+	container := o.containerID()
 
 	o.model.finalRefusals = true
 	stated = o.limitFromFirstRequest(8 * time.Second)
@@ -102,8 +119,8 @@ func TestWorkContinuesInTheSameSessionAfterAUsageLimitResets(t *testing.T) {
 			t.Fatalf("the run does not record %s", want)
 		}
 	}
-	if len(runDirs(t, o.evidence)) != 1 {
-		t.Fatal("resuming started another run")
+	if len(runDirs(t, o.evidence)) != 1 || o.containerID() != container {
+		t.Fatal("resuming started another run or another container")
 	}
 	requests := o.model.requests()[before:]
 	if resumed := requests[len(requests)-1]; bytes.Count(resumed, []byte(limitPrompt)) < 2 {

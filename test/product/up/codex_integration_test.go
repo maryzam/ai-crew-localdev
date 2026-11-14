@@ -111,6 +111,9 @@ func TestThinUpCarriesTheGenuineCodexCLIThroughTheModelProxy(t *testing.T) {
 		t.Fatalf("ai up: %v\n%s", err, out)
 	}
 	hostCredential := o.publishCodexLogin()
+	if _, err := o.run("up", "--task", "check", "--", "codex", "exec", "hi"); err == nil || !strings.Contains(err.Error(), "not a supported agent") {
+		t.Fatalf("codex was launched before it was accepted on this host: %v", err)
+	}
 	o.support("claude@2.1.302\n" + codexPinned + "\n")
 	for _, name := range o.containers() {
 		_ = exec.Command("podman", "rm", "--force", "--time", "0", name).Run()
@@ -163,5 +166,23 @@ func TestThinUpCarriesTheGenuineCodexCLIThroughTheModelProxy(t *testing.T) {
 	_, bodies := o.model.codexCalls()
 	if resumed := bodies[len(bodies)-1]; bytes.Count(resumed, []byte("Reply with the marker once more.")) < 2 {
 		t.Fatal("the resumed request does not carry the earlier turn of the same session")
+	}
+	if len(runDirs(t, o.evidence)) != 2 {
+		t.Fatal("resuming after the limit started another run")
+	}
+
+	o.stopBroker()
+	for _, name := range o.containers() {
+		if out, err := exec.Command("podman", "stop", "--time", "0", name).CombinedOutput(); err != nil {
+			t.Fatalf("stop: %v %s", err, out)
+		}
+	}
+	out, err = o.run("up", "--task", "check", "--", "codex", "exec", "resume", "--last", "Carry on after replacement.")
+	_, bodies = o.model.codexCalls()
+	if err != nil || !strings.Contains(out, modelAnswer) || !bytes.Contains(bodies[len(bodies)-1], []byte("Reply with the marker once more.")) {
+		t.Fatalf("codex needed a new login or could not continue its earlier session after replacement: %v %q", err, out)
+	}
+	if len(runDirs(t, o.evidence)) != 3 {
+		t.Fatal("replacing the container did not start a new run")
 	}
 }
