@@ -9,6 +9,7 @@ For people **running** AI Crew localdev against their own repos. Everything here
 | [User Manual](user-manual.md) | Start here: quick start, how the broker works, everyday commands |
 | [Setup](setup.md) | Install, GitHub App, `identities.json`/`policy.json`, broker service, env vars, file locations |
 | [CLI Reference](cli-reference.md) | Every command and flag |
+| [Running Agents with `ai`](ai.md) | The greenfield path: host setup, acceptance, `ai init`, `ai up`, publishing through the host, and evidence |
 | [Agent Login](login.md) | `ai login claude` and `ai login codex`: broker-held subscription logins, generations, and their evidence |
 | [Telemetry and Wire Capture](telemetry.md) | `ai logs` and `ai capture`: run evidence, usage, cache, and full request and response capture |
 | [Using the Container](using-the-container.md) | What's in the image, project mode, agent login state, re-entering, driving it by hand |
