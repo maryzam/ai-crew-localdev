@@ -259,8 +259,9 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if region := checkout.Profile.AWSRegion; region != "" {
 		args = append(args, "--env", "AWS_REGION="+region, "--env", "AWS_DEFAULT_REGION="+region)
 	}
-	for index, cache := range checkout.Profile.Caches {
-		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+strconv.Itoa(index)+":"+cache)
+	for _, cache := range checkout.Profile.Caches {
+		digest := sha256.Sum256([]byte(cache))
+		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+hex.EncodeToString(digest[:4])+":"+cache)
 	}
 	if err := s.podman(ctx, s.console.Err, append(args, strings.TrimPrefix(image, "sha256:"))...); err != nil {
 		return broker.RunSpec{}, fmt.Errorf("start task container: %w", err)
@@ -268,6 +269,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if caches := checkout.Profile.Caches; len(caches) > 0 {
 		owner := telemetry.ContainerAgentUser + ":" + telemetry.ContainerAgentUser
 		if err := s.podman(ctx, nil, append([]string{"exec", "--user", "0:0", name, "chown", owner}, caches...)...); err != nil {
+			_ = s.podman(ctx, nil, "rm", "--force", "--time", "0", name)
 			return broker.RunSpec{}, fmt.Errorf("hand the declared caches to the agent: %w", err)
 		}
 	}
