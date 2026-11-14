@@ -74,10 +74,11 @@ type InitOptions struct {
 	AWSRole              string
 	AWSProfile           string
 	AWSRegion            string
+	Caches               []string
 }
 
 func (o InitOptions) changesProfile() bool {
-	return o.ApproveContainerfile || o.Repository != "" || o.AWSRole != "" || o.AWSProfile != "" || o.AWSRegion != ""
+	return o.ApproveContainerfile || o.Repository != "" || o.AWSRole != "" || o.AWSProfile != "" || o.AWSRegion != "" || len(o.Caches) > 0
 }
 
 func Init(dir string, options InitOptions) (Checkout, error) {
@@ -111,6 +112,9 @@ func Init(dir string, options InitOptions) (Checkout, error) {
 		if change.given != "" {
 			*change.field = change.given
 		}
+	}
+	if len(options.Caches) > 0 {
+		checkout.Profile.Caches = options.Caches
 	}
 	if err := checkout.Profile.validate(); err != nil {
 		return Checkout{}, err

@@ -362,7 +362,7 @@ func (o *operator) support(entries string) {
 
 func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	o := newOperator(t)
-	if _, err := o.run("init", "--repository", "example/demo", "--aws-role", "arn:aws:iam::123456789012:role/reader", "--aws-region", "eu-west-1"); err != nil {
+	if _, err := o.run("init", "--repository", "example/demo", "--aws-role", "arn:aws:iam::123456789012:role/reader", "--aws-region", "eu-west-1", "--cache", "/cache/deps"); err != nil {
 		t.Fatal(err)
 	}
 	planted := filepath.Join(o.checkout, ".ai-crew", "Containerfile")
@@ -492,6 +492,9 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if audit, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(audit, []byte(`"run.broker_disconnected"`)) || !bytes.Contains(audit, []byte(`"run.broker_rebound"`)) || bytes.Contains(audit, []byte(`"run.ended"`)) {
 		t.Fatalf("the run does not record resuming across the broker restart: %v", err)
 	}
+	if out, err := o.run("up", "--task", "check", "--", "sh", "-c", "echo kept >/cache/deps/marker && echo lost >/tmp/container-marker"); err != nil {
+		t.Fatalf("the agent cannot write its declared cache: %v %s", err, out)
+	}
 	o.stopBroker()
 	if out, err := exec.Command("podman", "stop", "--time", "0", names[0]).CombinedOutput(); err != nil {
 		t.Fatalf("stop: %v %s", err, out)
@@ -499,6 +502,18 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	replaced, err := o.run("up", "--task", "check", "--", "cat", "/agent-home/claude/replacement-marker")
 	if err != nil || strings.TrimSpace(replaced) != "kept" {
 		t.Fatalf("the replacement container lost the home volume: %v %q", err, replaced)
+	}
+	if kept, err := o.run("up", "--task", "check", "--", "sh", "-c", "cat /cache/deps/marker; ls /tmp/container-marker 2>&1; true"); !strings.Contains(kept, "kept") || !strings.Contains(kept, "No such file") {
+		t.Fatalf("replacement did not keep the declared cache and nothing else: %v %q", err, kept)
+	}
+	earlier := len(o.model.requests())
+	if out, err := o.run("up", "--task", "check", "--", "claude", "-p", "Carry on.", "--continue", "--output-format", "text"); err != nil || !strings.Contains(out, modelAnswer) {
+		t.Fatalf("claude needed a new login or could not continue after replacement: %v %q", err, out)
+	}
+	if !slices.ContainsFunc(o.model.requests()[earlier:], func(request []byte) bool {
+		return bytes.Contains(request, []byte("Carry on.")) && bytes.Contains(request, []byte("After restart."))
+	}) {
+		t.Fatal("the session continued after replacement does not carry the earlier turn")
 	}
 	after := runDirs(t, o.evidence)
 	if ended, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(ended, []byte(`"run.ended"`)) {

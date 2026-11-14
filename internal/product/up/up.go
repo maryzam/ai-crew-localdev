@@ -265,6 +265,12 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if err := s.podman(ctx, s.console.Err, append(args, strings.TrimPrefix(image, "sha256:"))...); err != nil {
 		return broker.RunSpec{}, fmt.Errorf("start task container: %w", err)
 	}
+	if caches := checkout.Profile.Caches; len(caches) > 0 {
+		owner := telemetry.ContainerAgentUser + ":" + telemetry.ContainerAgentUser
+		if err := s.podman(ctx, nil, append([]string{"exec", "--user", "0:0", name, "chown", owner}, caches...)...); err != nil {
+			return broker.RunSpec{}, fmt.Errorf("hand the declared caches to the agent: %w", err)
+		}
+	}
 	event := map[string]any{"container": name, "image_digest": image, "egress_mode": EgressOpen, "checkout": checkout.Root, "spec": spec}
 	return spec, root.AppendRunEvent(spec.Run, "run.started", event)
 }

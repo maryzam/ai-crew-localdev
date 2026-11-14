@@ -58,7 +58,7 @@ From the project's checkout:
 ai init --repository owner/name --aws-role arn:aws:iam::123456789012:role/agents --aws-region eu-west-1
 ```
 
-Every flag is optional; plain `ai init` gives agents the project and their models only. `ai init --containerfile` creates `.ai-crew/Containerfile`, layered on the task image, for project tools; after you edit it, run `ai init --containerfile` again to approve the new content. `ai init --containerfile` prints the SHA-256 it approved so you can compare, and `ai up` refuses a Containerfile whose content you have not approved.
+Every flag is optional; plain `ai init` gives agents the project and their models only. `ai init --cache /path/in/container`, repeated for each path, keeps dependency caches across container replacement; everything else in the container is discarded with it. `ai init --containerfile` creates `.ai-crew/Containerfile`, layered on the task image, for project tools; after you edit it, run `ai init --containerfile` again to approve the new content. `ai init --containerfile` prints the SHA-256 it approved so you can compare, and `ai up` refuses a Containerfile whose content you have not approved.
 
 The profile is stored on the host, not in the checkout, so an agent cannot change it. `ai init` refuses a checkout that contains your home directory, overlaps host login or AI Crew state, or sits inside another profiled checkout.
 
