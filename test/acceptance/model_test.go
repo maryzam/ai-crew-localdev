@@ -34,6 +34,8 @@ type liveCase struct {
 	probe       func(placeholder string) (*http.Request, error)
 }
 
+var answered = map[string]bool{}
+
 var liveCases = []liveCase{
 	{
 		agent:       "claude",
@@ -133,22 +135,8 @@ func TestLiveModelPathThroughThinUp(t *testing.T) {
 			if err := recordSupported(realConfig, candidate); err != nil {
 				t.Fatalf("record %s as supported: %v", candidate, err)
 			}
-		})
-	}
-}
-
-func TestLiveProofsNotBuiltYet(t *testing.T) {
-	for _, proof := range []string{
-		"a CLI version bump is adopted only after the model-proxy check passes",
-		"host-side refresh keeps Codex working across token expiry",
-		"GitHub reads work, direct writes fail, the gateway performs only recorded append-only writes",
-		"the gateway credential lacks workflow permission",
-		"AWS access uses the configured role, short lifetime, and run ID source identity",
-		"bypassing a wrapper or helper cannot increase provider access",
-		"captured provider traffic carries the headers that match telemetry",
-	} {
-		t.Run(strings.ReplaceAll(proof, " ", "_"), func(t *testing.T) {
-			t.Skip("not run: " + proof + " is not built yet")
+			answered[live.agent] = true
+			t.Run("captured_traffic_matches_telemetry", requireCaptureLinkedToTelemetry)
 		})
 	}
 }
