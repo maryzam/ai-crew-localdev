@@ -14,24 +14,17 @@ processors:
       - context: span
         statements:
           - set(attributes["openinference.span.kind"], "AGENT") where attributes["openinference.span.kind"] == nil
-  batch:
-    timeout: 1s
-    send_batch_size: 128
 
 exporters:
   otlp/phoenix:
     endpoint: phoenix:4317
     tls:
       insecure: true
-    timeout: 1s
+    timeout: 5s
     retry_on_failure:
-      enabled: true
-      initial_interval: 1s
-      max_interval: 5s
-      max_elapsed_time: 30s
+      enabled: false
     sending_queue:
-      enabled: true
-      queue_size: 512
+      enabled: false
 
 service:
   telemetry:
@@ -40,5 +33,5 @@ service:
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [transform/phoenix, batch]
+      processors: [transform/phoenix]
       exporters: [otlp/phoenix]

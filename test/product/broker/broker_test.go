@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -74,15 +75,57 @@ func (p *provider) calls() []string {
 	return append([]string(nil), p.auth...)
 }
 
+type collector struct {
+	server *httptest.Server
+	mu     sync.Mutex
+	status int
+	posted []string
+}
+
+func (c *collector) answer(status int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.status = status
+}
+
+func (c *collector) received(status int, name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, batch := range c.posted {
+		if strings.HasPrefix(batch, strconv.Itoa(status)+" ") && strings.Contains(batch, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func startCollector(t *testing.T) *collector {
+	t.Helper()
+	c := &collector{status: http.StatusOK}
+	c.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		c.mu.Lock()
+		status := c.status
+		c.posted = append(c.posted, strconv.Itoa(status)+" "+r.URL.Path+" "+string(body))
+		c.mu.Unlock()
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(c.server.Close)
+	_, port, _ := net.SplitHostPort(c.server.Listener.Addr().String())
+	t.Setenv("AI_CREW_PHOENIX_COLLECTOR_PORT", port)
+	return c
+}
+
 type host struct {
-	t        *testing.T
-	data     string
-	evidence string
-	runtime  string
-	provider *provider
-	daemon   *exec.Cmd
-	client   *broker.Client
-	podman   string
+	t         *testing.T
+	collector *collector
+	data      string
+	evidence  string
+	runtime   string
+	provider  *provider
+	daemon    *exec.Cmd
+	client    *broker.Client
+	podman    string
 }
 
 func startHost(t *testing.T) *host {
@@ -141,6 +184,7 @@ func startHost(t *testing.T) *host {
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	h.collector = startCollector(t)
 	t.Setenv("XDG_DATA_HOME", h.data)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
 	t.Setenv("XDG_RUNTIME_DIR", h.runtime)
