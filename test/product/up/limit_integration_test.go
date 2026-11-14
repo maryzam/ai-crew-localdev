@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -23,6 +24,24 @@ func (o *operator) limitUntil(reset time.Time, stated string) {
 	defer o.model.mu.Unlock()
 	o.model.refuse = func(body []byte) (string, bool) {
 		return stated, bytes.Contains(body, []byte(limitPrompt)) && time.Now().Before(reset)
+	}
+}
+
+func (o *operator) limitFromFirstRequest(window time.Duration) func() time.Time {
+	var once sync.Once
+	var reset time.Time
+	o.model.mu.Lock()
+	defer o.model.mu.Unlock()
+	o.model.refuse = func(body []byte) (string, bool) {
+		if !bytes.Contains(body, []byte(limitPrompt)) {
+			return "", false
+		}
+		once.Do(func() { reset = time.Unix(time.Now().Add(window).Unix(), 0) })
+		return strconv.FormatInt(reset.Unix(), 10), time.Now().Before(reset)
+	}
+	return func() time.Time {
+		once.Do(func() {})
+		return reset
 	}
 }
 
@@ -42,14 +61,13 @@ func TestWorkContinuesInTheSameSessionAfterAUsageLimitResets(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.support("claude@2.1.302\n")
-	reset := time.Now().Add(8 * time.Second)
-	o.limitUntil(reset, strconv.FormatInt(reset.Unix(), 10))
+	stated := o.limitFromFirstRequest(8 * time.Second)
 	out, err := o.run("up", "--task", "check", "--", "claude", "-p", limitPrompt, "--output-format", "text")
-	recorded := o.runFile()
+	recorded, reset := o.runFile(), stated()
 	if err != nil || !strings.Contains(out, modelAnswer) {
 		t.Fatalf("the work did not continue after the limit reset: %v %q", err, out)
 	}
-	if time.Now().Before(reset) {
+	if reset.IsZero() || time.Now().Before(reset) {
 		t.Fatal("the work finished before the limit reset")
 	}
 	for _, want := range []string{`"run.usage_limit"`, `"reset_at":"` + reset.UTC().Format("2006-01-02T15:04:05Z") + `"`, `"run.usage_limit_cleared"`} {
@@ -62,12 +80,11 @@ func TestWorkContinuesInTheSameSessionAfterAUsageLimitResets(t *testing.T) {
 	}
 
 	o.model.finalRefusals = true
-	reset = time.Now().Add(8 * time.Second)
-	o.limitUntil(reset, strconv.FormatInt(reset.Unix(), 10))
+	stated = o.limitFromFirstRequest(8 * time.Second)
 	before := len(o.model.requests())
 	out, err = o.run("up", "--task", "check", "--", "claude", "-p", limitPrompt, "--output-format", "text")
-	recorded = o.runFile()
-	if err != nil || !strings.Contains(out, modelAnswer) || time.Now().Before(reset) {
+	recorded, reset = o.runFile(), stated()
+	if err != nil || !strings.Contains(out, modelAnswer) || reset.IsZero() || time.Now().Before(reset) {
 		t.Fatalf("a command the limit ended was not resumed after the reset: %v %q", err, out)
 	}
 	for _, want := range []string{`"run.limit_wait"`, `"run.resumed"`, `"--continue"`} {
