@@ -34,8 +34,6 @@ type liveCase struct {
 	probe       func(placeholder string) (*http.Request, error)
 }
 
-var answered = map[string]bool{}
-
 var liveCases = []liveCase{
 	{
 		agent:       "claude",
@@ -135,8 +133,10 @@ func TestLiveModelPathThroughThinUp(t *testing.T) {
 			if err := recordSupported(realConfig, candidate); err != nil {
 				t.Fatalf("record %s as supported: %v", candidate, err)
 			}
-			answered[live.agent] = true
 			t.Run("captured_traffic_matches_telemetry", requireCaptureLinkedToTelemetry)
+			if agent.Refresh != nil {
+				t.Run("host-side_refresh_keeps_the_agent_working", func(t *testing.T) { requireRefreshedLogin(t, live.agent) })
+			}
 		})
 	}
 }
