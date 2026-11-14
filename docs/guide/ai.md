@@ -40,7 +40,7 @@ install -m 0755 bin/ai ~/.local/bin/ai
 make v0-acceptance
 ```
 
-It runs each agent you logged in through the real provider, records the ones that pass in `${XDG_CONFIG_HOME:-~/.config}/ai-crew/supported-agents`, and prints one line per proof: `passed`, `FAILED`, or `not run`. A proof is never reported as passed when it did not run. The GitHub and AWS proofs run when you name a sandbox:
+It runs each agent you logged in through the real provider, records the ones that pass in `${XDG_CONFIG_HOME:-~/.config}/ai-crew/supported-agents`, and prints one line per proof: `passed`, `FAILED`, or `not run`. A proof is never reported as passed when it did not run. The command exits 0 when every proof passed, 1 when any failed, and 3 when none failed but some did not run; an agent whose model check passed is recorded as supported in either of the last two cases. The GitHub and AWS proofs run when you name a sandbox:
 
 | Variable | Meaning |
 |---|---|
@@ -59,7 +59,7 @@ From the project's checkout:
 ai init --repository owner/name --aws-role arn:aws:iam::123456789012:role/agents --aws-region eu-west-1
 ```
 
-Every flag is optional; plain `ai init` gives agents the project and their models only. `ai init --containerfile` creates `.ai-crew/Containerfile`, layered on the task image, for project tools; after you edit it, run `ai init --containerfile` again to approve the new content. `ai up` refuses a Containerfile whose content you have not approved, and prints the SHA-256 it approved so you can compare.
+Every flag is optional; plain `ai init` gives agents the project and their models only. `ai init --containerfile` creates `.ai-crew/Containerfile`, layered on the task image, for project tools; after you edit it, run `ai init --containerfile` again to approve the new content. `ai init --containerfile` prints the SHA-256 it approved so you can compare, and `ai up` refuses a Containerfile whose content you have not approved.
 
 The profile is stored on the host, not in the checkout, so an agent cannot change it. `ai init` refuses a checkout that contains your home directory, overlaps host login or AI Crew state, or sits inside another profiled checkout.
 
