@@ -40,6 +40,16 @@ type scriptedModel struct {
 	server *httptest.Server
 	mu     sync.Mutex
 	auth   []string
+	refuse func(body []byte) (reset string, refused bool)
+	bodies [][]byte
+
+	finalRefusals bool
+}
+
+func (m *scriptedModel) requests() [][]byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([][]byte(nil), m.bodies...)
 }
 
 func (m *scriptedModel) calls() []string {
@@ -59,6 +69,25 @@ func newScriptedModel(t *testing.T) *scriptedModel {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"input_tokens":1,"data":[]}`)
 			return
+		}
+		model.mu.Lock()
+		model.bodies = append(model.bodies, body)
+		refuse := model.refuse
+		model.mu.Unlock()
+		if refuse != nil {
+			if reset, refused := refuse(body); refused {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("anthropic-ratelimit-unified-status", "rejected")
+				if reset != "" {
+					w.Header().Set("anthropic-ratelimit-unified-reset", reset)
+				}
+				if model.finalRefusals {
+					w.Header().Set("x-should-retry", "false")
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"`+limitBodyText+`"}}`)
+				return
+			}
 		}
 		usage := map[string]any{"input_tokens": 12, "output_tokens": 6, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
 		if !bytes.Contains(body, []byte(`"stream":true`)) {
