@@ -50,7 +50,7 @@ test:
 verify: docs-check legacy-freeze verify-code
 
 verify-code: BUILDVCS=false
-verify-code: build semantic-check dependency-check legacy-freeze-test env-contract neutral-fixtures source-comments adr-gate-test ci-classifier-test install-script-test verify-telemetry verify-security-claims verify-go
+verify-code: build semantic-check dependency-check legacy-freeze-test env-contract neutral-fixtures source-comments adr-gate-test ci-classifier-test install-script-test verify-telemetry verify-security-claims size-budget verify-go
 
 verify-go:
 	go test -race -count=1 ./...
@@ -84,6 +84,11 @@ semantic-check:
 
 dependency-check:
 	scripts/check-dependencies.sh
+
+.PHONY: size-budget
+size-budget:
+	bash scripts/check-go-budget_test.sh
+	bash scripts/check-go-budget.sh
 
 legacy-freeze:
 	scripts/check-legacy-freeze.sh

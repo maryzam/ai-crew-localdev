@@ -283,7 +283,9 @@ v0 is new code in this repository. Everything outside `internal/product` and `cm
 - The Phoenix view in `internal/phoenix`. The telemetry receiver and evidence root are copied in by #125.
 - Shared-guidance installation in `internal/app/agentdefaults`, kept for the shared-guidance layer rather than v0.
 
-v0 should be about 5,500 lines of production Go, plus Containerfile and Collector configuration. Going over needs a concrete security or operability reason.
+v0 has an 11,000-line production Go budget under `internal/product` and `cmd/ai`, excluding test files and counting blank lines. Containerfiles and Collector configuration are separate. The earlier 5,500-line estimate was too small for the required host boundaries: immutable login generations and native refresh, provider-scoped read credentials, quarantined Git publication, crash recovery, and durable evidence with retention and loss reporting. About half the implementation serves credential custody and external publication, a quarter serves evidence collection and storage, and the remainder serves launch, configuration, shims, and the local view. These are required v0 mechanisms rather than native agent-loop replacements or optional frameworks.
+
+`make size-budget` emits the production line count by package and fails above the cap; CI runs the same check. An increase needs a concrete security or operability reason and an explicit decision. Before increasing it, remove duplication or simplify ownership without weakening a v0 proof.
 
 Changes merge on hermetic evidence (see below). Live checks are batched into one acceptance run instead of gating each change. The implementing agent interrupts the human only for decisions: going over the line budget, vendor terms, creating provider accounts or credentials, and changing a proof.
 
