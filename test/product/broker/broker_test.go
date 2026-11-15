@@ -52,9 +52,21 @@ func TestMain(m *testing.M) {
 }
 
 type provider struct {
-	server *httptest.Server
-	mu     sync.Mutex
-	auth   []string
+	server  *httptest.Server
+	mu      sync.Mutex
+	auth    []string
+	refusal *refusal
+}
+
+type refusal struct {
+	header map[string]string
+	body   string
+}
+
+func (p *provider) refuse(with *refusal) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refusal = with
 }
 
 func (p *provider) calls() []string {
@@ -134,9 +146,18 @@ func startHost(t *testing.T) *host {
 	h.provider.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.provider.mu.Lock()
 		h.provider.auth = append(h.provider.auth, r.Header.Get("Authorization"))
+		refused := h.provider.refusal
 		h.provider.mu.Unlock()
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
+		if refused != nil {
+			for name, value := range refused.header {
+				w.Header().Set(name, value)
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, refused.body)
+			return
+		}
 		_, _ = io.WriteString(w, `{"type":"message","content":[{"type":"text","text":"ok"}]}`)
 	}))
 	t.Cleanup(h.provider.server.Close)

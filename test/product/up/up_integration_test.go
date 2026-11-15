@@ -41,6 +41,16 @@ type scriptedModel struct {
 	server *httptest.Server
 	mu     sync.Mutex
 	auth   []string
+	refuse func(body []byte) (reset string, refused bool)
+	bodies [][]byte
+
+	finalRefusals bool
+}
+
+func (m *scriptedModel) requests() [][]byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([][]byte(nil), m.bodies...)
 }
 
 func (m *scriptedModel) calls() []string {
@@ -60,6 +70,25 @@ func newScriptedModel(t *testing.T) *scriptedModel {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"input_tokens":1,"data":[]}`)
 			return
+		}
+		model.mu.Lock()
+		model.bodies = append(model.bodies, body)
+		refuse := model.refuse
+		model.mu.Unlock()
+		if refuse != nil {
+			if reset, refused := refuse(body); refused {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("anthropic-ratelimit-unified-status", "rejected")
+				if reset != "" {
+					w.Header().Set("anthropic-ratelimit-unified-reset", reset)
+				}
+				if model.finalRefusals {
+					w.Header().Set("x-should-retry", "false")
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"`+limitBodyText+`"}}`)
+				return
+			}
 		}
 		usage := map[string]any{"input_tokens": 12, "output_tokens": 6, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
 		if !bytes.Contains(body, []byte(`"stream":true`)) {
@@ -394,6 +423,21 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	}
 	if ran, err := o.run("up", "--task", "check", "--", "cat", "/tmp/scripted-tool-marker"); err != nil || strings.TrimSpace(ran) != "ran-without-approval" {
 		t.Fatalf("claude did not run a shell tool in the container without an approval: %v %q", err, ran)
+	}
+	stored, err := os.ReadFile(filepath.Join(o.evidence, "runs", runDirs(t, o.evidence)[0], "otel.jsonl"))
+	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"} {
+		if err != nil || !bytes.Contains(stored, []byte(`hook_event_name\":\"`+event+`\"`)) {
+			t.Fatalf("the run's telemetry holds no %s hook payload: %v", event, err)
+		}
+	}
+	if !bytes.Contains(stored, []byte(`"ai_crew.hook"`)) || !bytes.Contains(stored, []byte("ran-without-approval")) {
+		t.Fatal("the hook records do not carry the tool call as the CLI reported it")
+	}
+	codexStart, _ := o.run("up", "--task", "check", "--", "sh", "-c", "cd /tmp && AI_CREW_CODEX_PLACEHOLDER=unused timeout -s INT 5 codex -c features.hooks=false exec --skip-git-repo-check hi 2>&1; true")
+	for _, loaded := range []string{"approval: never", "sandbox: danger-full-access", "hook: SessionStart Completed", "hook: UserPromptSubmit Completed", "hook: Interrupt Completed"} {
+		if !strings.Contains(codexStart, loaded) {
+			t.Fatalf("codex did not load its managed settings and run the hook adapter (%s missing): %q", loaded, codexStart)
+		}
 	}
 	settings, err := o.run("up", "--task", "check", "--", "cat", "/etc/claude-code/managed-settings.json", "/etc/codex/managed_config.toml")
 	for _, pinned := range []string{`"autoContinueAtUsageLimit": true`, `"defaultMode": "bypassPermissions"`, `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`} {
