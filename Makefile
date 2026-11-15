@@ -92,6 +92,7 @@ legacy-freeze-test:
 	scripts/check-legacy-freeze_test.sh
 
 neutral-fixtures:
+	bash scripts/check-neutral-fixtures_test.sh
 	scripts/check-neutral-fixtures.sh
 
 source-comments:
