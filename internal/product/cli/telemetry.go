@@ -58,6 +58,7 @@ func renderLogs(out io.Writer, logs runevidence.Logs) error {
 		report.WriteString("Receiver: no counters recorded\n")
 	}
 	report.WriteString(wireLine(logs))
+	report.WriteString(phoenixLine(logs))
 	if len(summary.Usage) > 0 {
 		report.WriteString("\nUsage:\n")
 		table := tabwriter.NewWriter(&report, 2, 2, 2, ' ', 0)
@@ -187,4 +188,11 @@ func exportBody(content []byte) exportedBody {
 	}
 	encoded := base64.StdEncoding.EncodeToString(content)
 	return exportedBody{Base64: &encoded}
+}
+
+func phoenixLine(logs runevidence.Logs) string {
+	if logs.Phoenix == nil {
+		return "Phoenix: forwarding is recorded when the run's socket closes; view at " + logs.PhoenixURL + "\n"
+	}
+	return fmt.Sprintf("Phoenix: %d trace batches forwarded, %d refused, %d bytes not forwarded; view at %s\n", logs.Phoenix.Batches, logs.Phoenix.Refused, logs.Phoenix.PendingBytes, logs.PhoenixURL)
 }
