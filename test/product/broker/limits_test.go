@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,5 +52,46 @@ func TestUsageLimitsAreRecordedWithTheirResetTimeAndWithoutTheResponseBody(t *te
 	}
 	if recorded, err := os.ReadFile(runFile); err != nil || strings.Contains(string(recorded), "REFUSAL-TEXT") {
 		t.Fatalf("the run file holds the refusal's body: %v", err)
+	}
+}
+
+func TestUsageLimitSurvivesBrokerRestartAndClearsOnSuccess(t *testing.T) {
+	h := startHost(t)
+	registration := h.bound("run-a", "container-a")
+	h.provider.refuse(&refusal{header: map[string]string{"Anthropic-Ratelimit-Unified-Status": "rejected"}, body: "{}"})
+	if status, _ := post(t, runClient(registration), "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", "{}"); status != http.StatusTooManyRequests {
+		t.Fatalf("refusal status: %d", status)
+	}
+	h.restart(syscall.SIGTERM, false)
+	registration = h.attach("run-a")
+	h.provider.refuse(nil)
+	if status, _ := post(t, runClient(registration), "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", "{}"); status != http.StatusOK {
+		t.Fatalf("success status: %d", status)
+	}
+	for _, event := range events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.RunFile)) {
+		if event.Event == broker.UsageLimitClearedEvent {
+			return
+		}
+	}
+	t.Fatal("the successful request after broker rebind did not clear the recorded limit")
+}
+
+func TestUsageLimitEvidenceFailureStopsFurtherModelRequests(t *testing.T) {
+	h := startHost(t)
+	registration := h.register("run-a")
+	runFile := filepath.Join(h.evidence, "runs", "run-a", evidence.RunFile)
+	if err := os.Rename(runFile, runFile+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(runFile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.provider.refuse(&refusal{header: map[string]string{"Anthropic-Ratelimit-Unified-Status": "rejected"}, body: "{}"})
+	client := runClient(registration)
+	_, _ = post(t, client, "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", "{}")
+	before := len(h.provider.calls())
+	status, _ := post(t, client, "/model/claude/v1/messages", broker.Placeholder("claude"), "application/json", "{}")
+	if status != http.StatusServiceUnavailable || len(h.provider.calls()) != before {
+		t.Fatal("the broker forwarded another request after required evidence could not be stored")
 	}
 }

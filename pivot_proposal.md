@@ -200,6 +200,8 @@ Claude Code can wait for the reset and continue by itself, and that setting is p
 
 The wait is bounded and visible. `ai up` resumes one command at most five times and never waits for a reset more than eight days away; past either bound it records the reason and exits with the agent's own exit status. A limit whose reset time cannot be read is recorded without one, and nothing is resumed. Interrupting `ai up` cancels the wait, is recorded, and exits with the agent's exit status. If the container stops during the wait, the run has ended and `ai up` exits with that error instead of resuming. The container, its run, and the broker socket are otherwise unchanged, so the resumed session keeps its history, evidence, and access.
 
+Usage-limit lifecycle evidence is mandatory. If the broker cannot record a limit or its clearance, that agent's model route refuses new requests until storage is fixed and the broker restarts. A restarted broker restores outstanding limits from the run's recorded events. `ai up` refuses to wait or resume when it cannot read or persist the required lifecycle evidence, reports the storage error, and preserves the agent's exit status.
+
 ## Accepted v0 risks
 
 - Project content can leave the container through open egress.
