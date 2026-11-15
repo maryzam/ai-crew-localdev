@@ -13,7 +13,7 @@ if (cd "$fixture" && bash "$script") > "$fixture/result" 2>&1; then
 	printf '%s\n' 'a production source above the budget was accepted' >&2
 	exit 1
 fi
-rg -q 'production Go budget exceeded' "$fixture/result"
+grep -q 'production Go budget exceeded' "$fixture/result"
 mv "$fixture/cmd/ai/main.go" "$fixture/internal/product/demo/demo.go"
 printf 'package main\n' > "$fixture/cmd/ai/main.go"
 printf 'demo/\n' > "$fixture/.ignore"
@@ -21,4 +21,4 @@ if (cd "$fixture" && bash "$script") > "$fixture/result" 2>&1; then
 	printf '%s\n' 'ignored production sources bypassed the budget' >&2
 	exit 1
 fi
-rg -q 'production Go budget exceeded' "$fixture/result"
+grep -q 'production Go budget exceeded' "$fixture/result"
