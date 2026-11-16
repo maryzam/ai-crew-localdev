@@ -1,8 +1,6 @@
 # Telemetry and Wire Capture
 
-**Scope: reading a run's evidence with the greenfield `ai` command.** The legacy `ai-agent logs` command is described in the [CLI Reference](cli-reference.md).
-
-`ai up` does not exist yet, so no real run records this evidence until it lands. The storage, the commands, and the agent settings below are ready for it.
+Read a run's evidence with `ai logs` and `ai capture`. [Running Agents with `ai`](ai.md) covers starting a run and the local Phoenix view.
 
 ## What is stored
 
@@ -12,7 +10,8 @@ Every path is under `${XDG_DATA_HOME:-~/.local/share}/ai-crew/evidence`, and eve
 |------|----------|--------|
 | `runs/<run>/otel.jsonl` | Everything the native CLIs emit over OpenTelemetry, with host-stamped `ai.*` context | Yes |
 | `runs/<run>/wire/` | Exact model requests and responses, when wire capture is on | Yes |
-| `runs/<run>/run.jsonl` | Telemetry and capture counters | No |
+| `runs/<run>/audit.jsonl` | Credential releases and host action decisions | No |
+| `runs/<run>/run.jsonl` | Lifecycle, egress mode, usage-limit decisions, telemetry and capture counters | No |
 | `pruning.jsonl` | One record for each deletion, written after the data is set aside and before it is removed; an interrupted prune is finished and recorded by the next one | No |
 
 ## `ai logs`
@@ -36,7 +35,7 @@ Wire capture stores each model request and response exactly as the container sen
 
 Capture is **on by default**. `ai capture off` stops it for runs started afterwards; a running run keeps the state it started with. While off, nothing is written to `wire/`, and the run records that capture was off.
 
-`ai capture export` prints one JSON line per exchange. Text bodies appear under `text`, and any other bytes under `base64`. Each exchange also keeps its status, timings, the request and correlation headers, and any rate-limit headers the provider sent. Join an exchange to its native `api_request` record with the provider's `Request-Id` response header. Export stops at damaged chunks rather than returning them. It prints every readable exchange but exits with an error when any record was unreadable, and it says how many were omitted.
+`ai capture export` prints one JSON line per exchange. Text bodies appear under `text`, and any other bytes under `base64`. Each exchange also keeps its status, timings, the request and correlation headers, and any rate-limit headers the provider sent. Claude's response `Request-Id` matches native record attribute `request_id`; Codex's request `traceparent` matches the native record's exact trace ID and span ID. Session IDs or trace IDs alone do not identify an exchange. Missing correlation is reported as an incomplete proof rather than inferred. Export stops at damaged chunks rather than returning them. It prints every readable exchange but exits with an error when any record was unreadable, and it says how many were omitted.
 
 Captured traffic contains whatever passed between the agent and the model, including file contents, command output, and any secrets in them. It stays on your disk. Filter it yourself before sending it anywhere.
 
@@ -46,7 +45,7 @@ Authentication headers, cookies, and URL query strings are never stored. Capture
 
 | Situation | Limit | What happens |
 |-----------|-------|--------------|
-| All telemetry and capture | 50 GiB | Before each run, `ai up` will delete and record the oldest finished runs' `otel.jsonl` and `wire/`, and refuse to start if active runs alone exceed the budget |
+| All telemetry and capture | 50 GiB | Before each run, `ai up` deletes and records the oldest finished runs' `otel.jsonl` and `wire/`, and refuses to start if active runs alone exceed the budget |
 | Free space on the evidence volume | 1 GiB | Telemetry and capture stop and are counted as failed; the agent keeps working |
 | One request or response body | 64 MiB | The traffic passes untouched; only the first 64 MiB is kept and the exchange is marked incomplete |
 | Bodies held in memory | About 256 MiB across running requests | The traffic passes untouched; further bytes are not kept and those exchanges are marked incomplete |
@@ -54,3 +53,5 @@ Authentication headers, cookies, and URL query strings are never stored. Capture
 | Exchanges waiting to be stored | 256 | One writer stores exchanges in order; when 256 are waiting, each further exchange is counted as failed straight away |
 | Shutdown | 10 seconds | Exchanges still waiting are counted as failed and never written later; every exchange ends up counted once, as stored or failed |
 | Stream aborted midway | None | What reached the agent is kept and the exchange is marked incomplete |
+
+These bounded losses apply to telemetry and capture. Audit and required lifecycle evidence fail closed: a credential or host action is withheld if its audit cannot be stored, and a usage-limit evidence failure stops further model forwarding or automatic resume. Phoenix delivery is separate; its failure warns without blocking work, and raw local evidence remains readable.
