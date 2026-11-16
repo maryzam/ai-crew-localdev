@@ -3,6 +3,7 @@ package broker
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 )
 
 const (
@@ -31,16 +34,37 @@ type limitWatch struct {
 	requests int
 	limited  bool
 	refused  int
+	failure  error
 }
 
 func (d *Daemon) watchLimits(run, agent string, next http.Handler) http.Handler {
-	return &limitWatch{agent: agent, next: next, record: func(event string, limit UsageLimit) error {
+	watch := &limitWatch{agent: agent, next: next, record: func(event string, limit UsageLimit) error {
 		return d.root.AppendRunEvent(run, event, limit)
 	}}
+	malformed, err := d.root.RunEvents(run, func(event evidence.RunEvent) {
+		if event.Event != UsageLimitEvent && event.Event != UsageLimitClearedEvent {
+			return
+		}
+		var limit UsageLimit
+		if json.Unmarshal(event.Data, &limit) != nil || limit.Agent == "" {
+			watch.failure = errors.New("invalid usage-limit evidence")
+		} else if limit.Agent == agent {
+			watch.limited = event.Event == UsageLimitEvent
+		}
+	})
+	if err != nil || malformed > 0 {
+		watch.failure = errors.Join(errors.New("cannot restore usage-limit evidence"), err)
+	}
+	return watch
 }
 
 func (l *limitWatch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	l.mu.Lock()
+	if l.failure != nil {
+		l.mu.Unlock()
+		refuseModel(w, http.StatusServiceUnavailable, "usage-limit evidence is unavailable; fix storage and restart the broker")
+		return
+	}
 	l.requests++
 	started := l.requests
 	l.mu.Unlock()
@@ -60,6 +84,7 @@ func (l *limitWatch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = l.record(UsageLimitClearedEvent, UsageLimit{Agent: l.agent})
 	}
 	if err != nil {
+		l.failure = err
 		_, _ = fmt.Fprintf(os.Stderr, "record a usage limit for %s: %v\n", l.agent, err)
 	}
 }

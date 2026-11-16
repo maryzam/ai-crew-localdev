@@ -30,14 +30,16 @@ import (
 )
 
 const (
-	EgressOpen     = "open"
-	SupportedFile  = "supported-agents"
-	labelRun       = "ai-crew.run"
-	labelSpec      = "ai-crew.spec"
-	containerHome  = "/agent-home/"
-	workspacesRoot = "/workspaces/"
-	supportedLimit = 16 << 10
-	runSuffixBytes = 11
+	EgressOpen         = "open"
+	SupportedFile      = "supported-agents"
+	labelRun           = "ai-crew.run"
+	labelSpec          = "ai-crew.spec"
+	containerHome      = "/agent-home/"
+	workspacesRoot     = "/workspaces/"
+	supportedLimit     = 16 << 10
+	runSuffixBytes     = 11
+	cacheSetupBudget   = 10 * time.Second
+	cacheCleanupBudget = 10 * time.Second
 )
 
 var taskShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
@@ -109,7 +111,7 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	}
 	attached := false
 	if existing != nil {
-		attached, err = s.resume(ctx, client, existing, &spec, options, supported, name)
+		attached, err = s.resume(ctx, client, root, existing, &spec, options, supported, name)
 		if err != nil {
 			return err
 		}
@@ -169,7 +171,7 @@ func (s *Service) supportedAgents(command []string) (map[string]string, error) {
 	return supported, nil
 }
 
-func (s *Service) resume(ctx context.Context, client *broker.Client, existing *container, spec *broker.RunSpec, options Options, supported map[string]string, name string) (bool, error) {
+func (s *Service) resume(ctx context.Context, client *broker.Client, root *evidence.Root, existing *container, spec *broker.RunSpec, options Options, supported map[string]string, name string) (bool, error) {
 	running := existing.State.Running
 	unreadable := json.Unmarshal([]byte(existing.Config.Labels[labelSpec]), spec)
 	switch {
@@ -189,6 +191,39 @@ func (s *Service) resume(ctx context.Context, client *broker.Client, existing *c
 		return false, err
 	}
 	if running && err == nil {
+		started, failed, invalid := false, false, false
+		malformed, readErr := root.RunEvents(spec.Run, func(event evidence.RunEvent) {
+			if event.Event != "run.started" && event.Event != "run.start_failed" && event.Event != "run.cache_setup_failed" {
+				return
+			}
+			var details struct {
+				Container string         `json:"container"`
+				Spec      broker.RunSpec `json:"spec"`
+			}
+			if json.Unmarshal(event.Data, &details) != nil || details.Container != name {
+				invalid = true
+				return
+			}
+			switch event.Event {
+			case "run.started":
+				if details.Spec.Run != spec.Run {
+					invalid = true
+					return
+				}
+				started = true
+			case "run.start_failed", "run.cache_setup_failed":
+				failed = true
+			}
+		})
+		if readErr != nil || malformed > 0 || invalid || (started && failed) {
+			return false, errors.Join(errors.New("cannot verify task initialization"), readErr)
+		}
+		if failed {
+			return false, nil
+		}
+		if !started {
+			return false, errors.New("the task container is still initializing; retry after the starting command finishes")
+		}
 		return true, nil
 	}
 	if err == nil {
@@ -259,14 +294,37 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if region := checkout.Profile.AWSRegion; region != "" {
 		args = append(args, "--env", "AWS_REGION="+region, "--env", "AWS_DEFAULT_REGION="+region)
 	}
-	for index, cache := range checkout.Profile.Caches {
-		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+strconv.Itoa(index)+":"+cache)
+	for _, cache := range checkout.Profile.Caches {
+		digest := sha256.Sum256([]byte(cache))
+		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+hex.EncodeToString(digest[:8])+":"+cache)
 	}
 	if err := s.podman(ctx, s.console.Err, append(args, strings.TrimPrefix(image, "sha256:"))...); err != nil {
-		return broker.RunSpec{}, fmt.Errorf("start task container: %w", err)
+		return broker.RunSpec{}, errors.Join(fmt.Errorf("start task container: %w", err), root.AppendRunEvent(spec.Run, "run.start_failed", map[string]any{"container": name, "error": err.Error()}))
 	}
-	event := map[string]any{"container": name, "image_digest": image, "egress_mode": EgressOpen, "checkout": checkout.Root, "spec": spec}
+	if err := s.prepareCaches(ctx, name, checkout.Profile.Caches); err != nil {
+		return broker.RunSpec{}, errors.Join(err, root.AppendRunEvent(spec.Run, "run.cache_setup_failed", map[string]any{"container": name, "error": err.Error()}))
+	}
+	event := map[string]any{"container": name, "image_digest": image, "egress_mode": EgressOpen, "checkout": checkout.Root, "caches": checkout.Profile.Caches, "spec": spec}
 	return spec, root.AppendRunEvent(spec.Run, "run.started", event)
+}
+
+func (s *Service) prepareCaches(ctx context.Context, name string, caches []string) error {
+	if len(caches) == 0 {
+		return nil
+	}
+	setup, cancelSetup := context.WithTimeout(ctx, cacheSetupBudget)
+	owner := telemetry.ContainerAgentUser + ":" + telemetry.ContainerAgentUser
+	err := s.podman(setup, nil, append([]string{"exec", "--user", "0:0", name, "chown", owner}, caches...)...)
+	cancelSetup()
+	if err == nil {
+		return nil
+	}
+	cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), cacheCleanupBudget)
+	defer cancelCleanup()
+	if cleanupErr := s.podman(cleanup, nil, "rm", "--force", "--time", "0", name); cleanupErr != nil {
+		err = errors.Join(err, fmt.Errorf("remove unready task container %s: %w", name, cleanupErr))
+	}
+	return fmt.Errorf("hand the declared caches to the agent: %w", err)
 }
 
 func (s *Service) inspect(ctx context.Context, name string) (*container, error) {

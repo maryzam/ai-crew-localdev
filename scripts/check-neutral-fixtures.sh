@@ -27,15 +27,26 @@ is_neutral_home() {
   [[ "$1" =~ ^(dev|test|user|you|me|source|example|example-agent)$ ]]
 }
 
-fixture_globs=(
-  --glob '*_test.go'
-  --glob 'testdata/**'
-  --glob 'docs/decisions/**'
+fixture_paths=(
+  '*_test.go'
+  'testdata/**'
+  'docs/decisions/**'
 )
+
+fixture_matches() {
+  local matches result_code=0
+  matches=$(git grep -n -E "$1" -- "${fixture_paths[@]}") || result_code=$?
+  if [ "$result_code" -gt 1 ]; then
+    printf 'neutral fixture check: git grep failed with status %d\n' "$result_code" >&2
+    return "$result_code"
+  fi
+  printf '%s\n' "$matches"
+}
 
 task_ref_pattern='github:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)'$'\043''[0-9]+'
 task_ref_search='github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'$'\043''[0-9]+'
 
+github_lines=$(fixture_matches 'github:repo:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 github_matches=$(
   while IFS= read -r line; do
     if [[ "$line" =~ github:repo:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]]; then
@@ -45,10 +56,11 @@ github_matches=$(
         printf '%s\n' "$line"
       fi
     fi
-  done < <(rg -n --no-heading 'github:repo:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' "${fixture_globs[@]}" || true)
+  done <<< "$github_lines"
 )
 fail_matches "non-neutral GitHub repository resource in fixture or example data" "$github_matches"
 
+task_lines=$(fixture_matches "$task_ref_search")
 task_matches=$(
   while IFS= read -r line; do
     if [[ "$line" =~ $task_ref_pattern ]]; then
@@ -58,10 +70,11 @@ task_matches=$(
         printf '%s\n' "$line"
       fi
     fi
-  done < <(rg -n --no-heading "$task_ref_search" "${fixture_globs[@]}" || true)
+  done <<< "$task_lines"
 )
 fail_matches "non-neutral GitHub task reference in fixture or example data" "$task_matches"
 
+url_lines=$(fixture_matches 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\.git)?')
 url_matches=$(
   while IFS= read -r line; do
     if [[ "$line" =~ https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(\.git)? ]]; then
@@ -74,10 +87,11 @@ url_matches=$(
         printf '%s\n' "$line"
       fi
     fi
-  done < <(rg -n --no-heading 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\.git)?' "${fixture_globs[@]}" || true)
+  done <<< "$url_lines"
 )
 fail_matches "non-neutral GitHub URL in fixture or example data" "$url_matches"
 
+home_lines=$(fixture_matches '/home/[A-Za-z0-9_.-]+')
 home_matches=$(
   while IFS= read -r line; do
     if [[ "$line" =~ /home/([A-Za-z0-9_.-]+) ]]; then
@@ -86,7 +100,7 @@ home_matches=$(
         printf '%s\n' "$line"
       fi
     fi
-  done < <(rg -n --no-heading '/home/[A-Za-z0-9_.-]+' "${fixture_globs[@]}" || true)
+  done <<< "$home_lines"
 )
 fail_matches "non-neutral home path in fixture or example data" "$home_matches"
 

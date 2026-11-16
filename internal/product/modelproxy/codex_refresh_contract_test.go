@@ -510,11 +510,17 @@ func TestCodexProactiveRefreshFailureKeepsValidLogin(t *testing.T) {
 			t.Fatalf("valid login failed during refresh backoff: status %d", response.StatusCode)
 		}
 	}
-	if fixtureAttempts(t, path) != 1 {
-		t.Fatal("refresh backoff started another native process")
+	if attempts := fixtureAttempts(t, path); attempts > 1 {
+		t.Fatalf("refresh backoff started %d native processes", attempts)
 	}
 	events := recorder.waitAttempts(t, 8)
-	if events[1].Decision != RefreshFailed || events[2].Decision != RefreshDeferred {
+	requested := 0
+	for _, event := range events {
+		if event.Decision == RefreshRequested {
+			requested++
+		}
+	}
+	if requested != 1 || events[1].Decision != RefreshFailed || events[2].Decision != RefreshDeferred {
 		t.Fatalf("refresh failure evidence %+v", decisions(events))
 	}
 }

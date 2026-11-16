@@ -438,6 +438,12 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if !bytes.Contains(stored, []byte(`"ai_crew.hook"`)) || !bytes.Contains(stored, []byte("ran-without-approval")) {
 		t.Fatal("the hook records do not carry the tool call as the CLI reported it")
 	}
+	codexStart, _ := o.run("up", "--task", "check", "--", "sh", "-c", "cd /tmp && AI_CREW_CODEX_PLACEHOLDER=unused timeout -s INT 5 codex -c features.hooks=false exec --skip-git-repo-check hi 2>&1; true")
+	for _, loaded := range []string{"approval: never", "sandbox: danger-full-access", "hook: SessionStart Completed", "hook: UserPromptSubmit Completed", "hook: Interrupt Completed"} {
+		if !strings.Contains(codexStart, loaded) {
+			t.Fatalf("codex did not load its managed settings and run the hook adapter (%s missing): %q", loaded, codexStart)
+		}
+	}
 	settings, err := o.run("up", "--task", "check", "--", "cat", "/etc/claude-code/managed-settings.json", "/etc/codex/managed_config.toml")
 	for _, pinned := range []string{`"autoContinueAtUsageLimit": true`, `"defaultMode": "bypassPermissions"`, `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`} {
 		if err != nil || !strings.Contains(settings, pinned) {

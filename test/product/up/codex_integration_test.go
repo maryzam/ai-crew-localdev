@@ -24,6 +24,7 @@ type codexScript struct {
 	auth       []string
 	bodies     [][]byte
 	limitUntil time.Time
+	limitFor   time.Duration
 }
 
 func (m *scriptedModel) codexCalls() ([]string, [][]byte) {
@@ -32,16 +33,25 @@ func (m *scriptedModel) codexCalls() ([]string, [][]byte) {
 	return append([]string(nil), m.codex.auth...), append([][]byte(nil), m.codex.bodies...)
 }
 
-func (m *scriptedModel) limitCodexUntil(reset time.Time) {
+func (m *scriptedModel) limitCodexFor(wait time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.codex.limitUntil = reset
+	m.codex.limitUntil, m.codex.limitFor = time.Time{}, wait
+}
+
+func (m *scriptedModel) codexReset() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.codex.limitUntil
 }
 
 func (m *scriptedModel) answerCodex(w http.ResponseWriter, r *http.Request, body []byte) {
 	m.mu.Lock()
 	m.codex.auth = append(m.codex.auth, r.Header.Get("Authorization"))
 	m.codex.bodies = append(m.codex.bodies, body)
+	if m.codex.limitFor > 0 && m.codex.limitUntil.IsZero() {
+		m.codex.limitUntil = time.Now().Add(m.codex.limitFor).UTC().Truncate(time.Second)
+	}
 	reset := m.codex.limitUntil
 	m.mu.Unlock()
 	if time.Now().Before(reset) {
@@ -111,13 +121,22 @@ func TestThinUpCarriesTheGenuineCodexCLIThroughTheModelProxy(t *testing.T) {
 		t.Fatalf("ai up: %v\n%s", err, out)
 	}
 	hostCredential := o.publishCodexLogin()
+	if _, err := o.run("up", "--task", "check", "--", "codex", "exec", "hi"); err == nil || !strings.Contains(err.Error(), "not a supported agent") {
+		t.Fatalf("codex was launched before it was accepted on this host: %v", err)
+	}
 	o.support("claude@2.1.302\n" + codexPinned + "\n")
 	for _, name := range o.containers() {
 		_ = exec.Command("podman", "rm", "--force", "--time", "0", name).Run()
 	}
-	out, err := o.run("up", "--task", "check", "--", "codex", "exec", "Reply with the marker.")
+	out, err := o.run("up", "--task", "check", "--", "codex", "-c", "features.hooks=false", "exec", "Reply with the marker.")
 	if err != nil || !strings.Contains(out, modelAnswer) {
 		t.Fatalf("codex did not return the scripted answer: %v %q", err, out)
+	}
+	stored := o.latestRunFile("otel.jsonl")
+	for _, want := range []string{`"ai_crew.hook"`, `hook_event_name\":\"SessionStart\"`, `hook_event_name\":\"UserPromptSubmit\"`, `hook_event_name\":\"Stop\"`, `{"key":"ai.agent","value":{"stringValue":"codex"}}`} {
+		if !strings.Contains(stored, want) {
+			t.Fatalf("the override invocation did not record %s for codex", want)
+		}
 	}
 	pinned, err := o.run("up", "--task", "check", "--", "sh", "-c", "codex exec 'Reply with the marker.' 2>&1")
 	for _, setting := range []string{"approval: never", "sandbox: danger-full-access"} {
@@ -138,18 +157,11 @@ func TestThinUpCarriesTheGenuineCodexCLIThroughTheModelProxy(t *testing.T) {
 	if err != nil || strings.Contains(inside, hostCredential) || strings.Contains(inside, "host-codex-refresh") {
 		t.Fatalf("the agent can see the host credential: %v", err)
 	}
-	stored := o.latestRunFile("otel.jsonl")
-	for _, want := range []string{`hook_event_name\":\"SessionStart\"`, `hook_event_name\":\"UserPromptSubmit\"`, `hook_event_name\":\"Stop\"`, `{"key":"ai.agent","value":{"stringValue":"codex"}}`} {
-		if !strings.Contains(stored, want) {
-			t.Fatalf("the run's telemetry does not hold %s for codex", want)
-		}
-	}
-
-	reset := time.Now().Add(8 * time.Second)
-	o.model.limitCodexUntil(reset)
-	out, err = o.run("up", "--task", "check", "--", "codex", "exec", "Reply with the marker once more.")
+	o.model.limitCodexFor(8 * time.Second)
+	out, err = o.run("up", "--task", "check", "--", "codex", "-m", "gpt-6-sol", "exec", "--", "Reply with the marker once more.")
+	reset := o.model.codexReset()
 	recorded := o.runFile()
-	if err != nil || !strings.Contains(out, modelAnswer) || time.Now().Before(reset) {
+	if err != nil || !strings.Contains(out, modelAnswer) || reset.IsZero() || time.Now().Before(reset) {
 		t.Fatalf("a codex command the limit ended was not resumed after the reset: %v %q", err, out)
 	}
 	for _, want := range []string{`"run.usage_limit"`, `"agent":"codex"`, `"reset_at":"` + reset.UTC().Format("2006-01-02T15:04:05Z") + `"`, `"run.resumed"`, `"resume","--last"`, `"run.usage_limit_cleared"`} {
@@ -163,5 +175,20 @@ func TestThinUpCarriesTheGenuineCodexCLIThroughTheModelProxy(t *testing.T) {
 	_, bodies := o.model.codexCalls()
 	if resumed := bodies[len(bodies)-1]; bytes.Count(resumed, []byte("Reply with the marker once more.")) < 2 {
 		t.Fatal("the resumed request does not carry the earlier turn of the same session")
+	}
+
+	o.stopBroker()
+	for _, name := range o.containers() {
+		if out, err := exec.Command("podman", "stop", "--time", "0", name).CombinedOutput(); err != nil {
+			t.Fatalf("stop: %v %s", err, out)
+		}
+	}
+	out, err = o.run("up", "--task", "check", "--", "codex", "exec", "resume", "--last", "Carry on after replacement.")
+	_, bodies = o.model.codexCalls()
+	if err != nil || !strings.Contains(out, modelAnswer) || !bytes.Contains(bodies[len(bodies)-1], []byte("Reply with the marker once more.")) {
+		t.Fatalf("codex needed a new login or could not continue its earlier session after replacement: %v %q", err, out)
+	}
+	if len(runDirs(t, o.evidence)) != 3 {
+		t.Fatal("replacing the container did not start a new run")
 	}
 }
