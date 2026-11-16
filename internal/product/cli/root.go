@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
@@ -70,8 +71,14 @@ func newInitCommand(out io.Writer) *cobra.Command {
 			if err == nil {
 				_, err = fmt.Fprintf(out, "project %s profile saved for %s\n", checkout.Profile.Project, checkout.Root)
 			}
+			if err == nil && options.ApproveContainerfile {
+				_, err = fmt.Fprintf(out, "approved .ai-crew/Containerfile with SHA-256 %s\n", checkout.Profile.ContainerfileSHA256)
+			}
 			if err == nil && checkout.Profile.Repository != "" {
 				_, err = fmt.Fprintf(out, "task containers get read-only GitHub access to %s\n", checkout.Profile.Repository)
+			}
+			if err == nil && len(checkout.Profile.Caches) > 0 {
+				_, err = fmt.Fprintf(out, "task containers keep %s across container replacement\n", strings.Join(checkout.Profile.Caches, ", "))
 			}
 			if err == nil && checkout.Profile.AWSRole != "" {
 				_, err = fmt.Fprintf(out, "task containers get short read-only AWS sessions for %s\n", checkout.Profile.AWSRole)
@@ -84,6 +91,7 @@ func newInitCommand(out io.Writer) *cobra.Command {
 	command.Flags().StringVar(&options.AWSRole, "aws-role", "", "IAM role ARN that task containers may use through short read-only sessions")
 	command.Flags().StringVar(&options.AWSProfile, "aws-profile", "", "host AWS CLI profile the broker uses to assume the role")
 	command.Flags().StringVar(&options.AWSRegion, "aws-region", "", "AWS region set in task containers")
+	command.Flags().StringArrayVar(&options.Caches, "cache", nil, "container path kept across container replacement, such as a dependency cache; repeat for more, replacing the earlier list")
 	return command
 }
 
