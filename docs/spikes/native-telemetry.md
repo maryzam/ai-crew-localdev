@@ -60,6 +60,7 @@ Settings precedence observed: `/etc/codex/managed_config.toml` overrides `CODEX_
 
 ## Shared observations
 
+- Request-level linkage is available without adding an AI Crew identifier. Claude's response `Request-Id` appears as the native record attribute `request_id`. Codex sends a W3C `traceparent` whose trace and span IDs match its native OTLP records; its session, thread, and client-request IDs remain the same across successive generation requests and do not establish request-level linkage. `TestPinnedCLIsExposeRequestHeadersThatMatchTheirTelemetry` proves these mappings against the pinned genuine CLIs and scripted responses.
 - With default intervals both CLIs exported one batch per signal at process exit in short runs, so a killed Claude container lost everything. The pinned intervals bound the loss to the last export interval.
 - Static OTLP headers (`OTEL_EXPORTER_OTLP_HEADERS`, Codex `headers = { ... }`) arrived on every export, but like resource attributes they are claims from a process the agent controls.
 - Codex posted `POST /v1/analytics/codex/turn-costs` (body: `turn_ids`) to the model provider base URL. Whether the PR #120 proxy allows that path is a model-proxy decision outside this change.

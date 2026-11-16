@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -73,6 +72,7 @@ func TestLiveModelPathThroughThinUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	candidateStarted := time.Now().UTC()
 	startBrokerWithRealConfig(t, ai)
 	for _, live := range liveCases {
 		t.Run(live.agent, func(t *testing.T) {
@@ -81,6 +81,9 @@ func TestLiveModelPathThroughThinUp(t *testing.T) {
 				t.Skipf("not run: no %s host login (%v); run 'ai login %s'", live.agent, err, live.agent)
 			}
 			candidate := agent.Name + "@" + agent.Version
+			if err := setSupported(realConfig, candidate, false); err != nil {
+				t.Fatalf("remove prior acceptance for %s: %v", candidate, err)
+			}
 			config := t.TempDir()
 			if err := os.MkdirAll(filepath.Join(config, "ai-crew"), 0o700); err != nil {
 				t.Fatal(err)
@@ -130,25 +133,22 @@ func TestLiveModelPathThroughThinUp(t *testing.T) {
 			if response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden {
 				t.Fatalf("a placeholder copied out of the container got status %d from the provider", response.StatusCode)
 			}
-			if err := recordSupported(realConfig, candidate); err != nil {
-				t.Fatalf("record %s as supported: %v", candidate, err)
+			captured, refreshed := false, agent.Refresh == nil
+			t.Run("captured_traffic_matches_telemetry", func(t *testing.T) {
+				requireCaptureLinkedToTelemetry(t)
+				captured = !t.Failed()
+			})
+			if agent.Refresh != nil {
+				t.Run("host-side_refresh_keeps_the_agent_working", func(t *testing.T) {
+					requireRefreshedLogin(t, live.agent, candidateStarted)
+					refreshed = !t.Failed()
+				})
 			}
-		})
-	}
-}
-
-func TestLiveProofsNotBuiltYet(t *testing.T) {
-	for _, proof := range []string{
-		"a CLI version bump is adopted only after the model-proxy check passes",
-		"host-side refresh keeps Codex working across token expiry",
-		"GitHub reads work, direct writes fail, the gateway performs only recorded append-only writes",
-		"the gateway credential lacks workflow permission",
-		"AWS access uses the configured role, short lifetime, and run ID source identity",
-		"bypassing a wrapper or helper cannot increase provider access",
-		"captured provider traffic carries the headers that match telemetry",
-	} {
-		t.Run(strings.ReplaceAll(proof, " ", "_"), func(t *testing.T) {
-			t.Skip("not run: " + proof + " is not built yet")
+			if captured && refreshed {
+				if err := setSupported(realConfig, candidate, true); err != nil {
+					t.Fatalf("record %s as supported: %v", candidate, err)
+				}
+			}
 		})
 	}
 }
@@ -179,19 +179,29 @@ func startBrokerWithRealConfig(t *testing.T, ai string) {
 	t.Fatal("broker did not start")
 }
 
-func recordSupported(config, candidate string) error {
+func setSupported(config, candidate string, supported bool) error {
 	path := filepath.Join(config, up.SupportedFile)
 	existing, err := securefile.ReadOwnerOnly(path, 16<<10)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if slices.Contains(strings.Fields(string(existing)), candidate) {
-		return nil
+	var accepted []string
+	for _, entry := range strings.Fields(string(existing)) {
+		if entry != candidate {
+			accepted = append(accepted, entry)
+		}
+	}
+	if supported {
+		accepted = append(accepted, candidate)
 	}
 	if err := securefile.EnsureOwnerOnlyDir(config); err != nil {
 		return err
 	}
-	return securefile.WriteOwnerOnly(path, append(existing, []byte(candidate+"\n")...))
+	data := strings.Join(accepted, "\n")
+	if data != "" {
+		data += "\n"
+	}
+	return securefile.WriteOwnerOnly(path, []byte(data))
 }
 
 func buildAI(t *testing.T) string {
