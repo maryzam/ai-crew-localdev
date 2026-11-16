@@ -1,6 +1,6 @@
 # Agent Login
 
-**Scope: creating the broker-held subscription login for Claude Code and Codex with the greenfield `ai` command.** The legacy `ai-agent` commands are described in the [CLI Reference](cli-reference.md).
+Create the broker-held subscription login for Claude Code and Codex with `ai login`. Start with [Running Agents with `ai`](ai.md) for host setup and acceptance.
 
 ## `ai login`
 
@@ -24,6 +24,8 @@ claude login published for the broker as generation 3f9c0a6e1b2d4c58
 ```
 
 Superseded generations are removed after the new one is recorded. If anything fails before the record is written, including an abandoned sign-in, a rejected token, or a full disk, the previous login stays in force and the failure reason is recorded.
+
+Publishing a login does not grant agent support. `make v0-acceptance` must prove the current candidate's model request, copied-placeholder rejection, exact request-to-telemetry correlation, and applicable host refresh followed by a successful request. Required proofs that fail or do not run leave the candidate unsupported. Older refresh evidence cannot certify a new candidate.
 
 ## Files
 
