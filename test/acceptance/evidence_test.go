@@ -3,23 +3,20 @@
 package acceptance
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"os"
-	"regexp"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
-	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
 )
 
 const refreshJournal = "refresh.jsonl"
-
-var identifierHeader = regexp.MustCompile(`(?i)(^|[-_])id$`)
 
 func latestRun(t *testing.T) (*evidence.Root, string) {
 	t.Helper()
@@ -62,28 +59,28 @@ func requireCaptureLinkedToTelemetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the run stored no telemetry: %v", err)
 	}
+	records, err := telemetryCorrelations(telemetry)
+	if err != nil {
+		t.Fatalf("read native request correlation records: %v", err)
+	}
 	generations := 0
+	seen := map[string]bool{}
 	err = runevidence.New().Export(run, func(exchange runevidence.Exchange, _, _ []byte) error {
 		generation := strings.HasSuffix(exchange.Path, "/messages") || strings.HasSuffix(exchange.Path, "/responses")
 		if exchange.Method != http.MethodPost || exchange.Status != http.StatusOK || !generation {
 			return nil
 		}
 		generations++
-		var candidates []string
-		for _, headers := range []map[string][]string{exchange.RequestHeaders, exchange.ResponseHeaders} {
-			for name, values := range headers {
-				if !identifierHeader.MatchString(name) {
-					continue
-				}
-				candidates = append(candidates, name)
-				for _, value := range values {
-					if len(value) >= 8 && bytes.Contains(telemetry, []byte(value)) {
-						return nil
-					}
-				}
-			}
+		key := exchangeCorrelationKey(exchange)
+		if key != "" && seen[key] {
+			t.Error("generation exchanges share a correlation identifier; request-level linkage is ambiguous")
+			return nil
 		}
-		t.Errorf("captured %s %s carries no identifier that its telemetry also records; identifier headers seen: %s", exchange.Method, exchange.Path, strings.Join(candidates, ", "))
+		seen[key] = true
+		if exchangeMatchesTelemetry(exchange, records) {
+			return nil
+		}
+		t.Errorf("captured %s %s has no matching native request record; Claude requires response request-id, Codex requires request traceparent with matching trace and span IDs", exchange.Method, exchange.Path)
 		return nil
 	})
 	if err != nil || generations == 0 {
@@ -91,7 +88,7 @@ func requireCaptureLinkedToTelemetry(t *testing.T) {
 	}
 }
 
-func requireRefreshedLogin(t *testing.T, agent string) {
+func requireRefreshedLogin(t *testing.T, agent string, started time.Time) {
 	path, err := paths.Evidence()
 	if err != nil {
 		t.Fatal(err)
@@ -104,14 +101,25 @@ func requireRefreshedLogin(t *testing.T, agent string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, record := range records {
-		var refresh struct {
-			Agent    string `json:"agent"`
-			Decision string `json:"decision"`
-		}
-		if json.Unmarshal(record, &refresh) == nil && refresh.Agent == agent && refresh.Decision == string(modelproxy.RefreshRotated) {
-			return
-		}
+	_, run := latestRun(t)
+	dir, err := root.RunDir(run)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Skipf("not run: %s just answered through the model proxy, but this host has never refreshed its login; run acceptance again after the access token has expired once", agent)
+	var audit []evidence.RunEvent
+	malformed, err := evidence.EachLine(filepath.Join(dir, evidence.AuditFile), func(line []byte) error {
+		var event evidence.RunEvent
+		if err := json.Unmarshal(line, &event); err != nil {
+			return err
+		}
+		audit = append(audit, event)
+		return nil
+	})
+	if err != nil || malformed > 0 {
+		t.Fatalf("read the candidate run's refresh outcome: %v (%d malformed records)", err, malformed)
+	}
+	if candidateRefreshVerified(records, audit, agent, started) {
+		return
+	}
+	t.Skipf("not run: the candidate has not refreshed %s and completed a model request with that refresh; rerun acceptance when the access token expires", agent)
 }

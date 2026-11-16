@@ -263,7 +263,9 @@ func TestLiveAWSAccess(t *testing.T) {
 			write := session.aws(region, "ec2", "create-tags", "--dry-run", "--resources", "i-00000000000000000", "--tags", "Key=ai-crew,Value=acceptance")
 			requireMarkers(t, write, []string{"UnauthorizedOperation"}, []string{"DryRunOperation"})
 			chained := session.aws(region, "sts", "assume-role", "--role-arn", role, "--role-session-name", "ai-crew-acceptance-chain", "--output", "json")
-			requireMarkers(t, chained, []string{"AccessDenied"}, []string{"SecretAccessKey"})
+			if err := roleChainingDenial(chained); err != nil {
+				t.Fatal(err)
+			}
 		}},
 	})
 }
