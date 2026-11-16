@@ -28,7 +28,26 @@ const (
 	containerStart = "ARG AI_CREW_BASE\nFROM ${AI_CREW_BASE}\n"
 )
 
-var hostLoginState = []string{".ssh", ".aws", ".gnupg", ".claude", ".codex", filepath.Join(".config", "gh")}
+var (
+	hostLoginState      = []string{".ssh", ".aws", ".gnupg", ".claude", ".codex", filepath.Join(".config", "gh")}
+	relocatedLoginState = []string{"GH_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GNUPGHOME", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"}
+)
+
+func hostLoginPaths(home string) []string {
+	var located []string
+	for _, name := range hostLoginState {
+		located = append(located, filepath.Join(home, name))
+	}
+	if config := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(config) {
+		located = append(located, filepath.Join(config, "gh"))
+	}
+	for _, variable := range relocatedLoginState {
+		if path, err := filepath.Abs(os.Getenv(variable)); err == nil && os.Getenv(variable) != "" {
+			located = append(located, path)
+		}
+	}
+	return located
+}
 
 var nameShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
@@ -179,9 +198,9 @@ func refuseHostState(root string) error {
 			return fmt.Errorf("%s overlaps AI Crew host state at %s and cannot be mounted as a project", root, dir)
 		}
 	}
-	for _, login := range hostLoginState {
-		if dir := filepath.Join(home, login); overlaps(root, dir) {
-			return fmt.Errorf("%s overlaps host login state at %s and cannot be mounted as a project", root, dir)
+	for _, login := range hostLoginPaths(home) {
+		if overlaps(root, login) {
+			return fmt.Errorf("%s overlaps host login state at %s and cannot be mounted as a project", root, login)
 		}
 	}
 	return refuseEnclosingCheckout(root)
@@ -315,30 +334,38 @@ func reserved(path string) bool {
 	return false
 }
 
-func readContainerfile(root string) ([]byte, error) {
+func openContainerfile(root string, flags int) (*os.File, error) {
 	path := filepath.Join(root, Dir, Containerfile)
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	dir, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: filepath.Dir(path), Err: err}
+	}
+	defer func() { _ = unix.Close(dir) }()
+	fd, err := unix.Openat(dir, Containerfile, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	file := os.NewFile(uintptr(fd), path)
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+func readContainerfile(root string) ([]byte, error) {
+	file, err := openContainerfile(root, unix.O_RDONLY|unix.O_NONBLOCK)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > fileLimit {
-		return nil, fmt.Errorf("%s must be a regular file of at most %d bytes", path, fileLimit)
+		return nil, fmt.Errorf("%s must be a regular file of at most %d bytes", file.Name(), fileLimit)
 	}
 	return io.ReadAll(io.LimitReader(file, fileLimit))
 }
 
 func writeContainerfile(root string) error {
-	dir := filepath.Join(root, Dir)
-	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(filepath.Join(root, Dir), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-		return fmt.Errorf("%s must be a directory", dir)
-	}
-	file, err := os.OpenFile(filepath.Join(dir, Containerfile), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o644)
+	file, err := openContainerfile(root, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL)
 	if errors.Is(err, os.ErrExist) {
 		return nil
 	}
