@@ -47,8 +47,18 @@ func (o *operator) limitFromFirstRequest(window time.Duration) func() time.Time 
 
 func (o *operator) runFile() string {
 	o.t.Helper()
-	runs := runDirs(o.t, o.evidence)
-	data, err := os.ReadFile(filepath.Join(o.evidence, "runs", runs[len(runs)-1], "run.jsonl"))
+	return o.latestRunFile("run.jsonl")
+}
+
+func (o *operator) latestRunFile(name string) string {
+	o.t.Helper()
+	latest, changed := "", time.Time{}
+	for _, run := range runDirs(o.t, o.evidence) {
+		if info, err := os.Stat(filepath.Join(o.evidence, "runs", run, "run.jsonl")); err == nil && info.ModTime().After(changed) {
+			latest, changed = run, info.ModTime()
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(o.evidence, "runs", latest, name))
 	if err != nil {
 		o.t.Fatal(err)
 	}

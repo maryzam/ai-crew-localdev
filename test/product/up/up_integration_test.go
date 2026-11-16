@@ -45,6 +45,7 @@ type scriptedModel struct {
 	bodies [][]byte
 
 	finalRefusals bool
+	codex         codexScript
 }
 
 func (m *scriptedModel) requests() [][]byte {
@@ -66,6 +67,10 @@ func newScriptedModel(t *testing.T) *scriptedModel {
 		model.auth = append(model.auth, r.Header.Get("Authorization"))
 		model.mu.Unlock()
 		body, _ := io.ReadAll(r.Body)
+		if strings.HasSuffix(r.URL.Path, "/responses") {
+			model.answerCodex(w, r, body)
+			return
+		}
 		if !strings.HasSuffix(r.URL.Path, "/v1/messages") {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"input_tokens":1,"data":[]}`)
@@ -194,7 +199,7 @@ func newOperator(t *testing.T) *operator {
 	}
 	o.env = append(os.Environ(), "XDG_DATA_HOME="+o.data, "XDG_CONFIG_HOME="+filepath.Join(base, "config"), "XDG_RUNTIME_DIR="+filepath.Join(base, "rt"),
 		"PATH="+filepath.Join(base, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate, "AI_CREW_GITHUB_API="+o.installGitHubApp(),
+		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "AI_CREW_CODEX_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate, "AI_CREW_GITHUB_API="+o.installGitHubApp(),
 		"AI_CREW_GITHUB_REMOTE=file://"+filepath.Join(base, "remote"), "AI_CREW_PHOENIX_PORT="+unusedPort(t), "AI_CREW_PHOENIX_COLLECTOR_PORT="+unusedPort(t))
 	o.phoenix = "http://127.0.0.1:" + strings.TrimPrefix(o.env[len(o.env)-2], "AI_CREW_PHOENIX_PORT=")
 	o.publishClaudeLogin()
