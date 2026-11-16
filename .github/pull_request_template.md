@@ -2,18 +2,10 @@
 
 State the short, sharp reason for this change: what problem it solves and why now.
 
-## Invariants preserved
+## Checks
 
-List the test names or invariant checks that prove the behavior preserved by this PR.
-
-## Call sites swept
-
-List changed exported symbols and the call sites reviewed, or explain why there are none.
-
-## Build tags exercised
-
-List the verification commands run, including `-race` and `-tags integration` when applicable.
+List the tests that prove the change and the verification commands run, including `-race` and `-tags integration` when applicable.
 
 ## Threat model delta
 
-Describe security implications for broker, policy, or provider changes, or write `N/A`.
+Describe security implications for broker, gateway, credential, or evidence changes, or write `N/A`.
