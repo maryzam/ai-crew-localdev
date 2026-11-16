@@ -70,6 +70,9 @@ func newInitCommand(out io.Writer) *cobra.Command {
 			if err == nil {
 				_, err = fmt.Fprintf(out, "project %s profile saved for %s\n", checkout.Profile.Project, checkout.Root)
 			}
+			if err == nil && options.ApproveContainerfile {
+				_, err = fmt.Fprintf(out, "approved .ai-crew/Containerfile with SHA-256 %s\n", checkout.Profile.ContainerfileSHA256)
+			}
 			if err == nil && checkout.Profile.Repository != "" {
 				_, err = fmt.Fprintf(out, "task containers get read-only GitHub access to %s\n", checkout.Profile.Repository)
 			}
