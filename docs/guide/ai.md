@@ -78,7 +78,7 @@ One task container runs per checkout. `ai up` with the same task label attaches 
 
 Inside the container, agents publish with ordinary commands: `git push origin HEAD:ai/<task>/<name>`, then `gh pr create`, `gh pr edit`, and `gh pr comment`. Published history is append-only: a rewritten branch, a push outside the prefix, or a pull request aimed at anything but the default branch or the run's own branches is refused with the supported alternative. Other `gh` commands run with the read-only token.
 
-If a subscription usage limit stops a command started as `ai up -- <agent command>`, `ai up` waits for the provider's reset time and resumes the same session, at most five times and never for a reset more than eight days away. Interrupt it to cancel the wait. Claude Code waits by itself inside a running session.
+If a subscription usage limit stops a command started as `ai up -- <agent command>`, `ai up` waits for a readable provider reset time and resumes the same session, at most five times and never for a reset more than eight days away. An unreadable reset is recorded without automatic continuation. For Codex automatic continuation, put the prompt last, after all options. Interrupt `ai up` to cancel the wait. Claude Code waits by itself inside a running session.
 
 ## Evidence
 
