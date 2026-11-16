@@ -54,7 +54,7 @@ jobs:
 
           for filename in "${filenames[@]}"; do
             case "$filename" in
-              internal/broker/*|internal/launcher/*|cmd/ai-agent-credential-helper/*|cmd/ai-agent-gh/*|.devcontainer/*)
+              internal/product/broker/*|internal/product/gateway/*|internal/product/github/*|internal/product/awssts/*|internal/product/modelproxy/*|internal/product/login/*|internal/product/shim/*|internal/product/project/*|internal/product/up/*|internal/product/securefile/*|internal/product/evidence/*)
                 is_t3=true
                 ;;
             esac

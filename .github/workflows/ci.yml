@@ -35,12 +35,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: scripts/classify-ci-changes.sh
 
-      - name: Enforce legacy freeze
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: scripts/check-legacy-freeze.sh "$BASE_SHA" "$HEAD_SHA"
-
   docs:
     needs: changes
     if: needs.changes.outputs.docs_changed == 'true'
@@ -107,23 +101,11 @@ jobs:
       - name: Check Podman
         run: podman info
 
-      - name: Readiness smoke
-        run: make readiness
-
-      - name: Login persistence smoke
-        run: make readiness-login
-
-      - name: Native telemetry collection
+      - name: Telemetry and wire capture
         run: make telemetry-check
 
-      - name: Greenfield telemetry and wire capture
-        run: make product-telemetry-check
-
-      - name: Greenfield login image
+      - name: Login image
         run: make login-check
 
-      - name: Thin ai up model path
+      - name: ai up with the genuine CLIs
         run: make up-check
-
-      - name: Local Phoenix integration
-        run: make phoenix-check

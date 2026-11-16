@@ -30,7 +30,6 @@ is_neutral_home() {
 fixture_paths=(
   '*_test.go'
   'testdata/**'
-  'docs/decisions/**'
 )
 
 fixture_matches() {

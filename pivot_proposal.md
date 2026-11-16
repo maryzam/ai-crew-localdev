@@ -276,14 +276,7 @@ Each starts only when run evidence shows its trigger, and none widens the contai
 
 ## How v0 is built
 
-v0 is new code in this repository. Everything outside `internal/product` and `cmd/ai` is frozen, including `.devcontainer`, `cmd/ai-agent`, and packages added after the pivot such as `internal/modelproxy`, `internal/evidence`, `internal/runtelemetry`, `internal/phoenix`, and `internal/platform`. `scripts/check-legacy-freeze.sh` rejects changes to the frozen tree, and the dependency check rejects imports from it. Proven mechanisms are copied into `internal/product` one at a time after review, with their focused tests:
-
-- Git hardening: the hardened runner in `internal/runtime/workspace/git.go` and the checks in `internal/runtime/workspace/workspace.go`, with `TestCheckpointAndApplyIgnoreAgentControlledGitConfiguration`, `TestApplyDoesNotRunSourceHooks`, and `TestCheckpointRejectsGitMetadataEscapesBeforeGitRuns`.
-- Durable audit: `FileAuditLogger` in `internal/broker/core/fileaudit.go`, with its persist-before-return, failure-latching, and unsafe-target tests.
-- GitHub App signing and permission-subset logic in `internal/providers/github`.
-- The model proxy in `internal/modelproxy`, with its compatibility tests.
-- The Phoenix view in `internal/phoenix`. The telemetry receiver and evidence root are copied in by #125.
-- Shared-guidance installation in `internal/app/agentdefaults`, kept for the shared-guidance layer rather than v0.
+v0 is code in `internal/product` and `cmd/ai`. Proven mechanisms from the earlier implementation were copied in one at a time after review, with focused tests: Git hardening, durable audit, GitHub App signing and permission-subset logic, the model proxy, the telemetry receiver and evidence root, and the Phoenix view. The earlier implementation and outdated documents are removed in ordinary commits; anything still needed, such as shared-guidance installation for the later shared-guidance layer, is taken from history. `scripts/check-dependencies.sh` enforces the package boundaries.
 
 v0 has an 11,000-line production Go budget under `internal/product` and `cmd/ai`, excluding test files and counting blank lines. Containerfiles and Collector configuration are separate. The earlier 5,500-line estimate was too small for the required host boundaries: immutable login generations and native refresh, provider-scoped read credentials, quarantined Git publication, crash recovery, and durable evidence with retention and loss reporting. About half the implementation serves credential custody and external publication, a quarter serves evidence collection and storage, and the remainder serves launch, configuration, shims, and the local view. These are required v0 mechanisms rather than native agent-loop replacements or optional frameworks.
 
@@ -291,7 +284,7 @@ v0 has an 11,000-line production Go budget under `internal/product` and `cmd/ai`
 
 Changes merge on hermetic evidence (see below). Live checks are batched into one acceptance run instead of gating each change. The implementing agent interrupts the human only for decisions: going over the line budget, vendor terms, creating provider accounts or credentials, and changing a proof.
 
-Once the model proxy for both CLIs and telemetry have been copied in, legacy code and outdated documents are deleted in normal commits; anything still to be copied is taken from history. History is never rewritten.
+History is never rewritten.
 
 ## What v0 must prove
 
