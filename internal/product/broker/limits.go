@@ -19,6 +19,7 @@ const (
 	UsageLimitEvent        = "run.usage_limit"
 	UsageLimitClearedEvent = "run.usage_limit_cleared"
 	limitBodyPeek          = 64 << 10
+	maximumResetUnix       = 253402300799
 )
 
 type UsageLimit struct {
@@ -101,28 +102,29 @@ func (l *limitWatch) refusal(seen *observedResponse) (UsageLimit, bool) {
 	}
 	var refusal struct {
 		Error struct {
-			Type            string  `json:"type"`
-			ResetsAt        float64 `json:"resets_at"`
-			ResetsInSeconds float64 `json:"resets_in_seconds"`
+			Type            string      `json:"type"`
+			ResetsAt        json.Number `json:"resets_at"`
+			ResetsInSeconds json.Number `json:"resets_in_seconds"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(seen.body.Bytes(), &refusal) != nil || refusal.Error.Type != "usage_limit_reached" {
 		return limit, false
 	}
-	switch {
-	case refusal.Error.ResetsAt > 0:
-		reset := time.Unix(int64(refusal.Error.ResetsAt), 0).UTC()
-		limit.ResetAt = &reset
-	case refusal.Error.ResetsInSeconds > 0:
-		reset := time.Now().Add(time.Duration(refusal.Error.ResetsInSeconds) * time.Second).UTC()
-		limit.ResetAt = &reset
+	if refusal.Error.ResetsAt != "" {
+		limit.ResetAt = unixSeconds(string(refusal.Error.ResetsAt))
+	} else if seconds, err := refusal.Error.ResetsInSeconds.Int64(); err == nil && seconds > 0 {
+		now := time.Now()
+		if seconds <= maximumResetUnix-now.Unix() {
+			reset := time.Unix(now.Unix()+seconds, int64(now.Nanosecond())).UTC()
+			limit.ResetAt = &reset
+		}
 	}
 	return limit, true
 }
 
 func unixSeconds(value string) *time.Time {
 	seconds, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || seconds <= 0 {
+	if err != nil || seconds <= 0 || seconds > maximumResetUnix {
 		return nil
 	}
 	reset := time.Unix(seconds, 0).UTC()
