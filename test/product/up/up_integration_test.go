@@ -24,10 +24,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 )
 
 const (
 	hostToken   = "sk-ant-oat01-host-only-credential-0123456789abcdef"
+	hostSecret  = "host-only-operator-secret"
 	modelAnswer = "AI_CREW_MODEL_OK"
 	githubToken = "ghs_fake_read_token_for_the_run"
 	toolPrompt  = "RUN_THE_SCRIPTED_TOOL"
@@ -202,6 +205,7 @@ func newOperator(t *testing.T) *operator {
 		"AI_CREW_CLAUDE_UPSTREAM="+o.model.server.URL, "AI_CREW_CODEX_UPSTREAM="+o.model.server.URL, "SSL_CERT_FILE="+certificate, "AI_CREW_GITHUB_API="+o.installGitHubApp(),
 		"AI_CREW_GITHUB_REMOTE=file://"+filepath.Join(base, "remote"), "AI_CREW_PHOENIX_PORT="+unusedPort(t), "AI_CREW_PHOENIX_COLLECTOR_PORT="+unusedPort(t))
 	o.phoenix = "http://127.0.0.1:" + strings.TrimPrefix(o.env[len(o.env)-2], "AI_CREW_PHOENIX_PORT=")
+	o.env = append(o.env, "SSH_AUTH_SOCK="+filepath.Join(base, hostSecret+"-agent.sock"), "AWS_ACCESS_KEY_ID="+hostSecret+"-aws-key", "AWS_SECRET_ACCESS_KEY="+hostSecret+"-aws-secret", "GH_TOKEN="+hostSecret+"-gh", "GITHUB_TOKEN="+hostSecret+"-github")
 	o.publishClaudeLogin()
 	if out, err := exec.Command("git", "init", "-q", o.checkout).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
@@ -362,7 +366,7 @@ func (o *operator) support(entries string) {
 
 func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	o := newOperator(t)
-	if _, err := o.run("init", "--repository", "example/demo", "--aws-role", "arn:aws:iam::123456789012:role/reader", "--aws-region", "eu-west-1"); err != nil {
+	if _, err := o.run("init", "--repository", "example/demo", "--aws-role", "arn:aws:iam::123456789012:role/reader", "--aws-region", "eu-west-1", "--cache", "/cache/deps"); err != nil {
 		t.Fatal(err)
 	}
 	planted := filepath.Join(o.checkout, ".ai-crew", "Containerfile")
@@ -412,8 +416,20 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 		t.Fatalf("the task container holds the host credential or cannot be inspected: %v", err)
 	}
 	inside, err := o.run("up", "--task", "check", "--", "sh", "-c", "env; cat /proc/1/environ; grep -rs . /agent-home /etc/claude-code /etc/codex; echo kept >/agent-home/claude/replacement-marker")
-	if err != nil || strings.Contains(inside, hostToken) || strings.Contains(inside, hostToken[:20]) {
-		t.Fatalf("the agent can see the host credential: %v", err)
+	if err != nil || strings.Contains(inside, hostToken) || strings.Contains(inside, hostToken[:20]) || strings.Contains(inside, hostSecret) {
+		t.Fatalf("the agent can see a host credential: %v", err)
+	}
+	mounted, err := exec.Command("podman", "inspect", "--format", "{{range .Mounts}}{{.Destination}} {{end}}", names[0]).Output()
+	destinations := strings.Fields(string(mounted))
+	slices.Sort(destinations)
+	if err != nil || !slices.Equal(destinations, []string{"/agent-home/claude", "/cache/deps", "/run/ai-crew", "/workspaces/demo"}) {
+		t.Fatalf("the task container mounts more than the project, its run socket, the agent home, and the declared cache: %v %v", err, destinations)
+	}
+	pinned, err := o.run("up", "--task", "check", "--", "sh", "-c", "claude --version; codex --version; ls -d /root/.ssh /home/*/.ssh /home/*/.aws /home/*/.config/gh 2>/dev/null; true")
+	claude, _ := agents.Default().Find("claude")
+	codex, _ := agents.Default().Find("codex")
+	if err != nil || !strings.Contains(pinned, claude.Version) || !strings.Contains(pinned, codex.Version) || strings.Contains(pinned, "/.") {
+		t.Fatalf("the task image does not hold exactly the pinned native CLIs and no host login state: %v %q", err, pinned)
 	}
 	credential, err := o.run("up", "--task", "check", "--", "sh", "-c", `printf 'protocol=https\nhost=github.com\n\n' | git credential fill && gh --version >/dev/null`)
 	if err != nil || !strings.Contains(credential, "password="+githubToken) {
@@ -498,6 +514,9 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if audit, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(audit, []byte(`"run.broker_disconnected"`)) || !bytes.Contains(audit, []byte(`"run.broker_rebound"`)) || bytes.Contains(audit, []byte(`"run.ended"`)) {
 		t.Fatalf("the run does not record resuming across the broker restart: %v", err)
 	}
+	if out, err := o.run("up", "--task", "check", "--", "sh", "-c", "echo kept >/cache/deps/marker && echo lost >/tmp/container-marker"); err != nil {
+		t.Fatalf("the agent cannot write its declared cache: %v %s", err, out)
+	}
 	o.stopBroker()
 	if out, err := exec.Command("podman", "stop", "--time", "0", names[0]).CombinedOutput(); err != nil {
 		t.Fatalf("stop: %v %s", err, out)
@@ -505,6 +524,18 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	replaced, err := o.run("up", "--task", "check", "--", "cat", "/agent-home/claude/replacement-marker")
 	if err != nil || strings.TrimSpace(replaced) != "kept" {
 		t.Fatalf("the replacement container lost the home volume: %v %q", err, replaced)
+	}
+	if kept, err := o.run("up", "--task", "check", "--", "sh", "-c", "cat /cache/deps/marker; ls /tmp/container-marker 2>&1; true"); err != nil || !strings.Contains(kept, "kept") || !strings.Contains(kept, "No such file") {
+		t.Fatalf("replacement did not keep the declared cache and nothing else: %v %q", err, kept)
+	}
+	earlier := len(o.model.requests())
+	if out, err := o.run("up", "--task", "check", "--", "claude", "-p", "Carry on.", "--continue", "--output-format", "text"); err != nil || !strings.Contains(out, modelAnswer) {
+		t.Fatalf("claude needed a new login or could not continue after replacement: %v %q", err, out)
+	}
+	if !slices.ContainsFunc(o.model.requests()[earlier:], func(request []byte) bool {
+		return bytes.Contains(request, []byte("Carry on.")) && bytes.Contains(request, []byte("After restart."))
+	}) {
+		t.Fatal("the session continued after replacement does not carry the earlier turn")
 	}
 	after := runDirs(t, o.evidence)
 	if ended, err := os.ReadFile(filepath.Join(dir, "audit.jsonl")); err != nil || !bytes.Contains(ended, []byte(`"run.ended"`)) {
