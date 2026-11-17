@@ -207,7 +207,9 @@ func setSupported(config, candidate string, supported bool) error {
 func buildAI(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "ai")
-	if out, err := exec.Command("go", "build", "-o", path, "../../cmd/ai").CombinedOutput(); err != nil {
+	command := exec.Command("go", "build", "-o", path, "../../cmd/ai")
+	command.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("build ai: %v\n%s", err, out)
 	}
 	return path
