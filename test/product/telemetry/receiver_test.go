@@ -173,7 +173,7 @@ func TestReceiverCountersSurviveRestart(t *testing.T) {
 func TestPruningNeverHidesAcknowledgedTelemetry(t *testing.T) {
 	root := newRoot(t)
 	r := startReceiver(t, root, hostContext("run-prune"))
-	const workers, perWorker, pruners = 4, 50, 3
+	const workers, perBatch, pruners = 4, 25, 3
 	var acknowledged, wg sync.WaitGroup
 	var mu sync.Mutex
 	acked := 0
@@ -195,20 +195,25 @@ func TestPruningNeverHidesAcknowledgedTelemetry(t *testing.T) {
 			}
 		}()
 	}
-	for w := 0; w < workers; w++ {
-		acknowledged.Add(1)
-		go func(w int) {
-			defer acknowledged.Done()
-			for i := 0; i < perWorker; i++ {
-				if r.post(t, "/otlp/claude/v1/logs", "application/json", strings.NewReader(logPayload(fmt.Sprintf("m%02d-%03d", w, i))), nil) == http.StatusOK {
-					mu.Lock()
-					acked++
-					mu.Unlock()
+	for batch := 0; batch < 2; batch++ {
+		for w := 0; w < workers; w++ {
+			acknowledged.Add(1)
+			go func(w int) {
+				defer acknowledged.Done()
+				for i := 0; i < perBatch; i++ {
+					if r.post(t, "/otlp/claude/v1/logs", "application/json", strings.NewReader(logPayload(fmt.Sprintf("m%02d-%03d", w, batch*perBatch+i))), nil) == http.StatusOK {
+						mu.Lock()
+						acked++
+						mu.Unlock()
+					}
 				}
-			}
-		}(w)
+			}(w)
+		}
+		acknowledged.Wait()
+		if _, err := root.PruneTelemetry(0, nil); err != nil {
+			t.Error(err)
+		}
 	}
-	acknowledged.Wait()
 	close(done)
 	wg.Wait()
 
