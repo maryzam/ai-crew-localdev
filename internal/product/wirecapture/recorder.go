@@ -32,7 +32,7 @@ type Limits struct {
 var DefaultLimits = Limits{MaxBodyBytes: maxBodyBytes, MaxInFlightBytes: 256 << 20, MaxQueued: 256}
 
 var requestHeaders = map[string]bool{
-	"Anthropic-Beta": true, "Anthropic-Version": true, "Content-Encoding": true, "Content-Type": true, "Openai-Beta": true, "Originator": true, "Session_id": true, "User-Agent": true, "X-Claude-Code-Session-Id": true, "X-Client-Request-Id": true,
+	"Anthropic-Beta": true, "Anthropic-Version": true, "Content-Encoding": true, "Content-Type": true, "Openai-Beta": true, "Originator": true, "Session_id": true, "Traceparent": true, "User-Agent": true, "X-Claude-Code-Session-Id": true, "X-Client-Request-Id": true,
 }
 
 var responseHeaders = map[string]bool{
