@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
 )
 
 func TestPinnedCLIsExposeRequestHeadersThatMatchTheirTelemetry(t *testing.T) {
@@ -16,19 +18,14 @@ func TestPinnedCLIsExposeRequestHeadersThatMatchTheirTelemetry(t *testing.T) {
 		t.Run(c.agent, func(t *testing.T) {
 			cli := buildCLIImage(t, c.agent, c.pinned)
 			var mu sync.Mutex
-			var expected []string
+			requests := 0
 			model := func(s sentinels, l *modelLog) http.Handler {
 				next := c.model(s, l)
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/messages") || strings.HasSuffix(r.URL.Path, "/responses")) {
 						mu.Lock()
-						id := fmt.Sprintf("request-header-%d", len(expected)+1)
-						w.Header().Set("Request-Id", id)
-						if c.agent == "claude" {
-							expected = append(expected, id)
-						} else {
-							expected = append(expected, r.Header.Get("Traceparent"))
-						}
+						requests++
+						w.Header().Set("Request-Id", fmt.Sprintf("request-header-%d", requests))
 						mu.Unlock()
 					}
 					next.ServeHTTP(w, r)
@@ -37,6 +34,23 @@ func TestPinnedCLIsExposeRequestHeadersThatMatchTheirTelemetry(t *testing.T) {
 			run := newTelemetryRun(t, cli, model, 0)
 			spec := c.run(t, run)
 			run.execute(t, spec)
+			if err := run.recorder.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var expected []string
+			if err := wirecapture.Each(run.root, run.context.RunID, func(exchange wirecapture.Exchange, _, _ []byte) error {
+				generation := strings.HasSuffix(exchange.Path, "/messages") || strings.HasSuffix(exchange.Path, "/responses")
+				if exchange.Method == http.MethodPost && exchange.Status == http.StatusOK && generation {
+					header := http.Header(exchange.ResponseHeaders).Get("Request-Id")
+					if c.agent == "codex" {
+						header = http.Header(exchange.RequestHeaders).Get("Traceparent")
+					}
+					expected = append(expected, header)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			found := map[string]bool{}
 			var visit func(any)
 			visit = func(value any) {
@@ -70,8 +84,6 @@ func TestPinnedCLIsExposeRequestHeadersThatMatchTheirTelemetry(t *testing.T) {
 				}
 				visit(value)
 			}
-			mu.Lock()
-			defer mu.Unlock()
 			if len(expected) < 2 {
 				t.Fatal("the native tool turn did not make two generation requests")
 			}
@@ -81,7 +93,7 @@ func TestPinnedCLIsExposeRequestHeadersThatMatchTheirTelemetry(t *testing.T) {
 				if c.agent == "codex" {
 					parts := strings.Split(header, "-")
 					if len(parts) != 4 {
-						t.Fatal("Codex did not send a W3C traceparent header")
+						t.Fatal("the captured Codex generation has no W3C traceparent header")
 					}
 					key = parts[1] + "/" + parts[2]
 				}
