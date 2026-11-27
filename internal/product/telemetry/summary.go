@@ -56,6 +56,7 @@ type Summary struct {
 	Receiver       *Stats
 	Pruned         []evidence.PrunedTelemetry
 	Usage          []SessionUsage
+	HumanInput     []HumanInput
 }
 
 func Summarize(root *evidence.Root, run string) (Summary, error) {
@@ -68,8 +69,9 @@ func Summarize(root *evidence.Root, run string) (Summary, error) {
 		summary.TelemetryBytes = info.Size()
 	}
 	sessions := map[[3]string]*SessionUsage{}
+	activity := activityLog{}
 	summary.Malformed, err = evidence.EachLine(path, func(line []byte) error {
-		return tally(line, summary.Records, sessions)
+		return tally(line, summary.Records, sessions, activity)
 	})
 	if err != nil {
 		return summary, err
@@ -77,6 +79,7 @@ func Summarize(root *evidence.Root, run string) (Summary, error) {
 	for _, session := range sessions {
 		summary.Usage = append(summary.Usage, *session)
 	}
+	summary.HumanInput = activity.humanInput()
 	sort.Slice(summary.Usage, func(i, j int) bool {
 		a, b := summary.Usage[i], summary.Usage[j]
 		if a.Agent != b.Agent {
@@ -154,8 +157,10 @@ type otlpAttribute struct {
 }
 
 type otlpRecord struct {
-	Body       otlpValue       `json:"body"`
-	Attributes []otlpAttribute `json:"attributes"`
+	TimeUnixNano         json.Number     `json:"timeUnixNano"`
+	ObservedTimeUnixNano json.Number     `json:"observedTimeUnixNano"`
+	Body                 otlpValue       `json:"body"`
+	Attributes           []otlpAttribute `json:"attributes"`
 }
 
 type otlpLine struct {
@@ -179,7 +184,7 @@ type otlpLine struct {
 	} `json:"resourceSpans"`
 }
 
-func tally(line []byte, records map[string]int, sessions map[[3]string]*SessionUsage) error {
+func tally(line []byte, records map[string]int, sessions map[[3]string]*SessionUsage, activity activityLog) error {
 	var payload otlpLine
 	if err := json.Unmarshal(line, &payload); err != nil {
 		return err
@@ -190,6 +195,7 @@ func tally(line []byte, records map[string]int, sessions map[[3]string]*SessionU
 			records["logs"] += len(scope.LogRecords)
 			for _, record := range scope.LogRecords {
 				addUsage(agent, record, sessions)
+				activity.add(agent, record)
 			}
 		}
 	}

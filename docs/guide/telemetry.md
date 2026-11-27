@@ -24,6 +24,8 @@ Shows the latest run or the one you name: stored records, receiver losses, captu
 
 It also compares the broker's own count of model requests, per agent and against the run's request budget, with the request count the agents' telemetry reports, and totals cached against uncached prompt tokens. A gap between the two request counts points at lost or disabled agent telemetry.
 
+It also counts human input per agent from the agents' native telemetry: user prompts (`user_prompt`) and permission decisions a person made (`tool_decision` with a `user` source). Idle time is the sum, per session, of the gaps between the agent's last recorded activity and each human input, so it measures time the run spent waiting for a person. These figures are reported by the agents, not enforced by the broker, and are only as complete as the stored telemetry.
+
 ## Model request budget
 
 Each run may send 2000 model generation requests (Claude `/messages`, Codex `/responses`) through the broker. The count covers every agent and sub-agent in the run's container, because all of them reach the model through the same run socket. Other model calls, such as token counting, are not counted. The broker records each admitted request in the run's evidence before forwarding it, so the count survives a broker restart. At the cap the broker refuses further generation with a non-retryable `429` and records that the budget is exhausted; telemetry, capture, `ai logs` and GitHub access keep working, and all evidence stays readable.
