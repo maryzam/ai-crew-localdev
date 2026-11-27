@@ -19,6 +19,7 @@ const (
 var promptEvents = []string{"claude_code.user_prompt", "codex.user_prompt"}
 var decisionEvents = []string{"claude_code.tool_decision", "codex.tool_decision"}
 var activitySessionKeys = []string{"conversation.id", "session.id"}
+var nonInteractiveOriginators = []string{"codex_exec"}
 
 type HumanInput struct {
 	Agent     string
@@ -41,6 +42,7 @@ func (a activityLog) add(agent string, record otlpRecord) {
 	}
 	kind := agentActivity
 	switch {
+	case slices.Contains(nonInteractiveOriginators, text(record.Attributes, "originator")):
 	case slices.Contains(promptEvents, name):
 		kind = humanPrompt
 	case slices.Contains(decisionEvents, name) && strings.HasPrefix(strings.ToLower(text(record.Attributes, "source")), "user"):
@@ -54,6 +56,14 @@ func (a activityLog) add(agent string, record otlpRecord) {
 	}
 	key := [2]string{agent, session}
 	a[key] = append(a[key], activityMark{at: recordTime(record), kind: kind})
+}
+
+func (a activityLog) resumed(agent string, at int64) {
+	for key := range a {
+		if key[0] == agent {
+			a[key] = append(a[key], activityMark{at: at, kind: agentActivity})
+		}
+	}
 }
 
 func (a activityLog) humanInput() []HumanInput {

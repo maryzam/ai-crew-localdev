@@ -185,7 +185,7 @@ func (s *Service) continueAfterLimits(ctx context.Context, root *evidence.Root, 
 		if err := client.BindContainer(ctx, spec.Run, name); err != nil {
 			return fmt.Errorf("the task container stopped while waiting for the %s usage limit to reset: %w", agent.Name, err)
 		}
-		if err := note("run.resumed", map[string]any{"command": resumed, "resume": resumes + 1}); err != nil {
+		if err := note(evidence.RunResumedEvent, map[string]any{"command": resumed, "resume": resumes + 1}); err != nil {
 			return errors.Join(failure, err)
 		}
 		started = time.Now()

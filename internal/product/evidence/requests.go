@@ -10,6 +10,7 @@ const (
 	ModelAuditPrefix            = "model."
 	RunBoundEvent               = "run.bound"
 	RunReboundEvent             = "run.broker_rebound"
+	RunResumedEvent             = "run.resumed"
 	RequestBudgetWarningEvent   = "run.request_budget_warning"
 	RequestBudgetExhaustedEvent = "run.request_budget_exhausted"
 	forwardedDecision           = "forwarded"

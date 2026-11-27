@@ -79,7 +79,6 @@ func Summarize(root *evidence.Root, run string) (Summary, error) {
 	for _, session := range sessions {
 		summary.Usage = append(summary.Usage, *session)
 	}
-	summary.HumanInput = activity.humanInput()
 	sort.Slice(summary.Usage, func(i, j int) bool {
 		a, b := summary.Usage[i], summary.Usage[j]
 		if a.Agent != b.Agent {
@@ -92,16 +91,24 @@ func Summarize(root *evidence.Root, run string) (Summary, error) {
 	})
 	snapshots := map[string]Stats{}
 	if _, err := root.RunEvents(run, func(event evidence.RunEvent) {
-		if event.Event != ReceiverStatsEvent {
-			return
-		}
-		var snapshot statsSnapshot
-		if json.Unmarshal(event.Data, &snapshot) == nil {
-			snapshots[snapshot.Instance] = snapshot.Stats
+		switch event.Event {
+		case ReceiverStatsEvent:
+			var snapshot statsSnapshot
+			if json.Unmarshal(event.Data, &snapshot) == nil {
+				snapshots[snapshot.Instance] = snapshot.Stats
+			}
+		case evidence.RunResumedEvent:
+			var resumed struct {
+				Agent string `json:"agent"`
+			}
+			if json.Unmarshal(event.Data, &resumed) == nil && resumed.Agent != "" {
+				activity.resumed(resumed.Agent, event.Time.UnixNano())
+			}
 		}
 	}); err != nil {
 		return summary, err
 	}
+	summary.HumanInput = activity.humanInput()
 	if len(snapshots) > 0 {
 		combined := Stats{}
 		for _, stats := range snapshots {
