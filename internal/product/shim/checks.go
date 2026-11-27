@@ -11,7 +11,7 @@ import (
 
 func (s Shim) Check(ctx context.Context, args []string) error {
 	if len(args) < 2 || len(args) > 4 {
-		return errors.New("usage: ai check NAME SHA [RUN [TEST-OR-STEP]]")
+		return errors.New("usage: ai check NAME SHA [RUN [DIAGNOSTIC]]")
 	}
 	method := http.MethodGet
 	if len(args) == 2 {

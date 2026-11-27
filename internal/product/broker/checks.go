@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,32 +21,39 @@ import (
 
 const checkReplyLimit = 4096
 const checkRequestBudget = 20 * time.Second
+const checkHostPath = "[host path]"
 
+var checkName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,39}$")
 var checkSHA = regexp.MustCompile("^[a-f0-9]{40}$")
 var checkRunnerSHA = regexp.MustCompile("^[a-f0-9]{64}$")
-var checkRunID = regexp.MustCompile("^check-[0-9]{4}-[0-9]{6}-[0-9]+$")
-var checkDiagnostic = regexp.MustCompile("^[A-Za-z0-9_-]{1,120}$")
+var checkRunID = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+var checkDiagnostic = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+var checkStates = []string{"running", "passed", "failed", "error"}
 
 type checkApproval struct {
-	Repository string `json:"repository"`
-	Checkout   string `json:"checkout"`
-	Runner     string `json:"runner"`
-	RunnerSHA  string `json:"runner_sha256"`
-	Artifacts  string `json:"artifacts"`
-	SHA        string `json:"sha"`
-	Name       string `json:"name"`
+	Repository     string   `json:"repository"`
+	Name           string   `json:"name"`
+	SHA            string   `json:"sha"`
+	Checkout       string   `json:"checkout"`
+	Runner         string   `json:"runner"`
+	RunnerSHA      string   `json:"runner_sha256"`
+	ProtectedPaths []string `json:"protected_paths"`
 }
 
 type checkReply struct {
-	RunID      string          `json:"run_id,omitempty"`
+	RunID      string          `json:"run_id"`
+	Name       string          `json:"name"`
 	Head       string          `json:"head"`
 	State      string          `json:"state"`
-	Summary    string          `json:"summary"`
 	ExitCode   int             `json:"exit_code"`
-	Selection  string          `json:"selection"`
+	Summary    string          `json:"summary"`
 	Diagnostic string          `json:"diagnostic,omitempty"`
 	Truncated  bool            `json:"truncated,omitempty"`
 	Tests      json.RawMessage `json:"tests,omitempty"`
+}
+
+func (r checkReply) inFlight() bool {
+	return r.State == "running"
 }
 
 type checkAccess struct {
@@ -61,7 +69,7 @@ func (c checkAccess) routes(mux *http.ServeMux) {
 
 func (c checkAccess) serve(w http.ResponseWriter, r *http.Request) {
 	name, sha, id, diagnostic := r.PathValue("name"), r.PathValue("sha"), r.PathValue("run"), r.PathValue("diagnostic")
-	if name != "jxl" || !checkSHA.MatchString(sha) || (id != "" && !checkRunID.MatchString(id)) || (diagnostic != "" && !checkDiagnostic.MatchString(diagnostic)) {
+	if !checkName.MatchString(name) || !checkSHA.MatchString(sha) || (id != "" && !checkRunID.MatchString(id)) || (diagnostic != "" && !checkDiagnostic.MatchString(diagnostic)) {
 		http.Error(w, "invalid named check, SHA, run ID or diagnostic", http.StatusBadRequest)
 		return
 	}
@@ -128,7 +136,7 @@ func (l *checkLaunches) request(ctx context.Context, approval checkApproval, aut
 	}
 	if launch.runID != "" {
 		current, err := approval.read(ctx, launch.runID, "")
-		if err != nil || (current.State != "complete" && current.State != "incomplete") {
+		if err != nil || current.inFlight() {
 			return current, err
 		}
 		launch.runID = ""
@@ -139,7 +147,7 @@ func (l *checkLaunches) request(ctx context.Context, approval checkApproval, aut
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkRequestBudget)
 	defer cancel()
 	reply, err := approval.start(runCtx)
-	if err == nil && (reply.State == "running" || reply.State == "starting" || reply.State == "finalizing") {
+	if err == nil && reply.inFlight() {
 		launch.runID = reply.RunID
 	}
 	return reply, err
@@ -174,9 +182,18 @@ func loadCheckApprovals(configDir string) ([]checkApproval, error) {
 	if err != nil {
 		return nil, err
 	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
 	var approvals []checkApproval
-	err = json.Unmarshal(raw, &approvals)
-	return approvals, err
+	if err := decoder.Decode(&approvals); err != nil {
+		return nil, err
+	}
+	for _, approval := range approvals {
+		if approval.Repository == "" || !checkName.MatchString(approval.Name) || !checkSHA.MatchString(approval.SHA) {
+			return nil, errors.New("check approval needs a repository, a valid name and a full SHA")
+		}
+	}
+	return approvals, nil
 }
 
 func CheckTaskCheckout(ctx context.Context, checkout string) error {
@@ -196,12 +213,8 @@ func CheckTaskCheckout(ctx context.Context, checkout string) error {
 	if err != nil {
 		return err
 	}
-	mounts, err := dockerCheckMounts(ctx)
-	if err != nil {
-		return err
-	}
 	for _, approval := range approvals {
-		protected, err := approval.protectedPaths(ctx, mounts)
+		protected, err := approval.protectedPaths(ctx)
 		if err != nil {
 			return err
 		}
@@ -214,19 +227,20 @@ func CheckTaskCheckout(ctx context.Context, checkout string) error {
 	return nil
 }
 
-func (a checkApproval) protectedPaths(ctx context.Context, mounts []byte) ([]string, error) {
-	paths := []string{a.Checkout, filepath.Dir(a.Runner), a.Artifacts}
-	if !filepath.IsAbs(a.Runner) || pathContains(a.Checkout, a.Runner) || pathContains(filepath.Dir(a.Runner), a.Checkout) {
+func (a checkApproval) protectedPaths(ctx context.Context) ([]string, error) {
+	runnerDir := filepath.Dir(a.Runner)
+	if !filepath.IsAbs(a.Runner) || pathContains(a.Checkout, a.Runner) || pathContains(runnerDir, a.Checkout) {
 		return nil, errors.New("runner must be installed outside the approved checkout")
 	}
-	if !checkRunnerSHA.MatchString(a.RunnerSHA) || securefile.RequireOwnerOnlyDir(filepath.Dir(a.Runner)) != nil {
+	if !checkRunnerSHA.MatchString(a.RunnerSHA) || securefile.RequireOwnerOnlyDir(runnerDir) != nil {
 		return nil, errors.New("named runner must be pinned in a private directory")
 	}
 	digest, err := securefile.HashOwnerOnly(a.Runner, 4<<20)
 	if err != nil || digest != a.RunnerSHA {
 		return nil, errors.New("named runner differs from its approved SHA-256")
 	}
-	for _, path := range append(paths, a.Runner) {
+	protected := append([]string{a.Checkout, runnerDir, a.Runner}, a.ProtectedPaths...)
+	for _, path := range protected {
 		resolved, err := filepath.EvalSymlinks(path)
 		if !filepath.IsAbs(path) || err != nil || resolved != path {
 			return nil, errors.New("use canonical host paths for isolated checks")
@@ -241,21 +255,9 @@ func (a checkApproval) protectedPaths(ctx context.Context, mounts []byte) ([]str
 		if err != nil || !filepath.IsAbs(resolved) {
 			return nil, errors.New("could not resolve approved checkout metadata")
 		}
-		paths = append(paths, resolved)
+		protected = append(protected, resolved)
 	}
-	dockerPaths, err := protectedDockerPaths(mounts, a.Artifacts, filepath.Dir(a.Runner))
-	if err != nil {
-		return nil, err
-	}
-	return append(paths, dockerPaths...), nil
-}
-
-func dockerCheckMounts(ctx context.Context) ([]byte, error) {
-	mounts, err := boundedCheckCommand(ctx, "", 64<<10, "docker", "inspect", "--format", "{{json .Mounts}}", "krita-revive-env")
-	if err != nil {
-		return nil, errors.New("could not verify Docker check mounts")
-	}
-	return mounts, nil
+	return protected, nil
 }
 
 func (a checkApproval) checkIsolation(ctx context.Context, config string) error {
@@ -263,11 +265,7 @@ func (a checkApproval) checkIsolation(ctx context.Context, config string) error 
 	if err != nil {
 		return err
 	}
-	mounts, err := dockerCheckMounts(ctx)
-	if err != nil {
-		return err
-	}
-	paths, err := a.protectedPaths(ctx, mounts)
+	protected, err := a.protectedPaths(ctx)
 	if err != nil {
 		return err
 	}
@@ -284,79 +282,16 @@ func (a checkApproval) checkIsolation(ctx context.Context, config string) error 
 	if err != nil {
 		return err
 	}
-	if lines := bytes.Split(bytes.TrimSpace(mounted), []byte("\n")); len(lines) != len(ids) {
+	lines := bytes.Split(bytes.TrimSpace(mounted), []byte("\n"))
+	if len(lines) != len(ids) {
 		return errors.New("could not account for container mounts")
-	} else {
-		for _, line := range lines {
-			if err := verifyCheckMounts(line, append(paths, config)); err != nil {
-				return err
-			}
+	}
+	for _, line := range lines {
+		if err := verifyCheckMounts(line, append(protected, config)); err != nil {
+			return err
 		}
 	}
 	return nil
-}
-
-func protectedDockerPaths(raw []byte, approved, runnerDir string) ([]string, error) {
-	var mounts []struct {
-		Source, Destination string
-		RW                  bool
-	}
-	if err := json.Unmarshal(raw, &mounts); err != nil {
-		return nil, err
-	}
-	const persistent = "/home/appimage/persistent"
-	artifactTarget := filepath.Join(persistent, "runs", "okbro-check")
-	var protected []string
-	matching := 0
-	runnerTargets := map[string]int{}
-	for index, mount := range mounts {
-		if !filepath.IsAbs(mount.Destination) {
-			return nil, errors.New("could not resolve a Docker mount destination")
-		}
-		if mount.Destination != persistent &&
-			(pathContains(artifactTarget, mount.Destination) || pathContains(mount.Destination, artifactTarget)) {
-			return nil, errors.New("nested Docker mount overlaps the check artifact root")
-		}
-		if mount.Source == "" {
-			continue
-		}
-		source, err := filepath.EvalSymlinks(mount.Source)
-		if err != nil || !filepath.IsAbs(source) {
-			return nil, errors.New("could not resolve a Docker check mount")
-		}
-		protected = append(protected, source)
-		if mount.RW && (pathContains(source, runnerDir) || pathContains(runnerDir, source)) {
-			return nil, errors.New("trusted runner is reachable through a writable Docker mount")
-		}
-		if pathContains(source, runnerDir) {
-			rel, _ := filepath.Rel(source, runnerDir)
-			runnerTargets[filepath.Join(mount.Destination, rel)] = index
-		}
-		if mount.Destination == persistent {
-			root, err := filepath.EvalSymlinks(filepath.Join(source, "runs", "okbro-check"))
-			if err != nil || root != approved {
-				return nil, errors.New("approved artifact root differs from the Docker runner")
-			}
-			matching++
-		}
-	}
-	if matching != 1 {
-		return nil, errors.New("runner artifact root is ambiguous")
-	}
-	if len(runnerTargets) == 0 {
-		return nil, errors.New("trusted runner tools must be mounted read-only into Docker")
-	}
-	for target, runnerMount := range runnerTargets {
-		mountRoot := mounts[runnerMount].Destination
-		for index, mount := range mounts {
-			destination := mount.Destination
-			if index != runnerMount && pathContains(mountRoot, destination) &&
-				(pathContains(target, destination) || pathContains(destination, target)) {
-				return nil, errors.New("nested Docker mount overlaps trusted runner tools")
-			}
-		}
-	}
-	return protected, nil
 }
 
 func verifyCheckMounts(raw []byte, protected []string) error {
@@ -395,41 +330,59 @@ func (a checkApproval) start(ctx context.Context) (checkReply, error) {
 	if err != nil || len(status) != 0 {
 		return checkReply{}, errors.New("approved checkout must be clean")
 	}
-	return a.run(ctx, "", "", []string{"check", a.Name, "--detach", "--json", "--expected-head", a.SHA})
+	return a.run(ctx, "", "", "start", a.Name, a.SHA)
 }
 
 func (a checkApproval) read(ctx context.Context, run, diagnostic string) (checkReply, error) {
-	args := []string{"status", run, "--json"}
 	if diagnostic != "" {
-		args = []string{"excerpt", run, diagnostic, "--json"}
+		return a.run(ctx, run, diagnostic, "excerpt", a.Name, a.SHA, run, diagnostic)
 	}
-	return a.run(ctx, run, diagnostic, args)
+	return a.run(ctx, run, "", "status", a.Name, a.SHA, run)
 }
 
-func (a checkApproval) run(ctx context.Context, run, diagnostic string, args []string) (checkReply, error) {
+func (a checkApproval) run(ctx context.Context, run, diagnostic string, args ...string) (checkReply, error) {
 	output, err := boundedCheckCommand(ctx, a.Checkout, checkReplyLimit, a.Runner, args...)
-	var exited *exec.ExitError
-	if err != nil && (!errors.As(err, &exited) || exited.ExitCode() < 0 || exited.ExitCode() > 2) {
+	if err != nil {
 		return checkReply{}, err
 	}
-	var reply checkReply
 	var evidence struct {
 		checkReply
-		Job   string `json:"job"`
-		Dirty *bool  `json:"dirty"`
+		Clean *bool `json:"clean"`
 	}
 	if err := json.Unmarshal(output, &evidence); err != nil {
-		return reply, err
+		return checkReply{}, err
 	}
-	reply = evidence.checkReply
-	if evidence.Job != "check" || evidence.Dirty == nil || *evidence.Dirty || !checkRunID.MatchString(reply.RunID) || (run != "" && reply.RunID != run) || reply.Head != a.SHA || reply.Selection != a.Name {
+	reply := evidence.checkReply
+	if evidence.Clean == nil || !*evidence.Clean || !checkRunID.MatchString(reply.RunID) || (run != "" && reply.RunID != run) || reply.Head != a.SHA || reply.Name != a.Name || !slices.Contains(checkStates, reply.State) {
 		return checkReply{}, errors.New("runner evidence does not match the approved check")
 	}
 	reply.Diagnostic = diagnostic
-	for _, path := range []string{a.Checkout, a.Artifacts, "/home/appimage/persistent"} {
-		reply.Summary = strings.ReplaceAll(reply.Summary, path, "[host path]")
-	}
+	reply.Summary, reply.Tests = a.scrub(reply.Summary), a.scrubTests(reply.Tests)
 	return reply, nil
+}
+
+func (a checkApproval) hostPaths() []string {
+	hostPaths := append([]string{a.Checkout, filepath.Dir(a.Runner)}, a.ProtectedPaths...)
+	slices.SortFunc(hostPaths, func(x, y string) int { return len(y) - len(x) })
+	return hostPaths
+}
+
+func (a checkApproval) scrub(text string) string {
+	for _, path := range a.hostPaths() {
+		text = strings.ReplaceAll(text, path, checkHostPath)
+	}
+	return text
+}
+
+func (a checkApproval) scrubTests(tests json.RawMessage) json.RawMessage {
+	if len(tests) == 0 {
+		return nil
+	}
+	scrubbed := json.RawMessage(a.scrub(string(tests)))
+	if !json.Valid(scrubbed) {
+		return nil
+	}
+	return scrubbed
 }
 
 func boundedCheckCommand(ctx context.Context, dir string, limit int, command string, args ...string) ([]byte, error) {

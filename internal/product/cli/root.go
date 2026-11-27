@@ -97,7 +97,7 @@ func newInitCommand(out io.Writer) *cobra.Command {
 
 func newCheckCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:   "check NAME SHA [RUN [TEST-OR-STEP]]",
+		Use:   "check NAME SHA [RUN [DIAGNOSTIC]]",
 		Short: "Run an approved project check or read bounded host evidence",
 		Args:  cobra.RangeArgs(2, 4),
 		RunE: func(command *cobra.Command, args []string) error {

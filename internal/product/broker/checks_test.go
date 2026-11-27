@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,8 +19,8 @@ import (
 
 func TestNamedCheckRequiresOwnerApprovalForExactIdentity(t *testing.T) {
 	root := t.TempDir()
-	access := checkAccess{daemon: &Daemon{configDir: root}, spec: RunSpec{Repository: "owner/okbro"}}
-	check := checkApproval{Repository: "owner/okbro", Name: "jxl", SHA: strings.Repeat("a", 40)}
+	access := checkAccess{daemon: &Daemon{configDir: root}, spec: RunSpec{Repository: "example/project"}}
+	check := checkApproval{Repository: "example/project", Name: "unit", SHA: strings.Repeat("a", 40)}
 	raw, err := json.Marshal([]checkApproval{check})
 	if err != nil {
 		t.Fatal(err)
@@ -32,8 +33,8 @@ func TestNamedCheckRequiresOwnerApprovalForExactIdentity(t *testing.T) {
 		name, sha string
 		ok        bool
 	}{
-		{"jxl", check.SHA, true},
-		{"jxl", strings.Repeat("b", 40), false},
+		{"unit", check.SHA, true},
+		{"unit", strings.Repeat("b", 40), false},
 		{"refresh", check.SHA, false},
 	} {
 		_, err := access.approval(tt.name, tt.sha)
@@ -45,10 +46,26 @@ func TestNamedCheckRequiresOwnerApprovalForExactIdentity(t *testing.T) {
 	if _, err := access.approval(check.Name, check.SHA); err == nil {
 		t.Fatal("approval accepted a different repository")
 	}
+	access.spec.Repository = "example/project"
+	for _, invalid := range []string{
+		`[{"repository":"example/project","name":"unit","sha":"` + check.SHA + `","artifacts":"/x"}]`,
+		`[{"repository":"example/project","name":"../unit","sha":"` + check.SHA + `"}]`,
+		`[{"repository":"","name":"unit","sha":"` + check.SHA + `"}]`,
+	} {
+		if err := securefile.WriteOwnerOnly(path, []byte(invalid)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := access.approval(check.Name, check.SHA); err == nil {
+			t.Fatalf("approval accepted invalid configuration %s", invalid)
+		}
+	}
+	if err := securefile.WriteOwnerOnly(path, raw); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}
-	access.spec.Repository = "owner/okbro"
+	access.spec.Repository = "example/project"
 	if _, err := access.approval(check.Name, check.SHA); err == nil {
 		t.Fatal("approval accepted a non-private file")
 	}
@@ -86,30 +103,43 @@ func TestNamedCheckMountsMustExcludeHostArtifacts(t *testing.T) {
 func TestNamedCheckReadRequiresMatchingEvidenceAndCapsReply(t *testing.T) {
 	root := t.TempDir()
 	sha := strings.Repeat("a", 40)
-	id := "check-1128-060655-1277382"
-	a := checkApproval{Checkout: root, Artifacts: root, Runner: filepath.Join(root, "runner"), SHA: sha, Name: "jxl"}
-	writeRunner := func(head string, dirty bool) {
+	id := "run-7"
+	a := checkApproval{Checkout: root, ProtectedPaths: []string{root + "/artifacts"}, Runner: filepath.Join(root, "runner"), SHA: sha, Name: "unit"}
+	writeRunner := func(evidence map[string]any) {
 		t.Helper()
-		encoded, err := json.Marshal(map[string]any{"job": "check", "head": head, "dirty": dirty, "run_id": id, "selection": "jxl", "state": "complete", "summary": root})
+		reply := map[string]any{"name": "unit", "head": sha, "clean": true, "run_id": id, "state": "passed", "summary": root + "/artifacts/log", "tests": map[string]string{"log": root + "/x"}}
+		for key, value := range evidence {
+			reply[key] = value
+		}
+		encoded, err := json.Marshal(reply)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(a.Runner, []byte("#!/bin/sh\nprintf '%s\\n' '"+string(encoded)+"'\n"), 0700); err != nil {
+		source := fmt.Sprintf("#!/bin/sh\n[ \"$*\" = 'excerpt unit %s %s test' ] || exit 3\nprintf '%%s\\n' '%s'\n", sha, id, encoded)
+		if err := os.WriteFile(a.Runner, []byte(source), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	ctx := context.Background()
-	writeRunner(strings.Repeat("b", 40), false)
-	if _, err := a.read(ctx, id, "test"); err == nil {
-		t.Fatal("read accepted evidence for a stale SHA")
+	for _, evidence := range []map[string]any{
+		{"head": strings.Repeat("b", 40)},
+		{"clean": false},
+		{"clean": nil},
+		{"name": "other"},
+		{"run_id": "run-8"},
+		{"state": "complete"},
+	} {
+		writeRunner(evidence)
+		if _, err := a.read(ctx, id, "test"); err == nil {
+			t.Fatalf("read accepted mismatched evidence %v", evidence)
+		}
 	}
-	writeRunner(sha, true)
-	if _, err := a.read(ctx, id, "test"); err == nil {
-		t.Fatal("read accepted evidence for a dirty checkout")
+	writeRunner(nil)
+	if _, err := a.read(ctx, id, ""); err == nil {
+		t.Fatal("status read accepted runner arguments meant for an excerpt")
 	}
-	writeRunner(sha, false)
 	reply, err := a.read(ctx, id, "test")
-	if err != nil || reply.Summary != "[host path]" || reply.Diagnostic != "test" {
+	if err != nil || reply.Summary != "[host path]/log" || string(reply.Tests) != `{"log":"[host path]/x"}` || reply.Diagnostic != "test" {
 		t.Fatalf("matching evidence was not scoped: %#v, %v", reply, err)
 	}
 	reply.Summary = strings.Repeat("ä", checkReplyLimit)
@@ -142,15 +172,15 @@ func TestNamedCheckDoesNotStartUnlessApprovedCheckoutIsClean(t *testing.T) {
 	git("init", "-q")
 	git("-c", "user.name=Check Fixture", "-c", "user.email=check@example.invalid", "commit", "--allow-empty", "--no-gpg-sign", "-q", "-m", "fixture")
 	sha := git("rev-parse", "HEAD")
-	a := checkApproval{Checkout: checkout, Name: "jxl", SHA: strings.Repeat("a", 40), Runner: filepath.Join(root, "runner")}
-	id := "check-1128-060655-1277382"
+	a := checkApproval{Checkout: checkout, Name: "unit", SHA: strings.Repeat("a", 40), Runner: filepath.Join(root, "runner")}
+	id := "run-7"
 	encoded, err := json.Marshal(map[string]any{
-		"job": "check", "head": sha, "dirty": false, "run_id": id, "selection": "jxl", "state": "running",
+		"name": "unit", "head": sha, "clean": true, "run_id": id, "state": "running",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = check ]; then [ \"$5\" = --expected-head ] && [ \"$6\" = '%s' ] || exit 3; fi\n", sha)
+	source := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in 'start unit %[1]s'|'status unit %[1]s %[2]s') ;; *) exit 3 ;; esac\n", sha, id)
 	source += "printf '%s\\n' '" + string(encoded) + "'\n"
 	if err := os.WriteFile(a.Runner, []byte(source), 0o700); err != nil {
 		t.Fatal(err)
@@ -195,42 +225,6 @@ func TestNamedCheckDoesNotStartUnlessApprovedCheckoutIsClean(t *testing.T) {
 	}
 }
 
-func TestNamedCheckArtifactApprovalMatchesTheDockerRunner(t *testing.T) {
-	root := t.TempDir()
-	artifacts := filepath.Join(root, "runs", "okbro-check")
-	if err := os.MkdirAll(artifacts, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runnerDir := t.TempDir()
-	mounts, err := json.Marshal([]map[string]any{
-		{"Source": root, "Destination": "/home/appimage/persistent", "RW": true},
-		{"Source": runnerDir, "Destination": "/opt/check-runner", "RW": false},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := protectedDockerPaths(mounts, artifacts, runnerDir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := protectedDockerPaths(mounts, root, runnerDir); err == nil {
-		t.Fatal("accepted artifact approval for the wrong path")
-	}
-	if _, err := protectedDockerPaths(mounts, artifacts, artifacts); err == nil {
-		t.Fatal("accepted runner tools exposed through a writable parent mount")
-	}
-	nested, err := json.Marshal([]map[string]any{
-		{"Source": root, "Destination": "/home/appimage/persistent", "RW": true},
-		{"Source": runnerDir, "Destination": "/opt/check-runner", "RW": false},
-		{"Source": t.TempDir(), "Destination": "/home/appimage/persistent/runs", "RW": true},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := protectedDockerPaths(nested, artifacts, runnerDir); err == nil {
-		t.Fatal("accepted a nested mount hiding the artifact root")
-	}
-}
-
 func TestNamedCheckRequiresPrivatePinnedRunnerOutsideCheckout(t *testing.T) {
 	checkout := t.TempDir()
 	cmd := exec.Command("git", "init", "-q")
@@ -238,42 +232,48 @@ func TestNamedCheckRequiresPrivatePinnedRunnerOutsideCheckout(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
-	runnerDir, persistent := t.TempDir(), t.TempDir()
+	runnerDir, artifacts := t.TempDir(), t.TempDir()
 	if err := os.Chmod(runnerDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	artifacts := filepath.Join(persistent, "runs", "okbro-check")
-	if err := os.MkdirAll(artifacts, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runner := filepath.Join(runnerDir, "okbro-check")
+	runner := filepath.Join(runnerDir, "project-check")
 	source := []byte("#!/bin/sh\nexit 0\n")
 	if err := os.WriteFile(runner, source, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	mounts, err := json.Marshal([]map[string]any{
-		{"Source": persistent, "Destination": "/home/appimage/persistent", "RW": true},
-		{"Source": runnerDir, "Destination": "/opt/check-runner", "RW": false},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	approval := checkApproval{Checkout: checkout, Artifacts: artifacts, Runner: runner, RunnerSHA: fmt.Sprintf("%x", sha256.Sum256(source))}
+	approval := checkApproval{Checkout: checkout, ProtectedPaths: []string{artifacts}, Runner: runner, RunnerSHA: fmt.Sprintf("%x", sha256.Sum256(source))}
 	ctx := context.Background()
-	if _, err := approval.protectedPaths(ctx, mounts); err != nil {
+	protected, err := approval.protectedPaths(ctx)
+	if err != nil {
 		t.Fatalf("approved private runner refused: %v", err)
 	}
+	for _, path := range []string{checkout, runnerDir, artifacts, filepath.Join(checkout, ".git")} {
+		if !slices.Contains(protected, path) {
+			t.Fatalf("protected paths %v omit %s", protected, path)
+		}
+	}
+	approval.ProtectedPaths = []string{artifacts + "/../" + filepath.Base(artifacts)}
+	if _, err := approval.protectedPaths(ctx); err == nil {
+		t.Fatal("non-canonical protected path was accepted")
+	}
+	approval.ProtectedPaths = []string{artifacts}
 	digest := approval.RunnerSHA
 	approval.RunnerSHA = strings.Repeat("0", 64)
-	if _, err := approval.protectedPaths(ctx, mounts); err == nil {
+	if _, err := approval.protectedPaths(ctx); err == nil {
 		t.Fatal("runner with a stale digest was accepted")
 	}
 	approval.RunnerSHA = digest
-	approval.Runner = filepath.Join(checkout, "okbro-check")
+	if err := os.Chmod(runnerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := approval.protectedPaths(ctx); err == nil {
+		t.Fatal("runner in a shared directory was accepted")
+	}
+	approval.Runner = filepath.Join(checkout, "project-check")
 	if err := os.WriteFile(approval.Runner, source, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := approval.protectedPaths(ctx, mounts); err == nil {
+	if _, err := approval.protectedPaths(ctx); err == nil {
 		t.Fatal("runner inside the build candidate checkout was accepted")
 	}
 }
