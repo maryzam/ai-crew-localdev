@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -72,7 +71,7 @@ func (l *limitWatch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	seen := &observedResponse{ResponseWriter: w}
 	l.next.ServeHTTP(seen, r)
 	limit, refused := l.refusal(seen)
-	generated := seen.status >= 200 && seen.status < 300 && r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/messages") || strings.HasSuffix(r.URL.Path, "/responses"))
+	generated := seen.status >= 200 && seen.status < 300 && generationRequest(r)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var err error

@@ -19,6 +19,8 @@ type Logs struct {
 	Wire       wirecapture.Summary
 	Phoenix    *phoenix.Forwarded
 	PhoenixURL string
+	Requests   evidence.RequestCount
+	Unreadable int
 }
 
 type Service struct{}
@@ -39,6 +41,10 @@ func (Service) Logs(run string) (Logs, error) {
 		return Logs{}, err
 	}
 	logs := Logs{Telemetry: collected, Wire: wire}
+	logs.Requests, logs.Unreadable, err = root.ModelRequests(run)
+	if err != nil {
+		return Logs{}, err
+	}
 	if view, err := phoenix.Local(); err == nil {
 		logs.PhoenixURL = view.URL()
 	}

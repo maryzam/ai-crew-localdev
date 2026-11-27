@@ -165,11 +165,25 @@ func TestLogsShowUsageCacheCostAndLossWithoutInventingValues(t *testing.T) {
 	if hit := *codexUsage.CacheHitShare(); hit != 0.375 {
 		t.Errorf("codex cache hit share %f, want 30/80", hit)
 	}
+	for _, event := range []struct {
+		name string
+		data any
+	}{
+		{evidence.RequestBudgetEvent, evidence.RequestBudget{Limit: 3}},
+		{evidence.ModelRequestEvent, evidence.ModelRequest{Agent: "claude"}},
+		{evidence.ModelRequestEvent, evidence.ModelRequest{Agent: "codex"}},
+		{evidence.ModelRequestEvent, evidence.ModelRequest{Agent: "claude"}},
+		{evidence.RequestBudgetExhaustedEvent, evidence.RequestBudget{Limit: 3}},
+	} {
+		if err := root.AppendRunEvent(run, event.name, event.data); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out, err := runAI(t, "logs")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Run " + run, "2 stored, 1 rejected, 0 failed", "claude-session", "codex-session", "22.2%", "37.5%", "0.2500", "Wire capture: not recorded"} {
+	for _, want := range []string{"Run " + run, "2 stored, 1 rejected, 0 failed", "claude-session", "codex-session", "22.2%", "37.5%", "0.2500", "Wire capture: not recorded", "Model requests: 3 counted by the broker (claude 2, codex 1), budget 3, exhausted; 2 reported by agent telemetry", "Prompt tokens: 60 cached, 155 uncached, 27.9% cached"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("ai logs does not show %q:\n%s", want, out)
 		}

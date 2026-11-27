@@ -101,6 +101,10 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	if err := d.audit.run(spec.Run, event, bound); err != nil {
 		return nil, err
 	}
+	budget, err := d.openRequestBudget(spec.Run)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create run socket directory: %w", err)
 	}
@@ -121,7 +125,7 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	mux.Handle(awsCredentialsRoute, &awsAccess{daemon: d, spec: spec})
 	for agent, handler := range handlers {
 		prefix := modelRoutePrefix + agent
-		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, d.watchLimits(spec.Run, agent, handler))))
+		mux.Handle(prefix+"/", http.StripPrefix(prefix, recorder.Middleware(agent, budget.guard(agent, d.watchLimits(spec.Run, agent, handler)))))
 	}
 	statsCtx, stopStats := context.WithCancel(context.Background())
 	run := &runServer{spec: spec, dir: dir, listener: listener, recorder: recorder, stopStats: stopStats, statsDone: make(chan error, 1), viewDone: make(chan error, 1),
