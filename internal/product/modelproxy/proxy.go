@@ -46,10 +46,15 @@ type Event struct {
 	DurationMS       int64    `json:"duration_ms,omitempty"`
 	ResponseBytes    int64    `json:"response_bytes,omitempty"`
 	CredentialEchoed bool     `json:"credential_echoed,omitempty"`
+	Generation       bool     `json:"generation,omitempty"`
 }
 
 type Recorder interface {
 	Record(Event) error
+}
+
+type Admission interface {
+	Admit() (refusal string, err error)
 }
 
 type route struct {
@@ -69,6 +74,7 @@ type modelSource interface {
 
 type modelProfile struct {
 	routes        map[route]bool
+	generation    route
 	allowAPIKey   bool
 	allowDualAuth bool
 	authErrors    map[string]bool
@@ -81,6 +87,7 @@ type modelProxy struct {
 	upstream       *url.URL
 	placeholder    string
 	recorder       Recorder
+	admission      Admission
 	transport      http.RoundTripper
 	profile        modelProfile
 	source         modelSource
@@ -111,10 +118,22 @@ func (p *modelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.reject(w, ev, http.StatusForbidden, reason)
 		return
 	}
+	ev.Generation = route{r.Method, r.URL.Path} == p.profile.generation
 	credential, err := p.source.Resolve(r.Context())
 	if err != nil || credential.secret == "" || strings.Contains(credential.secret, p.placeholder) {
 		p.reject(w, ev, http.StatusServiceUnavailable, p.profile.loginHint)
 		return
+	}
+	if ev.Generation && p.admission != nil {
+		refusal, err := p.admission.Admit()
+		switch {
+		case err != nil:
+			p.reject(w, ev, http.StatusServiceUnavailable, reasonEvidence)
+			return
+		case refusal != "":
+			p.reject(w, ev, http.StatusTooManyRequests, refusal)
+			return
+		}
 	}
 	ev.Decision = Forwarded
 	if !p.record(ev) {

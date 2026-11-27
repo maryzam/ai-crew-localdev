@@ -102,8 +102,11 @@ func requestLines(logs runevidence.Logs) string {
 	} else if requests.Limit != nil {
 		budget = fmt.Sprintf("budget %d", *requests.Limit)
 	}
-	if requests.Exhausted {
+	switch {
+	case requests.Exhausted:
 		budget += ", exhausted"
+	case requests.Warned:
+		budget += ", 80% used"
 	}
 	var agents []string
 	for agent, admitted := range requests.ByAgent {
@@ -118,13 +121,13 @@ func requestLines(logs runevidence.Logs) string {
 			cached += *usage.CacheRead
 		}
 	}
-	line := fmt.Sprintf("Model requests: %d counted by the broker", requests.Admitted)
+	line := fmt.Sprintf("Model requests: %d forwarded by the broker", requests.Forwarded)
 	if len(agents) > 0 {
 		line += " (" + strings.Join(agents, ", ") + ")"
 	}
 	line += fmt.Sprintf(", %s; %d reported by agent telemetry", budget, reported)
 	if logs.Unreadable > 0 {
-		line += fmt.Sprintf("; %d unreadable run events", logs.Unreadable)
+		line += fmt.Sprintf("; %d unreadable audit records", logs.Unreadable)
 	}
 	line += "\n"
 	if prompt > 0 {
