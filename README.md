@@ -31,6 +31,7 @@ ai login <claude|codex>              create a broker-held subscription login
 ai up [--task <label>] [-- <command>]  start or attach to this checkout's task container
 ai logs [run-id]                     show a run's stored telemetry, usage, and any loss
 ai capture status|on|off|export      control and read full request and response capture
+ai check NAME SHA [RUN [DIAGNOSTIC]]  request a host-approved check from a task container
 ```
 
 ## Documentation

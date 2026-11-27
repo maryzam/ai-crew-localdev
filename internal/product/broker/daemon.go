@@ -49,25 +49,26 @@ func Placeholder(agent string) string {
 }
 
 type Daemon struct {
-	registry   agents.Registry
-	root       *evidence.Root
-	audit      *audit
-	runtimeDir string
-	configDir  string
-	stateDir   string
-	upstreams  map[string]*url.URL
-	mu         sync.Mutex
-	runs       map[string]*runServer
-	stopping   bool
-	eventLog   atomic.Bool
-	codexMu    sync.Mutex
-	codex      *modelproxy.CodexAuthSource
-	githubAPI  *url.URL
-	githubMu   sync.Mutex
-	github     *github.App
-	gateway    *gateway.Gateway
-	view       phoenix.View
-	viewStart  sync.Mutex
+	registry      agents.Registry
+	root          *evidence.Root
+	audit         *audit
+	runtimeDir    string
+	configDir     string
+	stateDir      string
+	upstreams     map[string]*url.URL
+	mu            sync.Mutex
+	runs          map[string]*runServer
+	stopping      bool
+	eventLog      atomic.Bool
+	codexMu       sync.Mutex
+	codex         *modelproxy.CodexAuthSource
+	githubAPI     *url.URL
+	githubMu      sync.Mutex
+	github        *github.App
+	gateway       *gateway.Gateway
+	view          phoenix.View
+	viewStart     sync.Mutex
+	checkLaunches checkLaunches
 }
 
 func New(registry agents.Registry) (*Daemon, error) {

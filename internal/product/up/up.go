@@ -92,6 +92,9 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
+	if err := broker.CheckTaskCheckout(ctx, checkout.Root); err != nil {
+		return err
+	}
 	root, err := openEvidence()
 	if err != nil {
 		return err

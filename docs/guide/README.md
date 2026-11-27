@@ -9,3 +9,5 @@ For people running Claude Code or Codex with `ai`.
 | [Telemetry and Wire Capture](telemetry.md) | `ai logs` and `ai capture`: run evidence, usage, cache, and full request and response capture |
 
 The design, its accepted risks, and the proofs it must pass are in the [pivot proposal](../../pivot_proposal.md).
+
+[Host-run project checks](named-checks.md) explains how to approve a revision and request bounded evidence from a task container.

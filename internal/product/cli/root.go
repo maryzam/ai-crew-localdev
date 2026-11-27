@@ -35,7 +35,7 @@ func NewRoot(registry agents.Registry, service loginService, tasks upService, ev
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetOut(out)
 	root.SetErr(errOut)
-	root.AddCommand(newInitCommand(out), newUpCommand(tasks), newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry), newShimCommand())
+	root.AddCommand(newInitCommand(out), newUpCommand(tasks), newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry), newShimCommand(), newCheckCommand())
 	return root
 }
 
@@ -93,6 +93,19 @@ func newInitCommand(out io.Writer) *cobra.Command {
 	command.Flags().StringVar(&options.AWSRegion, "aws-region", "", "AWS region set in task containers")
 	command.Flags().StringArrayVar(&options.Caches, "cache", nil, "container path kept across container replacement, such as a dependency cache; repeat for more, replacing the earlier list")
 	return command
+}
+
+func newCheckCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "check NAME SHA [RUN [TEST-OR-STEP]]",
+		Short: "Run an approved project check or read bounded host evidence",
+		Args:  cobra.RangeArgs(2, 4),
+		RunE: func(command *cobra.Command, args []string) error {
+			client := shim.Default()
+			client.Out, client.Err = command.OutOrStdout(), command.ErrOrStderr()
+			return client.Check(command.Context(), args)
+		},
+	}
 }
 
 func newShimCommand() *cobra.Command {
