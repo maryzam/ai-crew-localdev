@@ -2,6 +2,7 @@ package broker_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -31,13 +32,18 @@ func (p *provider) requests() int {
 	return len(p.auth)
 }
 
-func TestModelRequestBudgetStopsGenerationAndSurvivesBrokerRestart(t *testing.T) {
+func TestModelRequestBudgetIsOptInAndCountsTheProxyAudit(t *testing.T) {
 	h := startHost(t)
-	setRequestBudget(t, `{"model_requests_per_run": 2}`)
 	registration := h.bound("run-a", "container-a")
 	ask := func(path string) (int, string) {
 		return post(t, runClient(registration), "/model/claude"+path, broker.Placeholder("claude"), "application/json", `{"messages":[]}`)
 	}
+	if status, _ := ask("/v1/messages"); status != http.StatusOK {
+		t.Fatalf("a run without budget settings was refused: %d", status)
+	}
+	setRequestBudget(t, `{"model_requests_per_run": 3}`)
+	h.restart(syscall.SIGTERM, false)
+	registration = h.attach("run-a")
 	for range 2 {
 		if status, _ := ask("/v1/messages"); status != http.StatusOK {
 			t.Fatalf("request within the budget failed: %d", status)
@@ -48,7 +54,7 @@ func TestModelRequestBudgetStopsGenerationAndSurvivesBrokerRestart(t *testing.T)
 	}
 	forwarded := h.provider.requests()
 	status, body := ask("/v1/messages")
-	if status != http.StatusTooManyRequests || !strings.Contains(body, "budget of 2 model requests") || !strings.Contains(body, "ai logs") {
+	if status != http.StatusTooManyRequests || !strings.Contains(body, "budget of 3 model requests") || !strings.Contains(body, "ai logs") {
 		t.Fatalf("request over the budget returned %d %s", status, body)
 	}
 	if h.provider.requests() != forwarded {
@@ -65,24 +71,43 @@ func TestModelRequestBudgetStopsGenerationAndSurvivesBrokerRestart(t *testing.T)
 	if status, _ := ask("/v1/messages"); status != http.StatusOK {
 		t.Fatalf("opting out did not restore model access: %d", status)
 	}
-	var recorded []string
-	for _, event := range events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.RunFile)) {
-		if strings.HasPrefix(event.Event, "run.model_request") || strings.HasPrefix(event.Event, "run.request_budget") {
-			recorded = append(recorded, event.Event+" "+string(event.Data))
+	var budget []string
+	var forwardedGenerations, refusedGenerations int
+	for _, event := range events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)) {
+		switch {
+		case event.Event == evidence.RunBoundEvent || event.Event == evidence.RunReboundEvent:
+			var binding struct {
+				RequestBudget int64 `json:"request_budget"`
+			}
+			if err := json.Unmarshal(event.Data, &binding); err != nil {
+				t.Fatal(err)
+			}
+			budget = append(budget, fmt.Sprintf("%s %d", event.Event, binding.RequestBudget))
+		case strings.HasPrefix(event.Event, "run.request_budget"):
+			budget = append(budget, event.Event+" "+string(event.Data))
+		case event.Event == "model.claude" && strings.Contains(string(event.Data), `"generation":true`):
+			if strings.Contains(string(event.Data), `"decision":"forwarded"`) {
+				forwardedGenerations++
+			}
+			if strings.Contains(string(event.Data), `"decision":"refused"`) {
+				refusedGenerations++
+			}
 		}
 	}
 	want := []string{
-		`run.request_budget {"limit":2}`,
-		`run.model_request {"agent":"claude"}`,
-		`run.model_request {"agent":"claude"}`,
-		`run.request_budget_exhausted {"limit":2}`,
-		`run.request_budget {"limit":2}`,
-		`run.request_budget_exhausted {"limit":2}`,
-		`run.request_budget {"limit":0}`,
-		`run.model_request {"agent":"claude"}`,
+		`run.bound 0`,
+		`run.broker_rebound 3`,
+		`run.request_budget_warning {"limit":3,"used":3}`,
+		`run.request_budget_exhausted {"limit":3}`,
+		`run.broker_rebound 3`,
+		`run.request_budget_exhausted {"limit":3}`,
+		`run.broker_rebound 0`,
 	}
-	if strings.Join(recorded, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("the run records\n%s\ninstead of\n%s", strings.Join(recorded, "\n"), strings.Join(want, "\n"))
+	if strings.Join(budget, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("the audit records\n%s\ninstead of\n%s", strings.Join(budget, "\n"), strings.Join(want, "\n"))
+	}
+	if forwardedGenerations != 4 || refusedGenerations != 2 {
+		t.Fatalf("the audit holds %d forwarded and %d refused generation requests, want 4 and 2", forwardedGenerations, refusedGenerations)
 	}
 }
 

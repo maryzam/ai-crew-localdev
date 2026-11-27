@@ -9,9 +9,11 @@ import (
 
 const codexPrefix = "/backend-api/codex"
 
+var codexGeneration = route{http.MethodPost, codexPrefix + "/responses"}
+
 var codexRoutes = map[route]bool{
-	{http.MethodPost, codexPrefix + "/responses"}: true,
-	{http.MethodGet, codexPrefix + "/models"}:     true,
+	codexGeneration: true,
+	{http.MethodGet, codexPrefix + "/models"}: true,
 }
 
 type CodexConfig struct {
@@ -19,6 +21,7 @@ type CodexConfig struct {
 	Placeholder string
 	Auth        CodexCredentialSource
 	Recorder    Recorder
+	Admission   Admission
 	Transport   http.RoundTripper
 }
 
@@ -44,8 +47,8 @@ func NewCodex(cfg CodexConfig) (http.Handler, error) {
 		return nil, errors.New("codex proxy needs a host credential source")
 	}
 	return &modelProxy{
-		upstream: cfg.Upstream, placeholder: cfg.Placeholder, recorder: cfg.Recorder, transport: cfg.Transport,
-		profile: modelProfile{routes: codexRoutes, authErrors: map[string]bool{"invalid_token": true, "token_expired": true, "revoked_token": true}, prepare: prepareCodex, loginHint: "Codex broker login is unavailable; renew the dedicated login"},
+		upstream: cfg.Upstream, placeholder: cfg.Placeholder, recorder: cfg.Recorder, admission: cfg.Admission, transport: cfg.Transport,
+		profile: modelProfile{routes: codexRoutes, generation: codexGeneration, authErrors: map[string]bool{"invalid_token": true, "token_expired": true, "revoked_token": true}, prepare: prepareCodex, loginHint: "Codex broker login is unavailable; renew the dedicated login"},
 		source:  codexModelSource{auth: cfg.Auth},
 	}, nil
 }

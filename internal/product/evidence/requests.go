@@ -1,51 +1,81 @@
 package evidence
 
-import "encoding/json"
-
-const (
-	ModelRequestEvent           = "run.model_request"
-	RequestBudgetEvent          = "run.request_budget"
-	RequestBudgetExhaustedEvent = "run.request_budget_exhausted"
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
 )
 
-type ModelRequest struct {
-	Agent string `json:"agent"`
-}
+const (
+	ModelAuditPrefix            = "model."
+	RunBoundEvent               = "run.bound"
+	RunReboundEvent             = "run.broker_rebound"
+	RequestBudgetWarningEvent   = "run.request_budget_warning"
+	RequestBudgetExhaustedEvent = "run.request_budget_exhausted"
+	forwardedDecision           = "forwarded"
+)
 
 type RequestBudget struct {
 	Limit int64 `json:"limit"`
 }
 
+type RequestBudgetWarning struct {
+	Limit int64 `json:"limit"`
+	Used  int64 `json:"used"`
+}
+
 type RequestCount struct {
 	Limit     *int64
-	Admitted  int64
+	Forwarded int64
 	ByAgent   map[string]int64
+	Warned    bool
 	Exhausted bool
 }
 
 func (r *Root) ModelRequests(run string) (RequestCount, int, error) {
 	count := RequestCount{ByAgent: map[string]int64{}}
-	invalid := 0
-	malformed, err := r.RunEvents(run, func(event RunEvent) {
-		switch event.Event {
-		case ModelRequestEvent:
-			var request ModelRequest
-			if json.Unmarshal(event.Data, &request) != nil || request.Agent == "" {
-				invalid++
-				return
-			}
-			count.Admitted++
-			count.ByAgent[request.Agent]++
-		case RequestBudgetEvent:
-			var budget RequestBudget
-			if json.Unmarshal(event.Data, &budget) != nil || budget.Limit < 0 {
-				invalid++
-				return
-			}
-			count.Limit, count.Exhausted = &budget.Limit, false
-		case RequestBudgetExhaustedEvent:
-			count.Exhausted = true
+	dir, err := r.RunDir(run)
+	if err != nil {
+		return count, 0, err
+	}
+	unreadable, err := EachLine(filepath.Join(dir, AuditFile), func(line []byte) error {
+		var event RunEvent
+		if err := json.Unmarshal(line, &event); err != nil {
+			return err
 		}
+		return count.apply(event)
 	})
-	return count, malformed + invalid, err
+	return count, unreadable, err
+}
+
+func (c *RequestCount) apply(event RunEvent) error {
+	if agent, ok := strings.CutPrefix(event.Event, ModelAuditPrefix); ok {
+		var request struct {
+			Decision   string `json:"decision"`
+			Generation bool   `json:"generation"`
+		}
+		if err := json.Unmarshal(event.Data, &request); err != nil {
+			return err
+		}
+		if request.Decision == forwardedDecision && request.Generation {
+			c.Forwarded++
+			c.ByAgent[agent]++
+		}
+		return nil
+	}
+	switch event.Event {
+	case RunBoundEvent, RunReboundEvent:
+		var binding struct {
+			RequestBudget *int64 `json:"request_budget"`
+		}
+		if err := json.Unmarshal(event.Data, &binding); err != nil {
+			return err
+		}
+		c.Limit, c.Warned, c.Exhausted = binding.RequestBudget, false, false
+	case RequestBudgetWarningEvent:
+		c.Warned = true
+	case RequestBudgetExhaustedEvent:
+		c.Exhausted = true
+	}
+	return nil
 }

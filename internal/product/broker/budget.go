@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
@@ -17,17 +15,14 @@ import (
 
 const (
 	requestBudgetFile            = "budget.json"
-	DefaultModelRequestsPerRun   = 2000
 	requestBudgetSettingsMaximum = 4 << 10
 )
-
-var errRequestBudgetExhausted = errors.New("request budget exhausted")
 
 func loadRequestBudget(configDir string) (int64, error) {
 	path := filepath.Join(configDir, requestBudgetFile)
 	raw, err := securefile.ReadOwnerOnly(path, requestBudgetSettingsMaximum)
 	if errors.Is(err, os.ErrNotExist) {
-		return DefaultModelRequestsPerRun, nil
+		return 0, nil
 	}
 	if err != nil {
 		return 0, fmt.Errorf("request budget settings %s: %w", path, err)
@@ -45,72 +40,60 @@ func loadRequestBudget(configDir string) (int64, error) {
 
 type modelRequestBudget struct {
 	limit     int64
+	warnAt    int64
 	record    func(event string, data any) error
 	mu        sync.Mutex
 	used      int64
+	warned    bool
 	exhausted bool
 	failure   error
 }
 
-func (d *Daemon) openRequestBudget(run string) (*modelRequestBudget, error) {
+func (d *Daemon) restoreRequestBudget(run string) (*modelRequestBudget, error) {
 	limit, err := loadRequestBudget(d.configDir)
 	if err != nil {
 		return nil, err
 	}
-	count, malformed, err := d.root.ModelRequests(run)
-	if err != nil || malformed > 0 {
-		return nil, errors.Join(errors.New("cannot restore model request evidence"), err)
-	}
-	budget := &modelRequestBudget{limit: limit, used: count.Admitted, record: func(event string, data any) error {
-		return d.root.AppendRunEvent(run, event, data)
+	budget := &modelRequestBudget{limit: limit, warnAt: (limit*4 + 4) / 5, record: func(event string, data any) error {
+		return d.audit.charged(run, event, data)
 	}}
-	if err := budget.record(evidence.RequestBudgetEvent, evidence.RequestBudget{Limit: limit}); err != nil {
-		return nil, err
+	if limit == 0 {
+		return budget, nil
 	}
+	count, unreadable, err := d.root.ModelRequests(run)
+	if err != nil || unreadable > 0 {
+		return nil, errors.Join(errors.New("cannot restore the run's model request count from its audit"), err)
+	}
+	budget.used = count.Forwarded
 	return budget, nil
 }
 
-func (b *modelRequestBudget) guard(agent string, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !generationRequest(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		switch err := b.admit(agent); {
-		case errors.Is(err, errRequestBudgetExhausted):
-			refuseModel(w, http.StatusTooManyRequests, fmt.Sprintf("this run used its budget of %d model requests; run evidence stays readable with 'ai logs'; raise model_requests_per_run in %s (0 opts out) and restart the broker, or start a new run", b.limit, requestBudgetFile))
-		case err != nil:
-			refuseModel(w, http.StatusServiceUnavailable, "model request evidence is unavailable; fix storage and restart the broker")
-		default:
-			next.ServeHTTP(w, r)
-		}
-	})
-}
-
-func (b *modelRequestBudget) admit(agent string) error {
+func (b *modelRequestBudget) Admit() (string, error) {
+	if b.limit == 0 {
+		return "", nil
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.failure != nil {
-		return b.failure
+		return "", b.failure
 	}
-	if b.limit > 0 && b.used >= b.limit {
+	if b.used >= b.limit {
 		if !b.exhausted {
-			b.exhausted = true
 			if err := b.record(evidence.RequestBudgetExhaustedEvent, evidence.RequestBudget{Limit: b.limit}); err != nil {
 				b.failure = err
-				return err
+				return "", err
 			}
+			b.exhausted = true
 		}
-		return errRequestBudgetExhausted
-	}
-	if err := b.record(evidence.ModelRequestEvent, evidence.ModelRequest{Agent: agent}); err != nil {
-		b.failure = err
-		return err
+		return fmt.Sprintf("this run used its budget of %d model requests; run evidence stays readable with 'ai logs'; raise model_requests_per_run in %s (0 opts out) and restart the broker, or start a new run", b.limit, requestBudgetFile), nil
 	}
 	b.used++
-	return nil
-}
-
-func generationRequest(r *http.Request) bool {
-	return r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/messages") || strings.HasSuffix(r.URL.Path, "/responses"))
+	if !b.warned && b.used >= b.warnAt {
+		b.warned = true
+		if err := b.record(evidence.RequestBudgetWarningEvent, evidence.RequestBudgetWarning{Limit: b.limit, Used: b.used}); err != nil {
+			b.failure = err
+			return "", err
+		}
+	}
+	return "", nil
 }
