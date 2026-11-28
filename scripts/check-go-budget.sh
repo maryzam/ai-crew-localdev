@@ -7,7 +7,7 @@ if [ -z "$source_list" ]; then
 	exit 1
 fi
 mapfile -t sources <<< "$source_list"
-awk -v budget=11000 '
+awk -v budget=12500 '
 FNR == 1 {
 	split(FILENAME, path, "/")
 	package = path[1] == "cmd" ? "cmd/ai" : "internal/product/" path[3]

@@ -1,0 +1,93 @@
+# Check Containers
+
+A task agent asks the broker to run an owner-approved check at a pushed SHA. The broker builds the source tree from its own mirror, runs the check in a sibling rootless Podman container that holds no credentials, and stores a final result keyed by repository, definition, head and base. The agent gets back a JSON reply of at most 4 KiB plus bounded excerpts. Raw logs stay on the host.
+
+## Profile schema
+
+The owner writes `.ai-crew/checks.json` in the checkout. `ai init --checks` reads it with the same no-follow open used for the Containerfile, resolves each image reference to its local image ID with `podman image inspect`, and writes the resolved definitions and the file's SHA-256 into the host profile. `project.Load` refuses a checkout whose `checks.json` no longer matches the approved digest, the same rule the Containerfile follows. An agent's edit therefore changes nothing until the owner approves it.
+
+```json
+{
+  "checks": {
+    "verify": {
+      "image": "sha256:<64 hex image ID>",
+      "command": ["scripts/check", "verify"],
+      "network": false,
+      "memory_mib": 4096,
+      "pids": 4096,
+      "cpus": 2,
+      "timeout_seconds": 1800,
+      "caches": ["/root/.cache/go-build"]
+    }
+  },
+  "checks_sha256": "<64 hex>"
+}
+```
+
+- `checks.json` has the same shape, except that `image` may be a local reference such as `localhost/okbro-check:1`. The profile always holds the image ID, so retagging the reference later has no effect.
+- Names match `^[a-z0-9][a-z0-9-]{0,39}$`. `command` is a non-empty argv that runs with `/src` as the working directory, with `command[0]` as the entrypoint. The script it names comes from the SHA under test, so the evidence reads "this SHA's own gate passed".
+- Caps are optional, with defaults of 4096 MiB memory, 4096 pids, 2 CPUs and 1800 s. Cache paths follow the rules for the task container's `caches`. `network` defaults to false.
+- The definition digest is the SHA-256 of the definition's canonical JSON. It goes into the result key, so changing the image, command, caps, network or caches produces new results.
+- `ai up` copies the approved definitions into `RunSpec.Checks`, so they appear in the `run.bound` audit record. The broker validates them again and only accepts check names bound to the requesting run.
+- The new package `internal/product/checks` owns the definition type, its validation and its digest. `project`, `up` and `broker` import it.
+
+## Source materialization
+
+The gateway gets `Source(ctx, repository, prefix, head, base, readToken, dest)`, which uses the per-repository mirror and lock that pushes already use.
+
+1. Head and base are full 40-hex SHAs. Base is optional.
+2. Refresh the mirror from GitHub using the run's read token. This step is audited like `github/heads`.
+3. Stale check: `for-each-ref --contains <head> refs/heads/<run prefix>` must list at least one branch. Otherwise the request is refused because head is not on a pushed branch under the prefix. This covers unpushed commits and commits that only exist under another run's prefix.
+4. When a base is given, `merge-base --is-ancestor base head` must succeed. Otherwise the request is refused.
+5. `git init dest`, then fetch only `head` (and `base`) from the mirror over `file://` with `uploadpack.allowAnySHA1InWant`, under the untrusted-git limits (pushed content is agent-written). Then point `refs/heads/check` and `refs/heads/base` at them and run `checkout --detach head` with hooks off and no system or global config, so no filters run. The tree therefore carries only head's history, which the agent already has. Objects are copied, never hardlinked, so a check cannot corrupt the mirror's packs.
+
+## Container run contract
+
+```text
+podman run --name ai-crew-check-<key12> --label ai-crew.check=<key> --label ai-crew.run=<run>
+  --network none            (pasta only when the definition sets network: true)
+  --cap-drop all --security-opt no-new-privileges
+  --memory <m>m --memory-swap <m>m --pids-limit <p> --cpus <c>
+  --env AI_CREW_CHECK=<name> --env AI_CREW_CHECK_HEAD=<sha> --env AI_CREW_CHECK_BASE=<sha or empty> --env AI_CREW_CHECK_OUT=/out
+  --volume <work>/src:/src --volume <work>/out:/out
+  --mount type=volume,src=ai-crew-check-cache-<repo hash>-<path hash>,dst=<cache path>   (one per cache path)
+  --workdir /src --entrypoint <command[0]> <image ID> <command[1:]...>
+```
+
+- The container gets no host environment, secrets, run or control socket, AI Crew config, data or runtime directory, login state, Podman socket, display or devices. Work directories live under the broker's state directory, which `ai up` already refuses to mount into a task container.
+- Exit code 0 means `passed` and any other exit code means `failed`. A timeout or a runner fault means `error` with a reason. The container is removed afterwards and so is `src`.
+- stdout and stderr go to `log`, capped at 32 MiB with `log_truncated`, and the last 64 KiB is always kept in `log.tail`. Named outputs the check writes to `/out` are kept up to 64 files and 16 MiB in total, with names matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$`, and are read without following symlinks.
+- Cache volumes are shared per repository. Each result records the volumes it used and the result key of each volume's last writer before the run. Cache poisoning is an accepted single-user risk.
+
+## Result store
+
+- Key: `sha256(repository \n definition digest \n head \n base)`.
+- Layout: `<evidence>/checks/<owner>/<repo>/<key>/` holds `result.json`, `log`, `log.tail` and `out/`, plus a `caches.json` per repository with each volume's last writer.
+- `result.json` is written atomically and owner-only, and is never overwritten. It records check, definition and digest, head, base, state, exit code, reason, start and finish times, the requesting run, cache identity and last writer, log size and truncation, and output names.
+- The requesting run's audit records `check.queued`, `check.started`, `check.finished` and `check.abandoned`. Queueing is charged against the run's audit budget. Status reads write nothing.
+- Forcing a rerun is host-only: `ai check rerun NAME HEAD [--base SHA]` on the host loads the checkout profile, computes the key, and moves the result directory to `<key>.superseded-<time>` with a `superseded.json`. Evidence is never deleted. The agent's next request then runs the check again.
+
+## Queue
+
+- The daemon keeps one lane per repository: one running check container and at most 8 queued jobs in FIFO order across runs. A full lane refuses new requests with the queue size in the reply.
+- A request first validates the SHAs against the mirror, then returns the stored result if one exists, then the queued or running job with the same key (with its position), and only after that enqueues. Repeated requests start at most one job per key, and status reads never start one.
+- The queue lives in memory. When the broker starts or stops, it removes containers labeled `ai-crew.check` and records `check.abandoned` in the run named on the label. A lost job reappears when the agent requests it again.
+
+## Route and CLI
+
+| Run socket route | Effect |
+|---|---|
+| `POST /checks/{name}?head=&base=` | validate, then return the result or job state, enqueueing at most once |
+| `GET /checks/{name}?head=&base=` | status only: `absent`, `queued`, `running` or a final state |
+| `GET /checks/{name}/excerpt?head=&base=&file=log` or `file=<output>` | tail of `log.tail` or of an output file, within the reply cap |
+
+Every reply is JSON under 4 KiB, using the binary-search truncation from PR 157, and carries `check`, `head`, `base`, `state`, `position`, `exit_code`, `reason`, `duration_ms`, `excerpt` and `truncated`. Inside the container, `ai check run|status NAME [HEAD] [--base SHA]` and `ai check excerpt NAME FILE [HEAD] [--base SHA]` default HEAD to `git rev-parse HEAD`.
+
+## Proofs
+
+| PR | Black-box proof |
+|---|---|
+| 1 definitions | `ai init --checks` pins the image ID and later retagging changes nothing; an edited `checks.json` makes `ai up` refuse until approved; `run.bound` records the definitions |
+| 2 source | an unpushed head, a head under another run's prefix, and a base that is not an ancestor are refused; the tree equals head's tree and holds no other branch |
+| 3 runner | a check written into the SHA under test finds no config, data, runtime or login paths, no credential-shaped environment variables and no network; repeated status reads start zero containers; checks for two repositories run at the same time, while a second check for the same repository queues |
+| 4 CLI and route | from a real task container: a stale SHA is refused, status reads start zero jobs, excerpts stay under 4 KiB, and the raw log path is not readable |

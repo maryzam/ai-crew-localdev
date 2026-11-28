@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/phoenix"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
@@ -40,6 +41,7 @@ type RunSpec struct {
 	AWSProfile  string            `json:"aws_profile,omitempty"`
 	EgressMode  string            `json:"egress_mode"`
 	Agents      map[string]string `json:"agents"`
+	Checks      checks.Set        `json:"checks,omitempty"`
 }
 
 func (s RunSpec) telemetryContext() telemetry.Context {
@@ -77,7 +79,7 @@ func (d *Daemon) socketDir(spec RunSpec) (string, error) {
 	if socket := filepath.Join(dir, RunSocketName); len(socket) > maxSocketPath {
 		return "", fmt.Errorf("run socket path %s exceeds %d bytes; set a shorter XDG_RUNTIME_DIR", socket, maxSocketPath)
 	}
-	return dir, spec.telemetryContext().Validate()
+	return dir, errors.Join(spec.telemetryContext().Validate(), spec.Checks.Validate())
 }
 
 func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {

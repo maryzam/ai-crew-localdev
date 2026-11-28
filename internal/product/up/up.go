@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -115,6 +116,9 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 		if err != nil {
 			return err
 		}
+	}
+	if attached && !reflect.DeepEqual(spec.Checks, checkout.Profile.Checks) {
+		return fmt.Errorf("run %s carries other checks than the ones approved now; stop %s so the next 'ai up' starts a run with them", spec.Run, name)
 	}
 	if attached {
 		if err := root.AppendRunEvent(spec.Run, "run.attached", map[string]any{"container": name, "command": options.Command}); err != nil {
@@ -266,7 +270,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if _, err := rand.Read(suffix); err != nil {
 		return broker.RunSpec{}, err
 	}
-	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Repository: checkout.Profile.Repository, AWSRole: checkout.Profile.AWSRole, AWSProfile: checkout.Profile.AWSProfile, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported}
+	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Repository: checkout.Profile.Repository, AWSRole: checkout.Profile.AWSRole, AWSProfile: checkout.Profile.AWSProfile, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported, Checks: checkout.Profile.Checks}
 	registration, err := client.Create(ctx, spec)
 	if err != nil {
 		return broker.RunSpec{}, err

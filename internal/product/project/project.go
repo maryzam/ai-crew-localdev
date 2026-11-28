@@ -1,6 +1,7 @@
 package project
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/awssts"
+	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
@@ -22,6 +24,7 @@ import (
 const (
 	Dir            = ".ai-crew"
 	Containerfile  = "Containerfile"
+	ChecksFile     = "checks.json"
 	BranchPrefix   = "ai/"
 	profileLimit   = 64 << 10
 	fileLimit      = 64 << 10
@@ -52,13 +55,15 @@ func hostLoginPaths(home string) []string {
 var nameShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 type Profile struct {
-	Project             string   `json:"project"`
-	Repository          string   `json:"repository,omitempty"`
-	AWSRole             string   `json:"aws_role,omitempty"`
-	AWSProfile          string   `json:"aws_profile,omitempty"`
-	AWSRegion           string   `json:"aws_region,omitempty"`
-	Caches              []string `json:"caches,omitempty"`
-	ContainerfileSHA256 string   `json:"containerfile_sha256,omitempty"`
+	Project             string     `json:"project"`
+	Repository          string     `json:"repository,omitempty"`
+	AWSRole             string     `json:"aws_role,omitempty"`
+	AWSProfile          string     `json:"aws_profile,omitempty"`
+	AWSRegion           string     `json:"aws_region,omitempty"`
+	Caches              []string   `json:"caches,omitempty"`
+	ContainerfileSHA256 string     `json:"containerfile_sha256,omitempty"`
+	Checks              checks.Set `json:"checks,omitempty"`
+	ChecksSHA256        string     `json:"checks_sha256,omitempty"`
 }
 
 type Checkout struct {
@@ -70,6 +75,7 @@ type Checkout struct {
 
 type InitOptions struct {
 	ApproveContainerfile bool
+	ApproveChecks        bool
 	Repository           string
 	AWSRole              string
 	AWSProfile           string
@@ -78,7 +84,7 @@ type InitOptions struct {
 }
 
 func (o InitOptions) changesProfile() bool {
-	return o.ApproveContainerfile || o.Repository != "" || o.AWSRole != "" || o.AWSProfile != "" || o.AWSRegion != "" || len(o.Caches) > 0
+	return o.ApproveContainerfile || o.ApproveChecks || o.Repository != "" || o.AWSRole != "" || o.AWSProfile != "" || o.AWSRegion != "" || len(o.Caches) > 0
 }
 
 func Init(dir string, options InitOptions) (Checkout, error) {
@@ -123,12 +129,17 @@ func Init(dir string, options InitOptions) (Checkout, error) {
 		if err := writeContainerfile(root); err != nil {
 			return Checkout{}, err
 		}
-		content, err := readContainerfile(root)
+		content, err := readProjectFile(root, Containerfile)
 		if err != nil {
 			return Checkout{}, err
 		}
 		digest := sha256.Sum256(content)
 		checkout.Profile.ContainerfileSHA256 = hex.EncodeToString(digest[:])
+	}
+	if options.ApproveChecks {
+		if err := checkout.approveChecks(); err != nil {
+			return Checkout{}, err
+		}
 	}
 	data, _ := json.MarshalIndent(checkout.Profile, "", "  ")
 	return checkout, securefile.WriteOwnerOnly(path, append(data, '\n'))
@@ -151,7 +162,8 @@ func Load(dir string) (Checkout, error) {
 				return Checkout{}, err
 			}
 			checkout.Profile = profile
-			return checkout, checkout.verifyContainerfile()
+			err := errors.Join(checkout.verifyContainerfile(), checkout.verifyChecks())
+			return checkout, err
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return Checkout{}, err
@@ -282,7 +294,7 @@ func (c Checkout) readProfile(path string) (Profile, error) {
 }
 
 func (c *Checkout) verifyContainerfile() error {
-	content, err := readContainerfile(c.Root)
+	content, err := readProjectFile(c.Root, Containerfile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -294,6 +306,41 @@ func (c *Checkout) verifyContainerfile() error {
 		return fmt.Errorf("%s is not the approved project Containerfile; review it and run 'ai init --containerfile' to approve it", filepath.Join(c.Root, Dir, Containerfile))
 	}
 	c.Containerfile = content
+	return nil
+}
+
+func (c *Checkout) approveChecks() error {
+	content, err := readProjectFile(c.Root, ChecksFile)
+	if errors.Is(err, os.ErrNotExist) {
+		c.Profile.Checks, c.Profile.ChecksSHA256 = nil, ""
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	approved, err := checks.Approve(context.Background(), content, checks.InspectImage)
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(content)
+	c.Profile.Checks, c.Profile.ChecksSHA256 = approved, hex.EncodeToString(digest[:])
+	return nil
+}
+
+func (c Checkout) verifyChecks() error {
+	content, err := readProjectFile(c.Root, ChecksFile)
+	found := ""
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return err
+	default:
+		digest := sha256.Sum256(content)
+		found = hex.EncodeToString(digest[:])
+	}
+	if found != c.Profile.ChecksSHA256 {
+		return fmt.Errorf("%s is not the approved check list; review it and run 'ai init --checks' to approve it", filepath.Join(c.Root, Dir, ChecksFile))
+	}
 	return nil
 }
 
@@ -319,7 +366,7 @@ func (p Profile) validate() error {
 			return fmt.Errorf("cache %q must be a clean absolute container path outside system and AI Crew paths", cache)
 		}
 	}
-	return nil
+	return p.Checks.Validate()
 }
 
 func reserved(path string) bool {
@@ -334,22 +381,22 @@ func reserved(path string) bool {
 	return false
 }
 
-func openContainerfile(root string, flags int) (*os.File, error) {
-	path := filepath.Join(root, Dir, Containerfile)
+func openProjectFile(root, name string, flags int) (*os.File, error) {
+	path := filepath.Join(root, Dir, name)
 	dir, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: filepath.Dir(path), Err: err}
 	}
 	defer func() { _ = unix.Close(dir) }()
-	fd, err := unix.Openat(dir, Containerfile, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
+	fd, err := unix.Openat(dir, name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(fd), path), nil
 }
 
-func readContainerfile(root string) ([]byte, error) {
-	file, err := openContainerfile(root, unix.O_RDONLY|unix.O_NONBLOCK)
+func readProjectFile(root, name string) ([]byte, error) {
+	file, err := openProjectFile(root, name, unix.O_RDONLY|unix.O_NONBLOCK)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +412,7 @@ func writeContainerfile(root string) error {
 	if err := os.Mkdir(filepath.Join(root, Dir), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	file, err := openContainerfile(root, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL)
+	file, err := openProjectFile(root, Containerfile, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL)
 	if errors.Is(err, os.ErrExist) {
 		return nil
 	}
