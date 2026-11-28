@@ -54,7 +54,7 @@ type Recorder interface {
 }
 
 type Admission interface {
-	Admit() (refusal string, err error)
+	Admit(recordForward func() error) (refusal string, err error)
 }
 
 type route struct {
@@ -124,19 +124,19 @@ func (p *modelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.reject(w, ev, http.StatusServiceUnavailable, p.profile.loginHint)
 		return
 	}
+	ev.Decision = Forwarded
 	if ev.Generation && p.admission != nil {
-		refusal, err := p.admission.Admit()
+		refusal, err := p.admission.Admit(func() error { return p.recorder.Record(ev) })
 		switch {
 		case err != nil:
-			p.reject(w, ev, http.StatusServiceUnavailable, reasonEvidence)
+			p.evidenceBroken.Store(true)
+			refuse(w, http.StatusServiceUnavailable, reasonEvidence)
 			return
 		case refusal != "":
 			p.reject(w, ev, http.StatusTooManyRequests, refusal)
 			return
 		}
-	}
-	ev.Decision = Forwarded
-	if !p.record(ev) {
+	} else if !p.record(ev) {
 		refuse(w, http.StatusServiceUnavailable, reasonEvidence)
 		return
 	}
