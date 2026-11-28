@@ -30,7 +30,7 @@ It also counts human input per agent from the agents' native telemetry: user pro
 
 A per-run budget on model generation requests (Claude `/messages`, Codex `/responses`) is off unless you set one. To set it, write a private (0600) `budget.json` in the AI Crew configuration directory with `{"model_requests_per_run": N}`; `0` turns it off. The budget covers every agent and sub-agent in the run's container, because all of them reach the model through the same run socket. Other model calls, such as token counting, are not counted.
 
-The count is the number of generation requests the model proxy forwarded, as recorded in the run's audit, so it survives a broker restart and includes requests sent while the budget was off. When a request brings the count to 80% of the budget, the audit records a warning. At the budget the proxy refuses further generation with a non-retryable `429` and audits each refusal; telemetry, capture, `ai logs` and GitHub access keep working, and all evidence stays readable.
+The count is the number of generation requests the model proxy forwarded, as recorded in the run's audit, so it survives a broker restart and includes requests sent while the budget was off. At or above 80% of the budget, the audit records a warning when the proxy next handles a generation request. A broker restart with the same limit preserves the warning and exhaustion state. At the budget the proxy refuses further generation with a non-retryable `429` and audits each refusal; telemetry, capture, `ai logs` and GitHub access keep working, and all evidence stays readable.
 
 The broker reads `budget.json` when it opens or rebinds a run and refuses the run if the file is invalid, so a changed budget applies to a running task after the broker restarts.
 

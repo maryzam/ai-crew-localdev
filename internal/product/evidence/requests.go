@@ -2,6 +2,7 @@ package evidence
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 )
@@ -52,12 +53,24 @@ func (c *RequestCount) apply(event RunEvent) error {
 	if agent, ok := strings.CutPrefix(event.Event, ModelAuditPrefix); ok {
 		var request struct {
 			Decision   string `json:"decision"`
-			Generation bool   `json:"generation"`
+			Method     string `json:"method"`
+			Path       string `json:"path"`
+			Generation *bool  `json:"generation"`
 		}
 		if err := json.Unmarshal(event.Data, &request); err != nil {
 			return err
 		}
-		if request.Decision == forwardedDecision && request.Generation {
+		if request.Decision == "" || request.Decision == forwardedDecision && (request.Method == "" || request.Path == "") {
+			return errors.New("incomplete model audit record")
+		}
+		if request.Decision != forwardedDecision {
+			return nil
+		}
+		generation := request.Method == "POST" && (agent == "claude" && request.Path == "/v1/messages" || agent == "codex" && request.Path == "/backend-api/codex/responses")
+		if request.Generation != nil {
+			generation = *request.Generation
+		}
+		if generation {
 			c.Forwarded++
 			c.ByAgent[agent]++
 		}
@@ -71,7 +84,10 @@ func (c *RequestCount) apply(event RunEvent) error {
 		if err := json.Unmarshal(event.Data, &binding); err != nil {
 			return err
 		}
-		c.Limit, c.Warned, c.Exhausted = binding.RequestBudget, false, false
+		if event.Event == RunBoundEvent || c.Limit == nil || binding.RequestBudget == nil || *c.Limit != *binding.RequestBudget {
+			c.Warned, c.Exhausted = false, false
+		}
+		c.Limit = binding.RequestBudget
 	case RequestBudgetWarningEvent:
 		c.Warned = true
 	case RequestBudgetExhaustedEvent:
