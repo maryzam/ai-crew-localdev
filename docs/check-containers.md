@@ -44,18 +44,20 @@ The gateway gets `Source(ctx, repository, prefix, head, base, readToken, dest)`,
 ## Container run contract
 
 ```text
-podman run --name ai-crew-check-<key12> --label ai-crew.check=<key> --label ai-crew.run=<run>
-  --network none            (pasta only when the definition sets network: true)
-  --cap-drop all --security-opt no-new-privileges
+podman run --rm --pull=never --log-driver=none --name ai-crew-check-<key prefix>
+  --label ai-crew.check=<broker namespace> --label ai-crew.check-run=<run>
+  --network none            (pasta:--no-map-gw only when the definition sets network: true)
+  --user 0:0 --cap-drop all --security-opt no-new-privileges
   --memory <m>m --memory-swap <m>m --pids-limit <p> --cpus <c>
   --env AI_CREW_CHECK=<name> --env AI_CREW_CHECK_HEAD=<sha> --env AI_CREW_CHECK_BASE=<sha or empty> --env AI_CREW_CHECK_OUT=/out
   --volume <work>/src:/src --volume <work>/out:/out
   --mount type=volume,src=ai-crew-check-cache-<repo hash>-<path hash>,dst=<cache path>   (one per cache path)
-  --workdir /src --entrypoint <command[0]> <image ID> <command[1:]...>
+  --workdir /src --entrypoint '<command as a JSON array>' <image ID>
 ```
 
 - The container gets no host environment, secrets, run or control socket, AI Crew config, data or runtime directory, login state, Podman socket, display or devices. Work directories live under the broker's state directory, which `ai up` already refuses to mount into a task container.
-- Exit code 0 means `passed` and any other exit code means `failed`. A timeout or a runner fault means `error` with a reason. The container is removed afterwards and so is `src`.
+- The process runs as container root, which is the host user, with every capability dropped, so all files it writes stay removable and readable by the broker. The JSON entrypoint replaces the image's entrypoint and CMD.
+- Exit code 0 means `passed`, Podman's own exit code 125 means `error`, and any other exit code means `failed`. A timeout or a runner fault means `error` with a reason. The broker removes the container synchronously afterwards, then `src`.
 - stdout and stderr go to `log`, capped at 32 MiB with `log_truncated`, and the last 64 KiB is always kept in `log.tail`. Named outputs the check writes to `/out` are kept up to 64 files and 16 MiB in total, with names matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$`, and are read without following symlinks.
 - Cache volumes are shared per repository. Each result records the volumes it used and the result key of each volume's last writer before the run. Cache poisoning is an accepted single-user risk.
 
@@ -70,8 +72,8 @@ podman run --name ai-crew-check-<key12> --label ai-crew.check=<key> --label ai-c
 ## Queue
 
 - The daemon keeps one lane per repository: one running check container and at most 8 queued jobs in FIFO order across runs. A full lane refuses new requests with the queue size in the reply.
-- A request first validates the SHAs against the mirror, then returns the stored result if one exists, then the queued or running job with the same key (with its position), and only after that enqueues. Repeated requests start at most one job per key, and status reads never start one.
-- The queue lives in memory. When the broker starts or stops, it removes containers labeled `ai-crew.check` and records `check.abandoned` in the run named on the label. A lost job reappears when the agent requests it again.
+- A request returns the stored result if one exists, then the queued or running job with the same key (with its position). Only when it would start a job does it validate the SHAs against the mirror and materialize the source tree, which then waits in the queue. Repeated requests start at most one job per key, and status reads never start one. A result is a fact about its key, so a later request can read it without validating the SHAs again.
+- The queue lives in memory. Before its first job, the runner removes containers carrying its namespace label and leftover work directories, and records `check.abandoned` in the run named on the label. When the broker stops, it stops the running check and records `check.abandoned` for it and for every queued job. A lost job reappears when the agent requests it again.
 
 ## Route and CLI
 

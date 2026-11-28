@@ -30,7 +30,7 @@ allow_internal_imports "./internal/product/broker" "^${module}/internal/product/
 allow_internal_imports "./internal/product/phoenix" "^${module}/internal/product/(paths|securefile)$" "the Phoenix view may depend only on host paths and the secure file primitive"
 allow_internal_imports "./internal/product/gateway" "^${module}/internal/product/(github|securefile)$" "the write gateway may depend only on the GitHub repository contract and the secure file primitive"
 allow_internal_imports "./internal/product/awssts" "^$" "the AWS session client depends on no other product package"
-allow_internal_imports "./internal/product/checks" "^$" "check definitions depend on no other product package"
+allow_internal_imports "./internal/product/checks" "^${module}/internal/product/(github|securefile)$" "check definitions, runs, and results depend only on the GitHub repository contract and the secure file primitive"
 allow_internal_imports "./internal/product/up" "^${module}/internal/product/(agents|broker|evidence|login|paths|project|securefile|shim|telemetry)$" "ai up composes the project profile, image, container shim, broker client, and evidence"
 allow_internal_imports "./internal/product/project" "^${module}/internal/product/(awssts|checks|github|paths|securefile)$" "the project profile is host-side owner-only configuration that names its GitHub repository, AWS role, and approved checks in the forms their clients accept"
 allow_internal_imports "./internal/product/evidence" "^${module}/internal/product/securefile$" "evidence storage may depend only on the secure file primitive"

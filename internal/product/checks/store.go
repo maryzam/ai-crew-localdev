@@ -1,0 +1,186 @@
+package checks
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/github"
+	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	StateAbsent  = "absent"
+	StateQueued  = "queued"
+	StateRunning = "running"
+	StatePassed  = "passed"
+	StateFailed  = "failed"
+	StateError   = "error"
+	LogFile      = "log"
+	resultFile   = "result.json"
+	cachesFile   = "caches.json"
+	tailFile     = "log.tail"
+	outDir       = "out"
+	srcDir       = "src"
+	workDir      = ".work"
+	recordLimit  = 1 << 20
+)
+
+var (
+	commitShape = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	outputShape = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$`)
+)
+
+type Request struct {
+	Repository string
+	Check      string
+	Definition Definition
+	Head       string
+	Base       string
+	Run        string
+}
+
+func (r Request) Key() string {
+	digest := sha256.Sum256([]byte(r.Repository + "\n" + r.Definition.Digest() + "\n" + r.Head + "\n" + r.Base))
+	return hex.EncodeToString(digest[:])
+}
+
+func (r Request) validate() error {
+	if err := github.ValidateRepository(r.Repository); err != nil {
+		return err
+	}
+	if !commitShape.MatchString(r.Head) || (r.Base != "" && !commitShape.MatchString(r.Base)) {
+		return errors.New("head and base must be full 40-character commit SHAs")
+	}
+	if r.Run == "" {
+		return errors.New("a check request needs the requesting run")
+	}
+	return Set{r.Check: r.Definition}.Validate()
+}
+
+type CacheUse struct {
+	Path       string `json:"path"`
+	Volume     string `json:"volume"`
+	LastWriter string `json:"last_writer,omitempty"`
+}
+
+type Result struct {
+	Key              string     `json:"key"`
+	Repository       string     `json:"repository"`
+	Check            string     `json:"check"`
+	DefinitionSHA256 string     `json:"definition_sha256"`
+	Definition       Definition `json:"definition"`
+	Head             string     `json:"head"`
+	Base             string     `json:"base,omitempty"`
+	Run              string     `json:"run"`
+	State            string     `json:"state"`
+	ExitCode         int        `json:"exit_code"`
+	Reason           string     `json:"reason,omitempty"`
+	Started          time.Time  `json:"started"`
+	Finished         time.Time  `json:"finished"`
+	Caches           []CacheUse `json:"caches,omitempty"`
+	SourceBytes      int64      `json:"source_bytes"`
+	OutputBytes      int64      `json:"output_bytes"`
+	LogBytes         int64      `json:"log_bytes"`
+	LogTruncated     bool       `json:"log_truncated,omitempty"`
+	Outputs          []string   `json:"outputs,omitempty"`
+}
+
+type Status struct {
+	State    string
+	Position int
+	Result   *Result
+}
+
+type Store struct{ Dir string }
+
+func (s Store) resultDir(repository, key string) string {
+	return filepath.Join(s.Dir, repository, key)
+}
+
+func (s Store) Result(repository, key string) (Result, bool, error) {
+	var result Result
+	data, err := securefile.ReadOwnerOnly(filepath.Join(s.resultDir(repository, key), resultFile), recordLimit)
+	if errors.Is(err, os.ErrNotExist) {
+		return result, false, nil
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &result)
+	}
+	return result, err == nil, err
+}
+
+func (s Store) Excerpt(repository, key, name string, limit int64) (string, bool, error) {
+	path := filepath.Join(s.resultDir(repository, key), tailFile)
+	if name != LogFile {
+		if !outputShape.MatchString(name) {
+			return "", false, fmt.Errorf("output %q is not a valid output name", name)
+		}
+		path = filepath.Join(s.resultDir(repository, key), outDir, name)
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", false, &os.PathError{Op: "open", Path: name, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false, fmt.Errorf("output %q is not a regular file", name)
+	}
+	start := max(info.Size()-limit, 0)
+	data, err := io.ReadAll(io.NewSectionReader(file, start, limit))
+	return strings.ToValidUTF8(string(data), "�"), start > 0, err
+}
+
+func (s Store) lastWriters(repository string) (map[string]string, error) {
+	writers := map[string]string{}
+	data, err := securefile.ReadOwnerOnly(filepath.Join(s.Dir, repository, cachesFile), recordLimit)
+	if errors.Is(err, os.ErrNotExist) {
+		return writers, nil
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &writers)
+	}
+	return writers, err
+}
+
+func (s Store) recordWriters(repository string, writers map[string]string) error {
+	data, err := json.Marshal(writers)
+	if err = errors.Join(err, s.ensureRepository(repository)); err != nil {
+		return err
+	}
+	return securefile.WriteOwnerOnly(filepath.Join(s.Dir, repository, cachesFile), data)
+}
+
+func (s Store) ensureRepository(repository string) error {
+	owner, _, _ := strings.Cut(repository, "/")
+	return errors.Join(securefile.EnsureOwnerOnlyDir(filepath.Join(s.Dir, owner)), securefile.EnsureOwnerOnlyDir(filepath.Join(s.Dir, repository)))
+}
+
+func (s Store) finish(work string, result Result) error {
+	data, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := securefile.WriteOwnerOnly(filepath.Join(work, resultFile), append(data, '\n')); err != nil {
+		return err
+	}
+	final := s.resultDir(result.Repository, result.Key)
+	if err := s.ensureRepository(result.Repository); err != nil {
+		return err
+	}
+	if err := os.Rename(work, final); err != nil {
+		return err
+	}
+	return securefile.SyncDirectory(filepath.Dir(final))
+}
