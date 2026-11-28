@@ -90,6 +90,12 @@ func Summarize(root *evidence.Root, run string) (Summary, error) {
 		return a.Model < b.Model
 	})
 	snapshots := map[string]Stats{}
+	type resumeAttempt struct {
+		Agent  string `json:"agent"`
+		Resume int    `json:"resume"`
+	}
+	pendingWaits := map[resumeAttempt]int64{}
+	waits := map[string][]limitWait{}
 	if _, err := root.RunEvents(run, func(event evidence.RunEvent) {
 		switch event.Event {
 		case ReceiverStatsEvent:
@@ -97,18 +103,28 @@ func Summarize(root *evidence.Root, run string) (Summary, error) {
 			if json.Unmarshal(event.Data, &snapshot) == nil {
 				snapshots[snapshot.Instance] = snapshot.Stats
 			}
-		case evidence.RunResumedEvent:
-			var resumed struct {
-				Agent string `json:"agent"`
+		case evidence.RunLimitWaitEvent, evidence.RunResumedEvent:
+			var lifecycle resumeAttempt
+			if json.Unmarshal(event.Data, &lifecycle) != nil || lifecycle.Agent == "" || lifecycle.Resume <= 0 || event.Time.IsZero() {
+				return
 			}
-			if json.Unmarshal(event.Data, &resumed) == nil && resumed.Agent != "" {
-				activity.resumed(resumed.Agent, event.Time.UnixNano())
+			agent, at := lifecycle.Agent, event.Time.UnixNano()
+			if event.Event == evidence.RunLimitWaitEvent {
+				pendingWaits[lifecycle] = at
+			} else if start, ok := pendingWaits[lifecycle]; ok {
+				delete(pendingWaits, lifecycle)
+				if at > start {
+					waits[agent] = append(waits[agent], limitWait{start: start, end: at})
+				}
 			}
 		}
 	}); err != nil {
 		return summary, err
 	}
-	summary.HumanInput = activity.humanInput()
+	for _, intervals := range waits {
+		sort.Slice(intervals, func(i, j int) bool { return intervals[i].start < intervals[j].start })
+	}
+	summary.HumanInput = activity.humanInput(waits)
 	if len(snapshots) > 0 {
 		combined := Stats{}
 		for _, stats := range snapshots {
@@ -164,8 +180,8 @@ type otlpAttribute struct {
 }
 
 type otlpRecord struct {
-	TimeUnixNano         json.Number     `json:"timeUnixNano"`
-	ObservedTimeUnixNano json.Number     `json:"observedTimeUnixNano"`
+	TimeUnixNano         json.RawMessage `json:"timeUnixNano"`
+	ObservedTimeUnixNano json.RawMessage `json:"observedTimeUnixNano"`
 	Body                 otlpValue       `json:"body"`
 	Attributes           []otlpAttribute `json:"attributes"`
 }

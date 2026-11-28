@@ -1,7 +1,7 @@
 package telemetry
 
 import (
-	"slices"
+	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,11 +15,6 @@ const (
 	humanPrompt
 	humanDecision
 )
-
-var promptEvents = []string{"claude_code.user_prompt", "codex.user_prompt"}
-var decisionEvents = []string{"claude_code.tool_decision", "codex.tool_decision"}
-var activitySessionKeys = []string{"conversation.id", "session.id"}
-var nonInteractiveOriginators = []string{"codex_exec"}
 
 type HumanInput struct {
 	Agent     string
@@ -36,37 +31,48 @@ type activityMark struct {
 type activityLog map[[2]string][]activityMark
 
 func (a activityLog) add(agent string, record otlpRecord) {
-	name := recordName(record)
+	prefix := agent + "."
+	if agent == "claude" {
+		prefix = "claude_code."
+	}
+	name := recordName(record, prefix)
 	if name == "" {
 		return
 	}
 	kind := agentActivity
 	switch {
-	case slices.Contains(nonInteractiveOriginators, text(record.Attributes, "originator")):
-	case slices.Contains(promptEvents, name):
+	case agent == "codex" && text(record.Attributes, "originator") == "codex_exec":
+	case name == "user_prompt":
 		kind = humanPrompt
-	case slices.Contains(decisionEvents, name) && strings.HasPrefix(strings.ToLower(text(record.Attributes, "source")), "user"):
+	case name == "tool_decision" && strings.HasPrefix(strings.ToLower(text(record.Attributes, "source")), "user"):
 		kind = humanDecision
 	}
-	session := ""
-	for _, key := range activitySessionKeys {
-		if session = text(record.Attributes, key); session != "" {
-			break
-		}
+	session := text(record.Attributes, "conversation.id")
+	if session == "" {
+		session = text(record.Attributes, "session.id")
 	}
 	key := [2]string{agent, session}
 	a[key] = append(a[key], activityMark{at: recordTime(record), kind: kind})
 }
 
-func (a activityLog) resumed(agent string, at int64) {
-	for key := range a {
-		if key[0] == agent {
-			a[key] = append(a[key], activityMark{at: at, kind: agentActivity})
-		}
-	}
+type limitWait struct {
+	start int64
+	end   int64
 }
 
-func (a activityLog) humanInput() []HumanInput {
+func idleDuration(previous, current int64, waits []limitWait) time.Duration {
+	idle := current - previous
+	for _, wait := range waits {
+		start, end := max(previous, wait.start), min(current, wait.end)
+		if start < end {
+			idle -= end - start
+			previous = end
+		}
+	}
+	return time.Duration(idle)
+}
+
+func (a activityLog) humanInput(waits map[string][]limitWait) []HumanInput {
 	byAgent := map[string]*HumanInput{}
 	for key, marks := range a {
 		input := byAgent[key[0]]
@@ -83,8 +89,8 @@ func (a activityLog) humanInput() []HumanInput {
 			case humanDecision:
 				input.Decisions++
 			}
-			if mark.kind != agentActivity && previous > 0 && mark.at > previous {
-				input.Idle += time.Duration(mark.at - previous)
+			if mark.kind != agentActivity && key[1] != "" && previous > 0 && mark.at > previous {
+				input.Idle += idleDuration(previous, mark.at, waits[key[0]])
 			}
 			if mark.at > 0 {
 				previous = mark.at
@@ -101,20 +107,29 @@ func (a activityLog) humanInput() []HumanInput {
 	return inputs
 }
 
-func recordName(record otlpRecord) string {
-	if name := text(record.Attributes, "event.name"); strings.Contains(name, ".") {
+func recordName(record otlpRecord, prefix string) string {
+	name := text(record.Attributes, "event.name")
+	if native, ok := strings.CutPrefix(name, prefix); ok {
+		return native
+	}
+	if name != "" && !strings.Contains(name, ".") {
 		return name
 	}
 	if record.Body.StringValue != nil {
-		return *record.Body.StringValue
+		if native, ok := strings.CutPrefix(*record.Body.StringValue, prefix); ok {
+			return native
+		}
 	}
 	return ""
 }
 
 func recordTime(record otlpRecord) int64 {
-	for _, stamp := range []string{record.TimeUnixNano.String(), record.ObservedTimeUnixNano.String()} {
-		if at, err := strconv.ParseInt(stamp, 10, 64); err == nil && at > 0 {
-			return at
+	for _, stamp := range []json.RawMessage{record.TimeUnixNano, record.ObservedTimeUnixNano} {
+		var number json.Number
+		if json.Unmarshal(stamp, &number) == nil {
+			if at, err := strconv.ParseInt(number.String(), 10, 64); err == nil && at > 0 {
+				return at
+			}
 		}
 	}
 	return 0
