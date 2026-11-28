@@ -48,7 +48,7 @@ func NewCodex(cfg CodexConfig) (http.Handler, error) {
 	}
 	return &modelProxy{
 		upstream: cfg.Upstream, placeholder: cfg.Placeholder, recorder: cfg.Recorder, admission: cfg.Admission, transport: cfg.Transport,
-		profile: modelProfile{routes: codexRoutes, generation: codexGeneration, authErrors: map[string]bool{"invalid_token": true, "token_expired": true, "revoked_token": true}, prepare: prepareCodex, loginHint: "Codex broker login is unavailable; renew the dedicated login"},
+		profile: modelProfile{routes: codexRoutes, generation: codexGeneration, authErrors: map[string]bool{"invalid_token": true, "token_expired": true, "revoked_token": true}, prepare: prepareCodex, loginHint: "Codex broker login is unavailable; renew the dedicated login", usage: codexUsage},
 		source:  codexModelSource{auth: cfg.Auth},
 	}, nil
 }

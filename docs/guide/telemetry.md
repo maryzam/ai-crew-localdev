@@ -10,7 +10,7 @@ Every path is under `${XDG_DATA_HOME:-~/.local/share}/ai-crew/evidence`, and eve
 |------|----------|--------|
 | `runs/<run>/otel.jsonl` | Everything the native CLIs emit over OpenTelemetry, with host-stamped `ai.*` context | Yes |
 | `runs/<run>/wire/` | Exact model requests and responses, when wire capture is on | Yes |
-| `runs/<run>/audit.jsonl` | Credential releases and host action decisions | No |
+| `runs/<run>/audit.jsonl` | Credential releases, host action decisions, and each model request with the token usage the broker read from the provider's response | No |
 | `runs/<run>/run.jsonl` | Lifecycle, egress mode, usage-limit decisions, telemetry and capture counters | No |
 | `pruning.jsonl` | One record for each deletion, written after the data is set aside and before it is removed; an interrupted prune is finished and recorded by the next one | No |
 
@@ -23,6 +23,8 @@ ai logs [run-id]
 Shows the latest run or the one you name: stored records, receiver losses, capture counts and losses, and one usage row per agent, session, and model with tokens, cache reads and writes, cache hit share, and estimated cost. A value a CLI did not report shows as `-` rather than zero. Claude Code reports an estimated cost; Codex reports none.
 
 It also compares the model requests the broker forwarded, per agent and against the run's request budget, with the request count the agents' telemetry reports, and totals cached against uncached prompt tokens. A gap between the two request counts points at lost or disabled agent telemetry.
+
+Usage rows come from two sources. `agent` rows are what each CLI reported in its own telemetry. `broker` rows come from the run's audit: the model proxy reads usage from each generation response as it streams through, Claude Messages `message_start` and `message_delta` usage and Codex Responses `response.completed` or `response.incomplete` usage, and adds it to that request's `completed` record. Broker rows are per agent and session, and keep each provider's meaning of input tokens: Claude input excludes cache reads, Codex input includes them. Cache writes appear only for Claude and reasoning only for Codex, because only those providers report them. The broker records nothing it did not see: a response cut off before any usage, or a usage object larger than 4 KiB, adds no tokens, and a Claude stream cut after `message_start` keeps the output count it reported there.
 
 It also counts human input per agent from the agents' native telemetry: user prompts (`user_prompt`) and permission decisions a person made (`tool_decision` with a `user` source). Idle time is the sum, per session, of the gaps between the agent's last recorded activity and each human input, so it measures time the run spent waiting for a person. Prompts from non-interactive Codex sessions (`codex exec`, including reviews one agent starts through another) are not counted. When the run records a usage-limit wait and its automatic resume, the report excludes the portion of each same-agent session gap that overlaps that wait. Input without a session ID contributes to the counts only. Claude Code telemetry does not mark non-interactive sessions, so prompts sent with `claude -p`, including the one a resumed `claude -p` repeats, count as human input. These figures are reported by the agents, not enforced by the broker, and are only as complete as the stored telemetry.
 

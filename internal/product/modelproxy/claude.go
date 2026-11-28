@@ -55,7 +55,7 @@ func NewClaude(cfg ClaudeConfig) (http.Handler, error) {
 	}
 	return &modelProxy{
 		upstream: cfg.Upstream, placeholder: cfg.Placeholder, recorder: cfg.Recorder, admission: cfg.Admission, transport: cfg.Transport,
-		profile: modelProfile{routes: claudeRoutes, generation: claudeGeneration, allowAPIKey: true, allowDualAuth: true, authErrors: map[string]bool{"authentication_error": true}, sessionHeader: claudeSessionHeader, prepare: prepareClaude, loginHint: "Claude host login is unavailable; renew the setup-token"},
+		profile: modelProfile{routes: claudeRoutes, generation: claudeGeneration, allowAPIKey: true, allowDualAuth: true, authErrors: map[string]bool{"authentication_error": true}, sessionHeader: claudeSessionHeader, prepare: prepareClaude, loginHint: "Claude host login is unavailable; renew the setup-token", usage: claudeUsage},
 		source:  &staticModelSource{credential: modelCredential{secret: cfg.Credential.secret}},
 	}, nil
 }

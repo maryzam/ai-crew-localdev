@@ -158,7 +158,7 @@ func startHost(t *testing.T) *host {
 			_, _ = io.WriteString(w, refused.body)
 			return
 		}
-		_, _ = io.WriteString(w, `{"type":"message","content":[{"type":"text","text":"ok"}]}`)
+		_, _ = io.WriteString(w, `{"type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":12,"output_tokens":3}}`)
 	}))
 	t.Cleanup(h.provider.server.Close)
 	certificate := filepath.Join(base, "provider.pem")
@@ -390,6 +390,9 @@ func TestRunSocketServesModelsAndTelemetryUnderHostAuthority(t *testing.T) {
 	audit := events(t, filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile))
 	if eventNames(audit) != "run.bound,model.claude,model.claude" {
 		t.Fatalf("audit = %s", eventNames(audit))
+	}
+	if completed := string(audit[2].Data); !strings.Contains(completed, `"decision":"completed"`) || !strings.Contains(completed, `"usage":{"input_tokens":12,"output_tokens":3}`) {
+		t.Fatalf("the completed model record does not carry the broker-counted usage: %s", completed)
 	}
 	root, err := evidence.Open(h.evidence)
 	if err != nil {

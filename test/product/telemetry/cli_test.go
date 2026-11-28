@@ -16,6 +16,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/cli"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
+	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
 	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
@@ -197,6 +198,51 @@ func TestLogsShowUsageCacheCostAndLossWithoutInventingValues(t *testing.T) {
 	}
 	if _, err := runAI(t, "logs", "missing-run"); err == nil {
 		t.Error("ai logs accepted a run with no evidence")
+	}
+}
+
+func TestLogsShowBrokerCountedTokensNextToAgentReportedOnes(t *testing.T) {
+	root := isolateHome(t)
+	const run = "run-ledger"
+	r := startReceiver(t, root, hostContext(run))
+	reported := usageRecord("claude_code.api_request", stringAttribute("session.id", "claude-session"), stringAttribute("model", "claude-m"), intAttribute("input_tokens", "100"), intAttribute("output_tokens", "20"))
+	body := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[` + reported + `]}]}]}`
+	if status := r.post(t, "/otlp/claude/v1/logs", "application/json", strings.NewReader(body), nil); status != http.StatusOK {
+		t.Fatalf("status %d", status)
+	}
+	count := func(value int64) *int64 { return &value }
+	for _, record := range []struct {
+		event string
+		data  modelproxy.Event
+	}{
+		{"model.claude", modelproxy.Event{Decision: modelproxy.Forwarded, SessionID: "claude-session"}},
+		{"model.claude", modelproxy.Event{Decision: modelproxy.Completed, SessionID: "claude-session", Status: 200, Usage: &modelproxy.Usage{InputTokens: count(60), OutputTokens: count(15), CacheReadTokens: count(0)}}},
+		{"model.claude", modelproxy.Event{Decision: modelproxy.Completed, SessionID: "claude-session", Status: 200, Usage: &modelproxy.Usage{InputTokens: count(41), OutputTokens: count(5)}}},
+		{"model.claude", modelproxy.Event{Decision: modelproxy.Completed, SessionID: "claude-session", Status: 502}},
+		{"model.codex", modelproxy.Event{Decision: modelproxy.Completed, Status: 200, Usage: &modelproxy.Usage{InputTokens: count(80), OutputTokens: count(9), CacheReadTokens: count(30), ReasoningTokens: count(4)}}},
+	} {
+		if err := root.AppendAudit(run, record.event, record.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := runAI(t, "logs", run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if fields := strings.Fields(line); len(fields) == 12 {
+			rows[fields[0]+" "+fields[1]] = fields
+		}
+	}
+	for key, want := range map[string]string{
+		"agent claude":  "agent claude claude-session claude-m 1 100 20 - - - - -",
+		"broker claude": "broker claude claude-session - 2 101 20 0 - - - -",
+		"broker codex":  "broker codex - - 1 80 9 30 - 4 - -",
+	} {
+		if got := strings.Join(rows[key], " "); got != want {
+			t.Errorf("%s row %q, want %q:\n%s", key, got, want, out)
+		}
 	}
 }
 

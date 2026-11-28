@@ -63,22 +63,49 @@ func renderLogs(out io.Writer, logs runevidence.Logs) error {
 	report.WriteString(phoenixLine(logs))
 	report.WriteString(requestLines(logs))
 	report.WriteString(humanInputLines(logs))
-	if len(summary.Usage) > 0 {
-		report.WriteString("\nUsage:\n")
-		table := tabwriter.NewWriter(&report, 2, 2, 2, ' ', 0)
-		_, _ = fmt.Fprintln(table, "AGENT\tSESSION\tMODEL\tREQUESTS\tINPUT\tOUTPUT\tCACHE_READ\tCACHE_WRITE\tREASONING\tCACHE_HIT\tEST_COST_USD")
-		for _, usage := range summary.Usage {
-			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", terminalSafe(usage.Agent), terminalSafe(usage.Session), terminalSafe(usage.Model), usage.Requests, count(usage.Input), count(usage.Output), count(usage.CacheRead), count(usage.CacheWrite), count(usage.Reasoning), share(usage.CacheHitShare()), money(usage.CostUSD))
-		}
-		if err := table.Flush(); err != nil {
-			return err
-		}
+	if err := renderUsage(&report, logs); err != nil {
+		return err
 	}
 	for _, pruned := range summary.Pruned {
 		fmt.Fprintf(&report, "Pruned: %s, %d bytes, at %s\n", pruned.File, pruned.Bytes, pruned.Time.Format("2006-01-02 15:04:05Z"))
 	}
 	_, err := io.WriteString(out, report.String())
 	return err
+}
+
+type usageRow struct {
+	source, agent, session, model                   string
+	requests                                        int64
+	input, output, cacheRead, cacheWrite, reasoning *int64
+	cacheHit, cost                                  *float64
+}
+
+func renderUsage(report io.Writer, logs runevidence.Logs) error {
+	var rows []usageRow
+	for _, usage := range logs.Telemetry.Usage {
+		rows = append(rows, usageRow{"agent", usage.Agent, usage.Session, usage.Model, usage.Requests, usage.Input, usage.Output, usage.CacheRead, usage.CacheWrite, usage.Reasoning, usage.CacheHitShare(), usage.CostUSD})
+	}
+	for _, usage := range logs.Requests.Usage {
+		rows = append(rows, usageRow{"broker", usage.Agent, usage.Session, "", usage.Requests, usage.Input, usage.Output, usage.CacheRead, usage.CacheWrite, usage.Reasoning, nil, nil})
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].agent < rows[j].agent })
+	_, _ = io.WriteString(report, "\nUsage (agent-reported and broker-counted):\n")
+	table := tabwriter.NewWriter(report, 2, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(table, "SOURCE\tAGENT\tSESSION\tMODEL\tREQUESTS\tINPUT\tOUTPUT\tCACHE_READ\tCACHE_WRITE\tREASONING\tCACHE_HIT\tEST_COST_USD")
+	for _, row := range rows {
+		_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.source, terminalSafe(row.agent), label(row.session), label(row.model), row.requests, count(row.input), count(row.output), count(row.cacheRead), count(row.cacheWrite), count(row.reasoning), share(row.cacheHit), money(row.cost))
+	}
+	return table.Flush()
+}
+
+func label(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return terminalSafe(value)
 }
 
 func wireLine(logs runevidence.Logs) string {

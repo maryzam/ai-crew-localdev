@@ -47,6 +47,7 @@ type Event struct {
 	ResponseBytes    int64    `json:"response_bytes,omitempty"`
 	CredentialEchoed bool     `json:"credential_echoed,omitempty"`
 	Generation       bool     `json:"generation,omitempty"`
+	Usage            *Usage   `json:"usage,omitempty"`
 }
 
 type Recorder interface {
@@ -81,6 +82,7 @@ type modelProfile struct {
 	sessionHeader string
 	prepare       func(http.Header, modelCredential)
 	loginHint     string
+	usage         usageFormat
 }
 
 type modelProxy struct {
@@ -142,6 +144,7 @@ func (p *modelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	out := &outcome{}
+	meter := newUsageMeter(p.profile.usage, ev.Generation)
 	forward := &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Transport:     p.transport,
@@ -185,6 +188,7 @@ func (p *modelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					p.source.Invalidate(credential.secret)
 				}
 			}
+			meter.observe(resp)
 			resp.Body = &trailerDropper{ReadCloser: &echoScanner{ReadCloser: resp.Body, needle: []byte(credential.secret), outcome: out}, response: resp}
 			return nil
 		},
@@ -196,6 +200,7 @@ func (p *modelProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ev.DurationMS = time.Since(start).Milliseconds()
 	ev.ResponseBytes = out.bytes
 	ev.CredentialEchoed = out.echoed
+	ev.Usage = meter.result()
 	p.record(ev)
 }
 
