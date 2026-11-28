@@ -55,16 +55,20 @@ func (r Request) Key() string {
 }
 
 func (r Request) validate() error {
-	if err := github.ValidateRepository(r.Repository); err != nil {
-		return err
+	err := github.ValidateRepository(r.Repository)
+	switch {
+	case err != nil:
+	case !commitShape.MatchString(r.Head) || (r.Base != "" && !commitShape.MatchString(r.Base)):
+		err = errors.New("head and base must be full 40-character commit SHAs")
+	case r.Run == "":
+		err = errors.New("a check request needs the requesting run")
+	default:
+		err = Set{r.Check: r.Definition}.Validate()
 	}
-	if !commitShape.MatchString(r.Head) || (r.Base != "" && !commitShape.MatchString(r.Base)) {
-		return errors.New("head and base must be full 40-character commit SHAs")
+	if err != nil {
+		return Refusal{Reason: err.Error()}
 	}
-	if r.Run == "" {
-		return errors.New("a check request needs the requesting run")
-	}
-	return Set{r.Check: r.Definition}.Validate()
+	return nil
 }
 
 type CacheUse struct {
@@ -160,6 +164,22 @@ func (s Store) recordWriters(repository string, writers map[string]string) error
 		return err
 	}
 	return securefile.WriteOwnerOnly(filepath.Join(s.Dir, repository, cachesFile), data)
+}
+
+func (s Store) supersede(repository, key string) (string, error) {
+	current, now := s.resultDir(repository, key), time.Now().UTC()
+	moved := current + ".superseded-" + now.Format("20060102T150405.000000000Z")
+	note, err := json.Marshal(map[string]any{"superseded_at": now, "by": "owner"})
+	if err == nil {
+		err = securefile.WriteOwnerOnly(filepath.Join(current, "superseded.json"), note)
+	}
+	if err == nil {
+		err = os.Rename(current, moved)
+	}
+	if err != nil {
+		return "", err
+	}
+	return moved, securefile.SyncDirectory(filepath.Dir(current))
 }
 
 func (s Store) ensureRepository(repository string) error {

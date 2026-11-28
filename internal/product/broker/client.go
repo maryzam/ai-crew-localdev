@@ -54,6 +54,14 @@ func (c *Client) BindContainer(ctx context.Context, run, container string) error
 	return c.call(ctx, http.MethodPost, "/runs/"+run+"/container", map[string]string{"container": container}, nil)
 }
 
+func (c *Client) RerunCheck(ctx context.Context, rerun CheckRerun) (string, error) {
+	var moved struct {
+		Superseded string `json:"superseded"`
+	}
+	err := c.call(ctx, http.MethodPost, "/checks/rerun", rerun, &moved)
+	return moved.Superseded, err
+}
+
 func (c *Client) call(ctx context.Context, method, path string, body, out any) error {
 	encoded, err := json.Marshal(body)
 	if err != nil {

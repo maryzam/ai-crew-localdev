@@ -152,6 +152,25 @@ func (r *Runner) Excerpt(request Request, name string, limit int64) (string, boo
 	return r.options.Store.Excerpt(request.Repository, request.Key(), name, limit)
 }
 
+func (r *Runner) Supersede(request Request) (string, error) {
+	if err := request.validate(); err != nil {
+		return "", err
+	}
+	key := request.Key()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	status, err := r.statusLocked(request.Repository, key)
+	switch {
+	case err != nil:
+		return "", err
+	case status.Result == nil && status.State != StateAbsent:
+		return "", Refusal{Reason: "check " + request.Check + " is still " + status.State}
+	case status.Result == nil:
+		return "", Refusal{Reason: "there is no stored result for check " + request.Check + " at this head and base"}
+	}
+	return r.options.Store.supersede(request.Repository, key)
+}
+
 func (r *Runner) Close() {
 	r.stop()
 	r.mu.Lock()

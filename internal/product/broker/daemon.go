@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/gateway"
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
@@ -66,6 +67,7 @@ type Daemon struct {
 	githubMu   sync.Mutex
 	github     *github.App
 	gateway    *gateway.Gateway
+	checks     *checks.Runner
 	view       phoenix.View
 	viewStart  sync.Mutex
 }
@@ -131,7 +133,7 @@ func New(registry agents.Registry) (*Daemon, error) {
 	if d.gateway, err = gateway.New(gateway.Options{Dir: filepath.Join(d.stateDir, "git"), Remote: githubRemote, MemoryMiB: memoryMiB, CPUSeconds: cpuSeconds}); err != nil {
 		return nil, err
 	}
-	return d, nil
+	return d, d.openChecks(evidencePath, data)
 }
 
 func (d *Daemon) startView() {
@@ -165,6 +167,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	mux.HandleFunc("POST /runs", d.handleRegister(true))
 	mux.HandleFunc("POST /runs/{run}/attach", d.handleRegister(false))
 	mux.HandleFunc("POST /runs/{run}/container", d.handleContainer)
+	mux.HandleFunc("POST /checks/rerun", d.handleCheckRerun)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
@@ -450,6 +453,7 @@ func (d *Daemon) closeAll() {
 	for _, server := range servers {
 		d.closeServer(server, "run.broker_disconnected", "broker stopped")
 	}
+	d.checks.Close()
 }
 
 func (d *Daemon) modelHandler(run, agent string, admission modelproxy.Admission) (http.Handler, string) {

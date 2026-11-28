@@ -78,6 +78,25 @@ One task container runs per checkout. `ai up` with the same task label attaches 
 
 Inside the container, agents publish with ordinary commands: `git push origin HEAD:ai/<task>/<name>`, then `gh pr create`, `gh pr edit`, and `gh pr comment`. Published history is append-only: a rewritten branch, a push outside the prefix, or a pull request aimed at anything but the default branch or the run's own branches is refused with the supported alternative. Other `gh` commands run with the read-only token.
 
+### Checks
+
+Agents can run your project's gates against pushed commits without running them on the host. List the checks in `.ai-crew/checks.json` and approve them with `ai init --checks`, which pins each image reference to its local image ID:
+
+```json
+{"checks": {"verify": {"image": "localhost/myproject-check:1", "command": ["scripts/check", "verify"], "timeout_seconds": 1800}}}
+```
+
+Optional fields are `network` (default false), `memory_mib` (4096), `pids` (4096), `cpus` (2) and `caches` (container paths kept in volumes shared by the repository's checks). Like the Containerfile, an edited `checks.json` makes `ai up` refuse until you approve it again, and a running task keeps the checks it started with.
+
+```text
+ai check run verify [head] [--base <sha>]          request a check of a pushed commit (default HEAD)
+ai check status verify [head] [--base <sha>]       read its state without starting it
+ai check excerpt verify log|<output> [head]        the last 4 KiB of the log or of a file the check wrote to $AI_CREW_CHECK_OUT
+ai check rerun verify <head> [--base <sha>]        on the host: set the stored result aside so the next request runs again
+```
+
+The broker builds the source tree from its own mirror, and only for a head that a branch under the run's prefix still contains and a base that is an ancestor of it. The check runs `command` from `/src` in a rootless Podman container with no network unless enabled, no credentials, no AI Crew or login state, and every capability dropped. One check runs per repository at a time and up to eight more wait. A result is stored once per repository, definition, head and base under `evidence/checks/`; replies to the task container stay under 4 KiB and the full log stays on the host. [The design note](../check-containers.md) has the details.
+
 If a subscription usage limit stops a command started as `ai up -- <agent command>`, `ai up` waits for a readable provider reset time and resumes the same session, at most five times and never for a reset more than eight days away. An unreadable reset is recorded without automatic continuation. For Codex automatic continuation, put the prompt last, after all options. Interrupt `ai up` to cancel the wait. Claude Code waits by itself inside a running session.
 
 ## Evidence
