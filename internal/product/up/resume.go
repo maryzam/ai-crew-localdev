@@ -166,7 +166,7 @@ func (s *Service) continueAfterLimits(ctx context.Context, root *evidence.Root, 
 			return errors.Join(failure, note("run.resume_skipped", map[string]any{"reason": skip}))
 		}
 		wake := limit.resetAt.Add(resumeMargin)
-		if err := note("run.limit_wait", map[string]any{"reset_at": limit.resetAt, "resume": resumes + 1}); err != nil {
+		if err := note(evidence.RunLimitWaitEvent, map[string]any{"reset_at": limit.resetAt, "resume": resumes + 1}); err != nil {
 			return errors.Join(failure, err)
 		}
 		_, _ = fmt.Fprintf(s.console.Err, "ai: %s hit its usage limit; resuming at %s (interrupt to cancel)\n", agent.Name, wake.Local().Format(time.RFC1123))
@@ -185,7 +185,7 @@ func (s *Service) continueAfterLimits(ctx context.Context, root *evidence.Root, 
 		if err := client.BindContainer(ctx, spec.Run, name); err != nil {
 			return fmt.Errorf("the task container stopped while waiting for the %s usage limit to reset: %w", agent.Name, err)
 		}
-		if err := note("run.resumed", map[string]any{"command": resumed, "resume": resumes + 1}); err != nil {
+		if err := note(evidence.RunResumedEvent, map[string]any{"command": resumed, "resume": resumes + 1}); err != nil {
 			return errors.Join(failure, err)
 		}
 		started = time.Now()

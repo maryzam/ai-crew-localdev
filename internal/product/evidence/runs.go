@@ -21,6 +21,8 @@ const (
 	MinFreeBytes           uint64 = 1 << 30
 	TelemetryFile                 = "otel.jsonl"
 	RunFile                       = "run.jsonl"
+	RunLimitWaitEvent             = "run.limit_wait"
+	RunResumedEvent               = "run.resumed"
 	AuditFile                     = "audit.jsonl"
 	WireDir                       = "wire"
 	RunsDir                       = "runs"

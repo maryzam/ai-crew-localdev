@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 	"unicode/utf8"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/runevidence"
@@ -61,6 +62,7 @@ func renderLogs(out io.Writer, logs runevidence.Logs) error {
 	report.WriteString(wireLine(logs))
 	report.WriteString(phoenixLine(logs))
 	report.WriteString(requestLines(logs))
+	report.WriteString(humanInputLines(logs))
 	if len(summary.Usage) > 0 {
 		report.WriteString("\nUsage:\n")
 		table := tabwriter.NewWriter(&report, 2, 2, 2, ' ', 0)
@@ -133,6 +135,18 @@ func requestLines(logs runevidence.Logs) string {
 		line += fmt.Sprintf("Prompt tokens: %d cached, %d uncached, %s cached\n", cached, prompt-cached, share(&hit))
 	}
 	return line
+}
+
+func humanInputLines(logs runevidence.Logs) string {
+	inputs := logs.Telemetry.HumanInput
+	if len(inputs) == 0 {
+		return "Human input: none reported by agent telemetry\n"
+	}
+	lines := "Human input (reported by agent telemetry):\n"
+	for _, input := range inputs {
+		lines += fmt.Sprintf("  %s: %d prompts, %d permission decisions, %s idle awaiting input\n", terminalSafe(input.Agent), input.Prompts, input.Decisions, input.Idle.Round(time.Second))
+	}
+	return lines
 }
 
 func terminalSafe(value string) string {

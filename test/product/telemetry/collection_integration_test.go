@@ -109,18 +109,19 @@ func codexRun(_ *testing.T, run *telemetryRun) cliRun {
 }
 
 type agentCase struct {
-	agent       string
-	versionsEnv string
-	pinned      string
-	model       func(sentinels, *modelLog) http.Handler
-	run         func(*testing.T, *telemetryRun) cliRun
-	content     []string
-	wireKeys    []string
+	agent        string
+	versionsEnv  string
+	pinned       string
+	model        func(sentinels, *modelLog) http.Handler
+	run          func(*testing.T, *telemetryRun) cliRun
+	content      []string
+	wireKeys     []string
+	humanPrompts int64
 }
 
 var agentCases = []agentCase{
-	{"claude", claudeVersionsEnv, pinnedClaudeVersion, claudeModel, claudeRun, []string{"prompt", "response", "tool input", "tool output"}, []string{"messages", "system", "tools", "cache_control"}},
-	{"codex", codexVersionsEnv, pinnedCodexVersion, codexModel, codexRun, []string{"prompt", "tool input", "tool output"}, []string{"input", "model", "tools"}},
+	{"claude", claudeVersionsEnv, pinnedClaudeVersion, claudeModel, claudeRun, []string{"prompt", "response", "tool input", "tool output"}, []string{"messages", "system", "tools", "cache_control"}, 1},
+	{"codex", codexVersionsEnv, pinnedCodexVersion, codexModel, codexRun, []string{"prompt", "tool input", "tool output"}, []string{"input", "model", "tools"}, 0},
 }
 
 const killAgentProcesses = `for p in /proc/[0-9]*; do pid=${p#/proc/}; [ "$pid" = "$$" ] || kill -KILL "$pid" 2>/dev/null || true; done; exec "$@"`
@@ -154,6 +155,7 @@ func TestEveryContentClassIsStoredWithHostContextDespiteAgentOverrides(t *testin
 					requireNoInlineBodies(t, spec.label, lines)
 				}
 				requireUsage(t, spec.label, run)
+				requireHumanPrompts(t, spec.label, run, c.agent, c.humanPrompts)
 				requireExactWireCapture(t, spec.label, run, c.wireKeys)
 			})
 		}
@@ -187,6 +189,23 @@ func requireUsage(t *testing.T, label string, run *telemetryRun) {
 	}
 	if requests < 2 {
 		t.Errorf("%s usage counted %d model requests for a tool turn", label, requests)
+	}
+}
+
+func requireHumanPrompts(t *testing.T, label string, run *telemetryRun, agent string, want int64) {
+	t.Helper()
+	summary, err := telemetry.Summarize(run.root, run.context.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prompts int64
+	for _, input := range summary.HumanInput {
+		if input.Agent == agent {
+			prompts += input.Prompts
+		}
+	}
+	if prompts != want {
+		t.Errorf("%s counted %d human prompts from the genuine CLI, want %d", label, prompts, want)
 	}
 }
 

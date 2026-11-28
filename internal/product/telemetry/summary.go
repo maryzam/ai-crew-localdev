@@ -56,6 +56,7 @@ type Summary struct {
 	Receiver       *Stats
 	Pruned         []evidence.PrunedTelemetry
 	Usage          []SessionUsage
+	HumanInput     []HumanInput
 }
 
 func Summarize(root *evidence.Root, run string) (Summary, error) {
@@ -68,8 +69,9 @@ func Summarize(root *evidence.Root, run string) (Summary, error) {
 		summary.TelemetryBytes = info.Size()
 	}
 	sessions := map[[3]string]*SessionUsage{}
+	activity := activityLog{}
 	summary.Malformed, err = evidence.EachLine(path, func(line []byte) error {
-		return tally(line, summary.Records, sessions)
+		return tally(line, summary.Records, sessions, activity)
 	})
 	if err != nil {
 		return summary, err
@@ -88,17 +90,41 @@ func Summarize(root *evidence.Root, run string) (Summary, error) {
 		return a.Model < b.Model
 	})
 	snapshots := map[string]Stats{}
+	type resumeAttempt struct {
+		Agent  string `json:"agent"`
+		Resume int    `json:"resume"`
+	}
+	pendingWaits := map[resumeAttempt]int64{}
+	waits := map[string][]limitWait{}
 	if _, err := root.RunEvents(run, func(event evidence.RunEvent) {
-		if event.Event != ReceiverStatsEvent {
-			return
-		}
-		var snapshot statsSnapshot
-		if json.Unmarshal(event.Data, &snapshot) == nil {
-			snapshots[snapshot.Instance] = snapshot.Stats
+		switch event.Event {
+		case ReceiverStatsEvent:
+			var snapshot statsSnapshot
+			if json.Unmarshal(event.Data, &snapshot) == nil {
+				snapshots[snapshot.Instance] = snapshot.Stats
+			}
+		case evidence.RunLimitWaitEvent, evidence.RunResumedEvent:
+			var lifecycle resumeAttempt
+			if json.Unmarshal(event.Data, &lifecycle) != nil || lifecycle.Agent == "" || lifecycle.Resume <= 0 || event.Time.IsZero() {
+				return
+			}
+			agent, at := lifecycle.Agent, event.Time.UnixNano()
+			if event.Event == evidence.RunLimitWaitEvent {
+				pendingWaits[lifecycle] = at
+			} else if start, ok := pendingWaits[lifecycle]; ok {
+				delete(pendingWaits, lifecycle)
+				if at > start {
+					waits[agent] = append(waits[agent], limitWait{start: start, end: at})
+				}
+			}
 		}
 	}); err != nil {
 		return summary, err
 	}
+	for _, intervals := range waits {
+		sort.Slice(intervals, func(i, j int) bool { return intervals[i].start < intervals[j].start })
+	}
+	summary.HumanInput = activity.humanInput(waits)
 	if len(snapshots) > 0 {
 		combined := Stats{}
 		for _, stats := range snapshots {
@@ -154,8 +180,10 @@ type otlpAttribute struct {
 }
 
 type otlpRecord struct {
-	Body       otlpValue       `json:"body"`
-	Attributes []otlpAttribute `json:"attributes"`
+	TimeUnixNano         json.RawMessage `json:"timeUnixNano"`
+	ObservedTimeUnixNano json.RawMessage `json:"observedTimeUnixNano"`
+	Body                 otlpValue       `json:"body"`
+	Attributes           []otlpAttribute `json:"attributes"`
 }
 
 type otlpLine struct {
@@ -179,7 +207,7 @@ type otlpLine struct {
 	} `json:"resourceSpans"`
 }
 
-func tally(line []byte, records map[string]int, sessions map[[3]string]*SessionUsage) error {
+func tally(line []byte, records map[string]int, sessions map[[3]string]*SessionUsage, activity activityLog) error {
 	var payload otlpLine
 	if err := json.Unmarshal(line, &payload); err != nil {
 		return err
@@ -190,6 +218,7 @@ func tally(line []byte, records map[string]int, sessions map[[3]string]*SessionU
 			records["logs"] += len(scope.LogRecords)
 			for _, record := range scope.LogRecords {
 				addUsage(agent, record, sessions)
+				activity.add(agent, record)
 			}
 		}
 	}
