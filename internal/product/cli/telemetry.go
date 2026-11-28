@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -59,6 +60,7 @@ func renderLogs(out io.Writer, logs runevidence.Logs) error {
 	}
 	report.WriteString(wireLine(logs))
 	report.WriteString(phoenixLine(logs))
+	report.WriteString(requestLines(logs))
 	if len(summary.Usage) > 0 {
 		report.WriteString("\nUsage:\n")
 		table := tabwriter.NewWriter(&report, 2, 2, 2, ' ', 0)
@@ -88,6 +90,49 @@ func wireLine(logs runevidence.Logs) string {
 		line += fmt.Sprintf(", %d unreadable lines", wire.Malformed)
 	}
 	return line + "\n"
+}
+
+func requestLines(logs runevidence.Logs) string {
+	requests := logs.Requests
+	budget := "no budget recorded"
+	if requests.Limit != nil && *requests.Limit == 0 {
+		budget = "budget off"
+	} else if requests.Limit != nil {
+		budget = fmt.Sprintf("budget %d", *requests.Limit)
+	}
+	switch {
+	case requests.Exhausted:
+		budget += ", exhausted"
+	case requests.Warned:
+		budget += ", 80% used"
+	}
+	var agents []string
+	for agent, admitted := range requests.ByAgent {
+		agents = append(agents, fmt.Sprintf("%s %d", terminalSafe(agent), admitted))
+	}
+	sort.Strings(agents)
+	var reported, cached, prompt int64
+	for _, usage := range logs.Telemetry.Usage {
+		reported += usage.Requests
+		prompt += usage.PromptTokens
+		if usage.CacheRead != nil {
+			cached += *usage.CacheRead
+		}
+	}
+	line := fmt.Sprintf("Model requests: %d forwarded by the broker", requests.Forwarded)
+	if len(agents) > 0 {
+		line += " (" + strings.Join(agents, ", ") + ")"
+	}
+	line += fmt.Sprintf(", %s; %d reported by agent telemetry", budget, reported)
+	if logs.Unreadable > 0 {
+		line += fmt.Sprintf("; %d unreadable audit records", logs.Unreadable)
+	}
+	line += "\n"
+	if prompt > 0 {
+		hit := float64(cached) / float64(prompt)
+		line += fmt.Sprintf("Prompt tokens: %d cached, %d uncached, %s cached\n", cached, prompt-cached, share(&hit))
+	}
+	return line
 }
 
 func terminalSafe(value string) string {

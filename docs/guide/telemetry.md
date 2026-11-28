@@ -22,6 +22,16 @@ ai logs [run-id]
 
 Shows the latest run or the one you name: stored records, receiver losses, capture counts and losses, and one usage row per agent, session, and model with tokens, cache reads and writes, cache hit share, and estimated cost. A value a CLI did not report shows as `-` rather than zero. Claude Code reports an estimated cost; Codex reports none.
 
+It also compares the model requests the broker forwarded, per agent and against the run's request budget, with the request count the agents' telemetry reports, and totals cached against uncached prompt tokens. A gap between the two request counts points at lost or disabled agent telemetry.
+
+## Model request budget
+
+A per-run budget on model generation requests (Claude `/messages`, Codex `/responses`) is off unless you set one. To set it, write a private (0600) `budget.json` in the AI Crew configuration directory with `{"model_requests_per_run": N}`; `0` turns it off. The budget covers every agent and sub-agent in the run's container, because all of them reach the model through the same run socket. Other model calls, such as token counting, are not counted.
+
+The count is the number of generation requests the model proxy forwarded, as recorded in the run's audit, so it survives a broker restart and includes requests sent while the budget was off. At or above 80% of the budget, the audit records a warning when the proxy next handles a generation request. A broker restart with the same limit preserves the warning and exhaustion state. At the budget the proxy refuses further generation with a non-retryable `429` and audits each refusal; telemetry, capture, `ai logs` and GitHub access keep working, and all evidence stays readable.
+
+The broker reads `budget.json` when it opens or rebinds a run and refuses the run if the file is invalid, so a changed budget applies to a running task after the broker restarts.
+
 ## `ai capture`
 
 ```text
@@ -53,5 +63,6 @@ Authentication headers, cookies, and URL query strings are never stored. Capture
 | Exchanges waiting to be stored | 256 | One writer stores exchanges in order; when 256 are waiting, each further exchange is counted as failed straight away |
 | Shutdown | 10 seconds | Exchanges still waiting are counted as failed and never written later; every exchange ends up counted once, as stored or failed |
 | Stream aborted midway | None | What reached the agent is kept and the exchange is marked incomplete |
+| Model generation requests per run | Off unless `budget.json` sets one | Warning recorded at 80%; further generation is refused with a non-retryable `429`; evidence stays readable |
 
-These bounded losses apply to telemetry and capture. Audit and required lifecycle evidence fail closed: a credential or host action is withheld if its audit cannot be stored, and a usage-limit evidence failure stops further model forwarding or automatic resume. Phoenix delivery is separate; its failure warns without blocking work, and raw local evidence remains readable.
+These bounded losses apply to telemetry and capture. Audit and required lifecycle evidence fail closed: a credential or host action is withheld if its audit cannot be stored, and a usage-limit or request-budget evidence failure stops further model forwarding or automatic resume. Phoenix delivery is separate; its failure warns without blocking work, and raw local evidence remains readable.

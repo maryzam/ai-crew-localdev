@@ -249,7 +249,7 @@ func (d *Daemon) register(spec RunSpec, create bool) (Registration, int, error) 
 	case !errors.Is(err, os.ErrNotExist):
 		return Registration{}, http.StatusConflict, errors.Join(fmt.Errorf("run %s already exists; a new run needs a new ID", spec.Run), err)
 	}
-	return d.serve(spec, dir, "run.bound", containerBinding{}, nil)
+	return d.serve(spec, dir, evidence.RunBoundEvent, containerBinding{}, nil)
 }
 
 func (d *Daemon) attachLive(spec RunSpec) (Registration, int, error, bool) {
@@ -321,7 +321,7 @@ func (d *Daemon) rebind(spec RunSpec, dir, evidenceDir string, seen *observation
 		reason = "container " + past.container.Container + " is no longer the running instance the run was bound to"
 	}
 	if reason == "" {
-		return d.serve(spec, dir, "run.broker_rebound", past.container, seen.take())
+		return d.serve(spec, dir, evidence.RunReboundEvent, past.container, seen.take())
 	}
 	if err := d.audit.run(spec.Run, "run.ended", map[string]string{"reason": reason, "id": past.container.ID}); err != nil {
 		return Registration{}, http.StatusServiceUnavailable, err
@@ -452,8 +452,8 @@ func (d *Daemon) closeAll() {
 	}
 }
 
-func (d *Daemon) modelHandler(run, agent string) (http.Handler, string) {
-	handler, bound, err := d.buildModelHandler(run, agent)
+func (d *Daemon) modelHandler(run, agent string, admission modelproxy.Admission) (http.Handler, string) {
+	handler, bound, err := d.buildModelHandler(run, agent, admission)
 	if err != nil {
 		message := fmt.Sprintf("%s host login is unavailable (%v); run 'ai login %s' and restart the task", agent, err, agent)
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { refuseModel(w, http.StatusServiceUnavailable, message) }), "unavailable"
@@ -461,7 +461,7 @@ func (d *Daemon) modelHandler(run, agent string) (http.Handler, string) {
 	return handler, bound
 }
 
-func (d *Daemon) buildModelHandler(run, agent string) (http.Handler, string, error) {
+func (d *Daemon) buildModelHandler(run, agent string, admission modelproxy.Admission) (http.Handler, string, error) {
 	recorder := modelAudit{audit: d.audit, run: run, agent: agent}
 	placeholder := Placeholder(agent)
 	switch agent {
@@ -474,14 +474,14 @@ func (d *Daemon) buildModelHandler(run, agent string) (http.Handler, string, err
 		if err != nil {
 			return nil, "", err
 		}
-		handler, err := modelproxy.NewClaude(modelproxy.ClaudeConfig{Upstream: d.upstreams[agent], Placeholder: placeholder, Credential: token, Recorder: recorder})
+		handler, err := modelproxy.NewClaude(modelproxy.ClaudeConfig{Upstream: d.upstreams[agent], Placeholder: placeholder, Credential: token, Recorder: recorder, Admission: admission})
 		return handler, "generation " + credential.Generation + " sha256 " + credential.SHA256, err
 	case "codex":
 		source, err := d.codexSource()
 		if err != nil {
 			return nil, "", err
 		}
-		handler, err := modelproxy.NewCodex(modelproxy.CodexConfig{Upstream: d.upstreams[agent], Placeholder: placeholder, Auth: source, Recorder: recorder})
+		handler, err := modelproxy.NewCodex(modelproxy.CodexConfig{Upstream: d.upstreams[agent], Placeholder: placeholder, Auth: source, Recorder: recorder, Admission: admission})
 		return handler, "host refresh source", err
 	}
 	return nil, "", fmt.Errorf("%s has no model proxy", agent)

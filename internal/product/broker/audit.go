@@ -74,7 +74,7 @@ type modelAudit struct {
 }
 
 func (m modelAudit) Record(event modelproxy.Event) error {
-	return m.audit.charged(m.run, "model."+m.agent, event)
+	return m.audit.charged(m.run, evidence.ModelAuditPrefix+m.agent, event)
 }
 
 type refreshAudit struct {

@@ -16,11 +16,14 @@ type ClaudeConfig struct {
 	Placeholder string
 	Credential  Credential
 	Recorder    Recorder
+	Admission   Admission
 	Transport   http.RoundTripper
 }
 
+var claudeGeneration = route{http.MethodPost, "/v1/messages"}
+
 var claudeRoutes = map[route]bool{
-	{http.MethodPost, "/v1/messages"}:              true,
+	claudeGeneration: true,
 	{http.MethodPost, "/v1/messages/count_tokens"}: true,
 	{http.MethodGet, "/v1/models"}:                 true,
 }
@@ -51,8 +54,8 @@ func NewClaude(cfg ClaudeConfig) (http.Handler, error) {
 		return nil, errors.New("host credential must be set and unrelated to the placeholder")
 	}
 	return &modelProxy{
-		upstream: cfg.Upstream, placeholder: cfg.Placeholder, recorder: cfg.Recorder, transport: cfg.Transport,
-		profile: modelProfile{routes: claudeRoutes, allowAPIKey: true, allowDualAuth: true, authErrors: map[string]bool{"authentication_error": true}, sessionHeader: claudeSessionHeader, prepare: prepareClaude, loginHint: "Claude host login is unavailable; renew the setup-token"},
+		upstream: cfg.Upstream, placeholder: cfg.Placeholder, recorder: cfg.Recorder, admission: cfg.Admission, transport: cfg.Transport,
+		profile: modelProfile{routes: claudeRoutes, generation: claudeGeneration, allowAPIKey: true, allowDualAuth: true, authErrors: map[string]bool{"authentication_error": true}, sessionHeader: claudeSessionHeader, prepare: prepareClaude, loginHint: "Claude host login is unavailable; renew the setup-token"},
 		source:  &staticModelSource{credential: modelCredential{secret: cfg.Credential.secret}},
 	}, nil
 }

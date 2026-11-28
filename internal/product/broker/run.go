@@ -66,9 +66,10 @@ type containerBinding struct {
 }
 
 type binding struct {
-	Spec        RunSpec           `json:"spec"`
-	Upstreams   map[string]string `json:"upstreams"`
-	Credentials map[string]string `json:"credentials"`
+	Spec          RunSpec           `json:"spec"`
+	Upstreams     map[string]string `json:"upstreams"`
+	Credentials   map[string]string `json:"credentials"`
+	RequestBudget int64             `json:"request_budget"`
 }
 
 func (d *Daemon) socketDir(spec RunSpec) (string, error) {
@@ -92,11 +93,15 @@ func (d *Daemon) openRun(spec RunSpec, dir, event string) (*runServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	bound := binding{Spec: spec, Upstreams: map[string]string{}, Credentials: map[string]string{}}
+	budget, err := d.restoreRequestBudget(spec.Run)
+	if err != nil {
+		return nil, err
+	}
+	bound := binding{Spec: spec, Upstreams: map[string]string{}, Credentials: map[string]string{}, RequestBudget: budget.limit}
 	handlers := map[string]http.Handler{}
 	for agent := range spec.Agents {
 		bound.Upstreams[agent] = d.upstreams[agent].String()
-		handlers[agent], bound.Credentials[agent] = d.modelHandler(spec.Run, agent)
+		handlers[agent], bound.Credentials[agent] = d.modelHandler(spec.Run, agent, budget)
 	}
 	if err := d.audit.run(spec.Run, event, bound); err != nil {
 		return nil, err
@@ -192,7 +197,7 @@ func (h *history) apply(line []byte) error {
 		return err
 	}
 	switch event.Event {
-	case "run.bound":
+	case evidence.RunBoundEvent:
 		var bound binding
 		if err := json.Unmarshal(event.Data, &bound); err != nil {
 			return err

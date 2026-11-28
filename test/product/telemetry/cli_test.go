@@ -165,11 +165,32 @@ func TestLogsShowUsageCacheCostAndLossWithoutInventingValues(t *testing.T) {
 	if hit := *codexUsage.CacheHitShare(); hit != 0.375 {
 		t.Errorf("codex cache hit share %f, want 30/80", hit)
 	}
+	generation := func(decision string) map[string]any {
+		return map[string]any{"decision": decision, "method": "POST", "path": "/v1/messages", "generation": true}
+	}
+	for _, event := range []struct {
+		name string
+		data any
+	}{
+		{evidence.RunBoundEvent, map[string]any{"request_budget": 3}},
+		{"model.claude", generation("forwarded")},
+		{"model.claude", generation("completed")},
+		{"model.codex", generation("forwarded")},
+		{"model.claude", map[string]any{"decision": "forwarded", "method": "POST", "path": "/v1/messages/count_tokens"}},
+		{"model.claude", generation("forwarded")},
+		{evidence.RequestBudgetWarningEvent, evidence.RequestBudgetWarning{Limit: 3, Used: 3}},
+		{"model.claude", generation("refused")},
+		{evidence.RequestBudgetExhaustedEvent, evidence.RequestBudget{Limit: 3}},
+	} {
+		if err := root.AppendAudit(run, event.name, event.data); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out, err := runAI(t, "logs")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Run " + run, "2 stored, 1 rejected, 0 failed", "claude-session", "codex-session", "22.2%", "37.5%", "0.2500", "Wire capture: not recorded"} {
+	for _, want := range []string{"Run " + run, "2 stored, 1 rejected, 0 failed", "claude-session", "codex-session", "22.2%", "37.5%", "0.2500", "Wire capture: not recorded", "Model requests: 3 forwarded by the broker (claude 2, codex 1), budget 3, exhausted; 2 reported by agent telemetry", "Prompt tokens: 60 cached, 155 uncached, 27.9% cached"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("ai logs does not show %q:\n%s", want, out)
 		}
