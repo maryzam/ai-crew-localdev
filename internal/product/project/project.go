@@ -142,6 +142,9 @@ func Init(dir string, options InitOptions) (Checkout, error) {
 		}
 	}
 	data, _ := json.MarshalIndent(checkout.Profile, "", "  ")
+	if len(data) >= profileLimit {
+		return Checkout{}, fmt.Errorf("the profile would take %d bytes, more than the %d that 'ai up' reads; the previous profile is unchanged", len(data), profileLimit)
+	}
 	return checkout, securefile.WriteOwnerOnly(path, append(data, '\n'))
 }
 
