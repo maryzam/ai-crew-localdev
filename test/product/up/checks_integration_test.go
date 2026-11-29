@@ -5,6 +5,7 @@ package up_test
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,6 +89,17 @@ func TestApprovedCheckImagesArePinnedAndEditsNeedApproval(t *testing.T) {
 	if err != nil || !strings.Contains(out, "approved check verify with image "+approved) {
 		t.Fatalf("ai init --checks did not pin the image ID %s: %v\n%s", approved, err, out)
 	}
+	var many []string
+	for serial := range 350 {
+		many = append(many, fmt.Sprintf(`"check-%d":{"image":"%s","command":["scripts/check"]}`, serial, reference))
+	}
+	if err := os.WriteFile(list, []byte(`{"checks":{`+strings.Join(many, ",")+`}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := o.run("init", "--checks"); err == nil || !strings.Contains(err.Error(), "keep them under") {
+		t.Fatalf("an approval too large for the profile and run spec was accepted: %v\n%s", err, out)
+	}
+	writeList("scripts/check")
 	if out, err := exec.Command("podman", "tag", retagged, reference).CombinedOutput(); err != nil {
 		t.Fatalf("retag: %v\n%s", err, out)
 	}

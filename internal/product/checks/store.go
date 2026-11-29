@@ -32,6 +32,8 @@ const (
 	outDir       = "out"
 	srcDir       = "src"
 	workDir      = ".work"
+	unfinished   = ".unfinished"
+	requestFile  = "request.json"
 	recordLimit  = 1 << 20
 )
 
@@ -50,7 +52,7 @@ type Request struct {
 }
 
 func (r Request) Key() string {
-	digest := sha256.Sum256([]byte(r.Repository + "\n" + r.Definition.Digest() + "\n" + r.Head + "\n" + r.Base))
+	digest := sha256.Sum256([]byte(r.Repository + "\n" + r.Check + "\n" + r.Definition.Digest() + "\n" + r.Head + "\n" + r.Base))
 	return hex.EncodeToString(digest[:])
 }
 

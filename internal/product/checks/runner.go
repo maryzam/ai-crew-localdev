@@ -3,6 +3,7 @@ package checks
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +30,7 @@ const (
 	OutputFiles     = 64
 	labelNamespace  = "ai-crew.check"
 	labelRun        = "ai-crew.check-run"
+	labelInstance   = "ai-crew.check-instance"
 	podmanBudget    = time.Minute
 	reapBudget      = 10 * time.Second
 	podmanFailure   = 125
@@ -50,6 +53,7 @@ type Options struct {
 
 type Runner struct {
 	options  Options
+	instance string
 	ctx      context.Context
 	stop     context.CancelFunc
 	working  sync.WaitGroup
@@ -60,14 +64,17 @@ type Runner struct {
 }
 
 type lane struct {
-	queue   []*job
-	running *job
+	preparing []*job
+	queue     []*job
+	running   *job
+	stuck     string
 }
 
 type job struct {
 	request Request
 	key     string
 	work    string
+	stuck   string
 }
 
 type event struct {
@@ -87,13 +94,36 @@ func NewRunner(options Options) (*Runner, error) {
 	if options.Queue <= 0 {
 		options.Queue = DefaultQueue
 	}
-	for _, dir := range []string{options.Store.Dir, filepath.Join(options.Store.Dir, workDir)} {
+	for _, dir := range []string{options.Store.Dir, filepath.Join(options.Store.Dir, workDir), filepath.Join(options.Store.Dir, unfinished)} {
 		if err := securefile.EnsureOwnerOnlyDir(dir); err != nil {
 			return nil, err
 		}
 	}
+	instance := make([]byte, 8)
+	if _, err := rand.Read(instance); err != nil {
+		return nil, err
+	}
 	ctx, stop := context.WithCancel(context.Background())
-	return &Runner{options: options, ctx: ctx, stop: stop, lanes: map[string]*lane{}}, nil
+	r := &Runner{options: options, instance: hex.EncodeToString(instance), ctx: ctx, stop: stop, lanes: map[string]*lane{}}
+	return r, r.keepUnfinished()
+}
+
+func (r *Runner) keepUnfinished() error {
+	leftovers, err := filepath.Glob(filepath.Join(r.options.Store.Dir, workDir, "*"))
+	for _, leftover := range leftovers {
+		var request Request
+		if data, readErr := securefile.ReadOwnerOnly(filepath.Join(leftover, requestFile), recordLimit); readErr == nil {
+			_ = json.Unmarshal(data, &request)
+		}
+		_ = removeTree(filepath.Join(leftover, srcDir))
+		if err = os.Rename(leftover, filepath.Join(r.options.Store.Dir, unfinished, filepath.Base(leftover))); err != nil {
+			return fmt.Errorf("keep the unfinished check %s: %w", leftover, err)
+		}
+		if request.Run != "" {
+			_ = r.options.Record(request.Run, "check.abandoned", event{Check: request.Check, Head: request.Head, Base: request.Base, Reason: "the broker stopped before the check finished; its work is kept under " + unfinished})
+		}
+	}
+	return err
 }
 
 func (r *Runner) Status(request Request) (Status, error) {
@@ -108,41 +138,53 @@ func (r *Runner) Request(request Request, materialize func(dest string) error) (
 		return Status{}, err
 	}
 	key := request.Key()
-	if status, err := r.status(request.Repository, key); err != nil || status.State != StateAbsent {
-		return status, err
-	}
-	if err := r.room(request.Repository); err != nil {
-		return Status{}, err
-	}
-	r.cleaned.Do(func() { r.leftover = r.removeLeftovers() })
-	if r.leftover != nil {
-		return Status{}, r.leftover
-	}
-	work, err := os.MkdirTemp(filepath.Join(r.options.Store.Dir, workDir), key[:12]+"-")
-	if err != nil {
-		return Status{}, err
-	}
-	if err := materialize(filepath.Join(work, srcDir)); err != nil {
-		return Status{}, errors.Join(err, removeTree(work))
-	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	status, err := r.statusLocked(request.Repository, key)
 	if err == nil && status.State == StateAbsent {
 		err = r.roomLocked(request.Repository)
 	}
-	if err == nil && status.State == StateAbsent {
+	if err != nil || status.State != StateAbsent {
+		r.mu.Unlock()
+		return status, err
+	}
+	reserved := &job{request: request, key: key}
+	queue := r.lane(request.Repository)
+	queue.preparing = append(queue.preparing, reserved)
+	r.mu.Unlock()
+	err = r.prepare(reserved, materialize)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	queue.preparing = slices.DeleteFunc(queue.preparing, func(waiting *job) bool { return waiting == reserved })
+	if err == nil && r.ctx.Err() != nil {
+		err = Refusal{Reason: "the broker is stopping"}
+	}
+	if err == nil {
 		err = r.options.Charge(request.Run, "check.queued", event{Key: key, Check: request.Check, Head: request.Head, Base: request.Base})
 	}
-	if err != nil || status.State != StateAbsent {
-		return status, errors.Join(err, removeTree(work))
+	if err != nil {
+		return Status{}, errors.Join(err, removeTree(reserved.work))
 	}
-	queue := r.lane(request.Repository)
-	queue.queue = append(queue.queue, &job{request: request, key: key, work: work})
-	if queue.running == nil {
+	queue.queue = append(queue.queue, reserved)
+	if queue.running == nil && queue.stuck == "" {
 		r.next(request.Repository)
 	}
 	return r.statusLocked(request.Repository, key)
+}
+
+func (r *Runner) prepare(reserved *job, materialize func(dest string) error) error {
+	work, err := os.MkdirTemp(filepath.Join(r.options.Store.Dir, workDir), reserved.key[:12]+"-")
+	if err != nil {
+		return err
+	}
+	reserved.work = work
+	recorded, err := json.Marshal(reserved.request)
+	if err == nil {
+		err = securefile.WriteOwnerOnly(filepath.Join(work, requestFile), recorded)
+	}
+	if err != nil {
+		return err
+	}
+	return materialize(filepath.Join(work, srcDir))
 }
 
 func (r *Runner) Excerpt(request Request, name string, limit int64) (string, bool, error) {
@@ -197,7 +239,7 @@ func (r *Runner) statusLocked(repository, key string) (Status, error) {
 		if queue.running != nil && queue.running.key == key {
 			return Status{State: StateRunning}, nil
 		}
-		for position, waiting := range queue.queue {
+		for position, waiting := range append(slices.Clone(queue.queue), queue.preparing...) {
 			if waiting.key == key {
 				return Status{State: StateQueued, Position: position + 1}, nil
 			}
@@ -210,18 +252,17 @@ func (r *Runner) statusLocked(repository, key string) (Status, error) {
 	return Status{State: result.State, Result: &result}, nil
 }
 
-func (r *Runner) room(repository string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.roomLocked(repository)
-}
-
 func (r *Runner) roomLocked(repository string) error {
 	if r.ctx.Err() != nil {
 		return Refusal{Reason: "the broker is stopping"}
 	}
-	if queue := r.lanes[repository]; queue != nil && len(queue.queue) >= r.options.Queue {
-		return Refusal{Reason: fmt.Sprintf("%d checks already wait for %s; ask again after one finishes", len(queue.queue), repository)}
+	queue := r.lanes[repository]
+	switch {
+	case queue == nil:
+	case queue.stuck != "":
+		return Refusal{Reason: "checks of " + repository + " are stopped: " + queue.stuck + "; the owner must remove the ai-crew-check container with podman and restart the broker"}
+	case len(queue.queue)+len(queue.preparing) >= r.options.Queue:
+		return Refusal{Reason: fmt.Sprintf("%d checks already wait for %s; ask again after one finishes", len(queue.queue)+len(queue.preparing), repository)}
 	}
 	return nil
 }
@@ -253,8 +294,11 @@ func (r *Runner) execute(current *job) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.lanes[current.request.Repository].running = nil
-	r.next(current.request.Repository)
+	queue := r.lanes[current.request.Repository]
+	queue.running = nil
+	if queue.stuck = current.stuck; queue.stuck == "" {
+		r.next(current.request.Repository)
+	}
 }
 
 func (r *Runner) run(current *job) (Result, bool) {
@@ -269,7 +313,13 @@ func (r *Runner) run(current *job) (Result, bool) {
 		volume := r.cacheVolume(request.Repository, path)
 		result.Caches = append(result.Caches, CacheUse{Path: path, Volume: volume, LastWriter: writers[volume]})
 	}
-	r.record(current, "check.started", "", 0, "")
+	r.cleaned.Do(func() { r.leftover = r.removeLeftovers() })
+	if r.leftover != nil {
+		return r.conclude(current, result, StateError, 0, "the host could not remove check containers left by an earlier broker: "+r.leftover.Error())
+	}
+	if err := r.options.Record(request.Run, "check.started", event{Key: current.key, Check: request.Check, Head: request.Head, Base: request.Base}); err != nil {
+		return r.conclude(current, result, StateError, 0, "the host could not record the check's start, so it did not run: "+err.Error())
+	}
 	captured, err := openLog(filepath.Join(current.work, LogFile))
 	if err != nil {
 		return r.conclude(current, result, StateError, 0, err.Error())
@@ -326,8 +376,8 @@ func (r *Runner) container(current *job, caches []CacheUse, captured *capturedLo
 	}
 	memory, name := strconv.Itoa(definition.MemoryMiB)+"m", containerPrefix+current.key[:24]
 	args := []string{"run", "--rm", "--pull=never", "--log-driver=none", "--name", name,
-		"--label", labelNamespace + "=" + r.options.Namespace, "--label", labelRun + "=" + current.request.Run,
-		"--network", network, "--user", "0:0", "--cap-drop", "all", "--security-opt", "no-new-privileges",
+		"--label", labelNamespace + "=" + r.options.Namespace, "--label", labelRun + "=" + current.request.Run, "--label", labelInstance + "=" + r.instance,
+		"--network", network, "--http-proxy=false", "--user", "0:0", "--cap-drop", "all", "--security-opt", "no-new-privileges",
 		"--memory", memory, "--memory-swap", memory, "--pids-limit", strconv.Itoa(definition.Pids), "--cpus", strconv.Itoa(definition.CPUs),
 		"--env", "AI_CREW_CHECK=" + current.request.Check, "--env", "AI_CREW_CHECK_HEAD=" + current.request.Head,
 		"--env", "AI_CREW_CHECK_BASE=" + current.request.Base, "--env", "AI_CREW_CHECK_OUT=/out",
@@ -336,7 +386,13 @@ func (r *Runner) container(current *job, caches []CacheUse, captured *capturedLo
 		args = append(args, "--volume", use.Volume+":"+use.Path)
 	}
 	args = append(args, "--workdir", "/src", "--entrypoint", string(entrypoint), strings.TrimPrefix(definition.Image, "sha256:"))
-	command := exec.Command("podman", args...)
+	launched, kill := context.WithCancel(context.Background())
+	defer kill()
+	command := exec.CommandContext(launched, "podman", args...)
+	command.Env = slices.DeleteFunc(os.Environ(), func(variable string) bool {
+		name, _, _ := strings.Cut(variable, "=")
+		return strings.HasSuffix(strings.ToLower(name), "_proxy")
+	})
 	command.Stdout, command.Stderr = captured, captured
 	command.WaitDelay = reapBudget
 	if err := command.Start(); err != nil {
@@ -357,10 +413,15 @@ func (r *Runner) container(current *job, caches []CacheUse, captured *capturedLo
 	}
 	if cause != nil {
 		removed := podman("rm", "--force", "--time", "0", "--ignore", name)
+		kill()
 		<-done
+		if removed != nil {
+			current.stuck = "container " + name + " could not be removed after " + cause.Error()
+		}
 		return 0, errors.Join(cause, removed)
 	}
 	if removed := podman("rm", "--force", "--time", "0", "--ignore", name); removed != nil {
+		current.stuck = "container " + name + " could not be removed after it exited"
 		return 0, removed
 	}
 	var exit *exec.ExitError
@@ -380,7 +441,8 @@ func (r *Runner) record(current *job, name, state string, exitCode int, reason s
 
 func (r *Runner) abandon(current *job, reason string) {
 	r.record(current, "check.abandoned", "", 0, reason)
-	_ = removeTree(current.work)
+	_ = removeTree(filepath.Join(current.work, srcDir))
+	_ = os.Rename(current.work, filepath.Join(r.options.Store.Dir, unfinished, filepath.Base(current.work)))
 }
 
 func (r *Runner) cacheVolume(repository, path string) string {
@@ -392,26 +454,21 @@ func (r *Runner) removeLeftovers() error {
 	var listed bytes.Buffer
 	bounded, cancel := context.WithTimeout(context.Background(), podmanBudget)
 	defer cancel()
-	command := exec.CommandContext(bounded, "podman", "ps", "--all", "--filter", "label="+labelNamespace+"="+r.options.Namespace, "--format", "{{.ID}} {{index .Labels \""+labelRun+"\"}}")
+	command := exec.CommandContext(bounded, "podman", "ps", "--all", "--filter", "label="+labelNamespace+"="+r.options.Namespace, "--format", "{{.ID}} {{index .Labels \""+labelInstance+"\"}} {{index .Labels \""+labelRun+"\"}}")
 	command.Stdout = &listed
 	if err := command.Run(); err != nil {
 		return fmt.Errorf("list leftover check containers: %w", err)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(listed.String()), "\n") {
-		id, run, found := strings.Cut(line, " ")
-		if !found {
+		fields := strings.SplitN(line, " ", 3)
+		if len(fields) != 3 || fields[1] == r.instance {
 			continue
 		}
+		id, run := fields[0], fields[2]
 		if err := podman("rm", "--force", "--time", "0", "--ignore", id); err != nil {
 			return err
 		}
 		_ = r.options.Record(run, "check.abandoned", event{Reason: "the broker restarted while the check ran"})
-	}
-	leftovers, _ := filepath.Glob(filepath.Join(r.options.Store.Dir, workDir, "*"))
-	for _, leftover := range leftovers {
-		if err := removeTree(leftover); err != nil {
-			return err
-		}
 	}
 	return nil
 }
