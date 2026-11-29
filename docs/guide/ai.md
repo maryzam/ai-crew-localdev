@@ -107,4 +107,4 @@ Traces also appear in a local Phoenix at <http://127.0.0.1:6006>, which the brok
 
 ## What is not protected
 
-Network egress from the container is open, so project content can leave it. A compromised agent can spend subscription quota while its run is live and can use its read-only GitHub token and AWS session until they expire. CI triggered by `ai/**` pushes runs agent-written code with whatever your workflows grant, so keep deployment secrets and self-hosted runners away from workflows that such branches trigger.
+Network egress from the container is open, so project content can leave it. The container connects directly: your host's proxy variables, which can carry proxy credentials, are not passed into it. A compromised agent can spend subscription quota while its run is live and can use its read-only GitHub token and AWS session until they expire. CI triggered by `ai/**` pushes runs agent-written code with whatever your workflows grant, so keep deployment secrets and self-hosted runners away from workflows that such branches trigger.

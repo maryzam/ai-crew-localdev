@@ -283,7 +283,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	args := []string{"run", "--detach", "--init", "--name", name, "--pull=never",
 		"--label", labelSpec + "=" + string(encoded), "--label", labelRun + "=" + spec.Run,
 		"--userns", "keep-id:uid=" + strconv.Itoa(telemetry.ContainerAgentUID) + ",gid=" + strconv.Itoa(telemetry.ContainerAgentUID),
-		"--user", "0:0", "--security-opt", "no-new-privileges",
+		"--user", "0:0", "--security-opt", "no-new-privileges", "--http-proxy=false",
 		"--volume", checkout.Root + ":" + workspace + ":Z",
 		"--volume", registration.SocketDir + ":/run/ai-crew:ro,Z",
 		"--env", "AI_CREW_RUN=" + spec.Run, "--workdir", workspace}

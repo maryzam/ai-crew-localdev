@@ -391,6 +391,8 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if _, err := o.run("up", "--task", "check", "--", "codex", "exec", "hi"); err == nil || !strings.Contains(err.Error(), "not a supported agent") {
 		t.Fatalf("an agent without a host login was launched: %v", err)
 	}
+	hostProxy := "http://operator:" + hostSecret + "-proxy@proxy.invalid:3128"
+	o.env = append(o.env, "HTTPS_PROXY="+hostProxy, "https_proxy="+hostProxy, "HTTP_PROXY="+hostProxy, "http_proxy="+hostProxy)
 	out, err := o.run("up", "--task", "check", "--", "claude", "-p", "Reply with the marker.", "--output-format", "text")
 	if err != nil {
 		t.Fatalf("ai up: %v\n%s", err, out)
