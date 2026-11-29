@@ -99,6 +99,7 @@ Traces also appear in a local Phoenix at <http://127.0.0.1:6006>, which the brok
 |---|---|
 | `no supported agent` or `is not a supported agent here` | Run `ai login <agent>`, then `make v0-acceptance`; the agent is launched only once its line is in `supported-agents`. |
 | `already runs for this checkout` | One task container runs per checkout. Attach with the same `--task` label, or use another clone or worktree. |
+| `carries the host proxy variables` | The task container was created before AI Crew kept host proxy settings out, or the `env` list in Podman's `containers.conf` adds them. Remove such entries, then `podman stop` the named container; the next `ai up` replaces it. |
 | `refusing to start` | Evidence storage is over its 50 GiB budget with active runs alone, or the evidence volume has less than 1 GiB free. Free space or end other runs. |
 | The agent reports that its host login is unavailable | The broker cannot read a published login. Run `ai login <agent>` again and start a new run. |
 | `GitHub access failed on the host` or `AWS access failed on the host` | The reason is in the run's `audit.jsonl`, which the container cannot read. Typical causes are a missing `github-app.json`, an App that is not installed on the repository, or a role whose trust policy lacks `sts:SetSourceIdentity`. |
