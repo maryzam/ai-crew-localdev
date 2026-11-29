@@ -16,6 +16,7 @@ import (
 const (
 	CheckReplyLimit  = 4096
 	checkReasonLimit = 512
+	checkFieldLimit  = 128
 	checksDir        = "checks"
 	ownerRun         = "owner"
 )
@@ -63,13 +64,18 @@ func (c *checkAccess) routes(mux *http.ServeMux) {
 }
 
 func (c *checkAccess) request(w http.ResponseWriter, r *http.Request) (checks.Request, bool) {
-	name := r.PathValue("name")
-	definition, approved := c.spec.Checks[name]
+	request := checks.Request{Repository: c.spec.Repository, Check: r.PathValue("name"), Head: r.URL.Query().Get("head"), Base: r.URL.Query().Get("base"), Run: c.spec.Run}
+	definition, approved := c.spec.Checks[request.Check]
 	if !approved || c.spec.Repository == "" {
-		http.Error(w, "ai broker: check "+name+" is not approved for this run; the owner approves checks with 'ai init --checks' and starts a new run", http.StatusNotFound)
-		return checks.Request{}, false
+		writeCheckFailure(w, http.StatusNotFound, request, "this check is not approved for this run; the owner approves checks with 'ai init --checks' and starts a new run")
+		return request, false
 	}
-	return checks.Request{Repository: c.spec.Repository, Check: name, Definition: definition, Head: r.URL.Query().Get("head"), Base: r.URL.Query().Get("base"), Run: c.spec.Run}, true
+	request.Definition = definition
+	return request, true
+}
+
+func (c *checkAccess) source(request checks.Request) gateway.Source {
+	return gateway.Source{Repository: request.Repository, Prefix: c.spec.Branch, Head: request.Head, Base: request.Base}
 }
 
 func (c *checkAccess) serveRequest(w http.ResponseWriter, r *http.Request) {
@@ -78,20 +84,26 @@ func (c *checkAccess) serveRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := context.WithoutCancel(r.Context())
-	status, err := c.daemon.checks.Request(request, func(dest string) error {
-		token, _, err := c.github.obtain(ctx, "github.token_held")
-		if err != nil {
-			return err
-		}
-		return c.daemon.gateway.Materialize(ctx, gateway.Source{Repository: request.Repository, Prefix: c.spec.Branch, Head: request.Head, Base: request.Base, ReadToken: token.Value, Dest: dest})
-	})
-	c.answer(w, request, status, err)
+	token, _, err := c.github.obtain(ctx, "github.token_held")
+	source := c.source(request)
+	source.ReadToken = token.Value
+	var status checks.Status
+	if err == nil {
+		err = c.daemon.gateway.Eligible(ctx, source, true)
+	}
+	if err == nil {
+		status, err = c.daemon.checks.Request(request, func(dest string) error {
+			source.Dest = dest
+			return c.daemon.gateway.Materialize(ctx, source)
+		})
+	}
+	c.answer(w, request, status, err, true)
 }
 
 func (c *checkAccess) serveStatus(w http.ResponseWriter, r *http.Request) {
 	if request, ok := c.request(w, r); ok {
-		status, err := c.daemon.checks.Status(request)
-		c.answer(w, request, status, err)
+		status, err := c.readable(r.Context(), request)
+		c.answer(w, request, status, err, false)
 	}
 }
 
@@ -100,43 +112,67 @@ func (c *checkAccess) serveExcerpt(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	status, err := c.daemon.checks.Status(request)
+	status, err := c.readable(r.Context(), request)
 	if err == nil && status.Result == nil {
-		err = checks.Refusal{Reason: "check " + request.Check + " has no result for this head and base yet"}
+		err = checks.Refusal{Reason: "this check has no result for this head and base yet"}
 	}
 	if err != nil {
-		c.answer(w, request, status, err)
+		c.answer(w, request, status, err, false)
 		return
 	}
 	reply := replyFor(request, status)
 	reply.File = r.URL.Query().Get("file")
 	if reply.Excerpt, reply.Truncated, err = c.daemon.checks.Excerpt(request, reply.File, CheckReplyLimit); err != nil {
-		http.Error(w, "ai broker: "+reply.File+" is not an output of this check", http.StatusNotFound)
+		writeCheckFailure(w, http.StatusNotFound, request, "the file is not an output of this check")
 		return
 	}
-	writeCheckReply(w, reply)
+	writeCheckReply(w, http.StatusOK, reply)
 }
 
-func (c *checkAccess) answer(w http.ResponseWriter, request checks.Request, status checks.Status, err error) {
+func (c *checkAccess) readable(ctx context.Context, request checks.Request) (checks.Status, error) {
+	status, err := c.daemon.checks.Status(request)
+	if err != nil || status.State == checks.StateAbsent {
+		return status, err
+	}
+	if err := c.daemon.gateway.Eligible(ctx, c.source(request), false); err != nil {
+		return checks.Status{}, err
+	}
+	return status, nil
+}
+
+func (c *checkAccess) answer(w http.ResponseWriter, request checks.Request, status checks.Status, err error, audited bool) {
 	var stale gateway.Refusal
 	var refused checks.Refusal
+	evidence := map[string]string{"check": bounded(request.Check, checkFieldLimit), "head": bounded(request.Head, checkFieldLimit), "base": bounded(request.Base, checkFieldLimit)}
 	switch {
 	case errors.As(err, &stale) || errors.As(err, &refused):
-		reason := stale.Reason + refused.Reason
-		if recorded := c.daemon.audit.charged(c.spec.Run, "check.refused", map[string]string{"check": request.Check, "head": request.Head, "base": request.Base, "reason": reason}); recorded != nil {
-			http.Error(w, "ai broker: "+auditFailure, http.StatusServiceUnavailable)
+		evidence["reason"] = stale.Reason + refused.Reason
+		if recorded := c.record(audited, "check.refused", evidence); recorded != nil {
+			writeCheckFailure(w, http.StatusServiceUnavailable, request, auditFailure)
 			return
 		}
-		http.Error(w, "ai broker: check refused: "+reason, http.StatusConflict)
+		writeCheckFailure(w, http.StatusConflict, request, "check refused: "+evidence["reason"])
 	case err != nil:
+		evidence["reason"] = err.Error()
 		status := http.StatusBadGateway
-		if recorded := c.daemon.audit.charged(c.spec.Run, "check.failed", map[string]string{"check": request.Check, "head": request.Head, "base": request.Base, "reason": err.Error()}); recorded != nil {
+		if recorded := c.record(audited, "check.failed", evidence); recorded != nil {
 			status = http.StatusServiceUnavailable
 		}
-		http.Error(w, "ai broker: the check request failed on the host; the run's audit records why", status)
+		writeCheckFailure(w, status, request, "the check request failed on the host; the run's audit records why")
 	default:
-		writeCheckReply(w, replyFor(request, status))
+		writeCheckReply(w, http.StatusOK, replyFor(request, status))
 	}
+}
+
+func (c *checkAccess) record(audited bool, event string, evidence map[string]string) error {
+	if !audited {
+		return nil
+	}
+	return c.daemon.audit.charged(c.spec.Run, event, evidence)
+}
+
+func writeCheckFailure(w http.ResponseWriter, status int, request checks.Request, reason string) {
+	writeCheckReply(w, status, checkReply{Check: request.Check, Head: request.Head, Base: request.Base, State: "refused", Reason: reason})
 }
 
 func replyFor(request checks.Request, status checks.Status) checkReply {
@@ -148,13 +184,15 @@ func replyFor(request checks.Request, status checks.Status) checkReply {
 	return reply
 }
 
-func writeCheckReply(w http.ResponseWriter, reply checkReply) {
+func writeCheckReply(w http.ResponseWriter, status int, reply checkReply) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	_, _ = w.Write(encodeCheckReply(reply))
 }
 
 func encodeCheckReply(reply checkReply) []byte {
 	reply.Reason = bounded(reply.Reason, checkReasonLimit)
+	reply.Check, reply.Head, reply.Base, reply.File = bounded(reply.Check, checkFieldLimit), bounded(reply.Head, checkFieldLimit), bounded(reply.Base, checkFieldLimit), bounded(reply.File, checkFieldLimit)
 	raw, _ := json.Marshal(reply)
 	if len(raw) < CheckReplyLimit {
 		return append(raw, '\n')

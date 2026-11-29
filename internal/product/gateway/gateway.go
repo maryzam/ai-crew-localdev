@@ -190,6 +190,13 @@ func (g *Gateway) withMirror(ctx context.Context, repository, readToken string, 
 	if err := errors.Join(g.usable(), github.ValidateRepository(repository)); err != nil {
 		return err
 	}
+	mirror := filepath.Join(g.dir, "mirrors", repository+".git")
+	if !fresh {
+		if _, err := os.Stat(mirror); err != nil {
+			return refuse("the host has not fetched %s yet; request a check first", repository)
+		}
+		return use(mirror)
+	}
 	g.mu.Lock()
 	lock, ok := g.mirrors[repository]
 	if !ok {
@@ -199,10 +206,7 @@ func (g *Gateway) withMirror(ctx context.Context, repository, readToken string, 
 	g.mu.Unlock()
 	lock.Lock()
 	defer lock.Unlock()
-	mirror := filepath.Join(g.dir, "mirrors", repository+".git")
-	if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) && !fresh {
-		return refuse("the host has not fetched %s yet; request a check first", repository)
-	} else if errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(filepath.Dir(mirror), 0o700); err != nil {
 			return err
 		}
@@ -211,9 +215,6 @@ func (g *Gateway) withMirror(ctx context.Context, repository, readToken string, 
 		}
 	}
 	source := g.remote.JoinPath(repository + ".git").String()
-	if !fresh {
-		return use(mirror)
-	}
 	if _, err := g.trusted(g.remote.Scheme, readToken, networkBudget).run(ctx, mirror, "fetch", "--quiet", "--prune", "--no-tags", source, mirrorHeads); err != nil {
 		return fmt.Errorf("refresh the host mirror of %s: %w", repository, err)
 	}
