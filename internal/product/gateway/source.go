@@ -2,6 +2,9 @@ package gateway
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -22,19 +25,46 @@ type Source struct {
 	Dest       string
 }
 
-func (g *Gateway) Materialize(ctx context.Context, source Source) error {
-	if !commitShape.MatchString(source.Head) || (source.Base != "" && !commitShape.MatchString(source.Base)) {
-		return refuse("head and base must be full 40-character commit SHAs")
+func (g *Gateway) Eligible(ctx context.Context, source Source, refresh bool) error {
+	if err := source.shape(); err != nil {
+		return err
 	}
-	if source.Prefix == "" || !strings.HasSuffix(source.Prefix, "/") || !safeRef(strings.TrimSuffix(source.Prefix, "/")) {
-		return refuse("this run has no branch prefix to check commits against")
+	return g.withMirror(ctx, source.Repository, source.ReadToken, refresh, func(mirror string) error {
+		return g.requirePushed(ctx, mirror, source)
+	})
+}
+
+func (g *Gateway) Materialize(ctx context.Context, source Source) error {
+	if err := source.shape(); err != nil {
+		return err
 	}
 	return g.withFreshMirror(ctx, source.Repository, source.ReadToken, func(mirror string) error {
 		if err := g.requirePushed(ctx, mirror, source); err != nil {
 			return err
 		}
-		return g.copyTree(ctx, mirror, source)
+		partial, err := os.MkdirTemp(filepath.Dir(source.Dest), ".partial-")
+		if err != nil {
+			return err
+		}
+		err = g.copyTree(ctx, mirror, source, partial)
+		if err == nil {
+			err = os.Rename(partial, source.Dest)
+		}
+		if err != nil {
+			return errors.Join(err, os.RemoveAll(partial))
+		}
+		return nil
 	})
+}
+
+func (s Source) shape() error {
+	if !commitShape.MatchString(s.Head) || (s.Base != "" && !commitShape.MatchString(s.Base)) {
+		return refuse("head and base must be full 40-character commit SHAs")
+	}
+	if s.Prefix == "" || !strings.HasSuffix(s.Prefix, "/") || !safeRef(strings.TrimSuffix(s.Prefix, "/")) {
+		return refuse("this run has no branch prefix to check commits against")
+	}
+	return nil
 }
 
 func (g *Gateway) requirePushed(ctx context.Context, mirror string, source Source) error {
@@ -68,9 +98,9 @@ func (g *Gateway) requirePushed(ctx context.Context, mirror string, source Sourc
 	return nil
 }
 
-func (g *Gateway) copyTree(ctx context.Context, mirror string, source Source) error {
+func (g *Gateway) copyTree(ctx context.Context, mirror string, source Source, dest string) error {
 	local := g.trusted("", "", localBudget)
-	if _, err := local.run(ctx, g.dir, "init", "--quiet", "--template=", source.Dest); err != nil {
+	if _, err := local.run(ctx, g.dir, "init", "--quiet", "--template=", dest); err != nil {
 		return err
 	}
 	wanted := []string{source.Head + ":" + CheckRef}
@@ -78,10 +108,10 @@ func (g *Gateway) copyTree(ctx context.Context, mirror string, source Source) er
 		wanted = append(wanted, source.Base+":"+BaseRef)
 	}
 	copying := g.untrusted()
-	if _, err := copying.run(ctx, source.Dest, append([]string{"-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", mirror}, wanted...)...); err != nil {
+	if _, err := copying.run(ctx, dest, append([]string{"-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", mirror}, wanted...)...); err != nil {
 		return refuse("the host could not copy %s from its mirror within %d MiB of memory, %d seconds of processor time, or %s", source.Head, g.budget.memoryMiB, g.budget.cpuSeconds, importBudget)
 	}
-	if _, err := copying.run(ctx, source.Dest, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", CheckRef); err != nil {
+	if _, err := copying.run(ctx, dest, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", CheckRef); err != nil {
 		return refuse("the host could not check out %s within its budget", source.Head)
 	}
 	return nil
