@@ -8,17 +8,20 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/gateway"
+	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 )
 
 const (
-	CheckReplyLimit  = 4096
-	checkReasonLimit = 512
-	checkFieldLimit  = 128
-	checksDir        = "checks"
-	ownerRun         = "owner"
+	CheckReplyLimit      = 4096
+	checkAdmissionBudget = 18 * time.Minute
+	checkReasonLimit     = 512
+	checkFieldLimit      = 128
+	checksDir            = "checks"
+	ownerRun             = "owner"
 )
 
 type CheckRerun struct {
@@ -40,6 +43,7 @@ type checkReply struct {
 	Head       string   `json:"head"`
 	Base       string   `json:"base,omitempty"`
 	State      string   `json:"state"`
+	Execution  string   `json:"execution,omitempty"`
 	Position   int      `json:"position,omitempty"`
 	ExitCode   int      `json:"exit_code,omitempty"`
 	Reason     string   `json:"reason,omitempty"`
@@ -83,13 +87,18 @@ func (c *checkAccess) serveRequest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx := context.WithoutCancel(r.Context())
-	token, _, err := c.github.obtain(ctx, "github.token_held")
+	ctx, cancel := context.WithTimeout(r.Context(), checkAdmissionBudget)
+	defer cancel()
 	source := c.source(request)
-	source.ReadToken = token.Value
-	var status checks.Status
+	status, err := c.daemon.checks.Admission(request)
+	inFlight := status.State == checks.StateQueued || status.State == checks.StateRunning
+	if err == nil && !inFlight {
+		var token github.Token
+		token, _, err = c.github.obtain(ctx, "github.token_held")
+		source.ReadToken = token.Value
+	}
 	if err == nil {
-		err = c.daemon.gateway.Eligible(ctx, source, true)
+		err = c.daemon.gateway.Eligible(ctx, source, !inFlight)
 	}
 	if err == nil {
 		status, err = c.daemon.checks.Request(request, func(dest string) error {
@@ -176,7 +185,7 @@ func writeCheckFailure(w http.ResponseWriter, status int, request checks.Request
 }
 
 func replyFor(request checks.Request, status checks.Status) checkReply {
-	reply := checkReply{Check: request.Check, Head: request.Head, Base: request.Base, State: status.State, Position: status.Position}
+	reply := checkReply{Check: request.Check, Head: request.Head, Base: request.Base, State: status.State, Execution: status.Execution, Position: status.Position}
 	if result := status.Result; result != nil {
 		reply.ExitCode, reply.Reason, reply.Outputs = result.ExitCode, result.Reason, result.Outputs
 		reply.DurationMS = result.Finished.Sub(result.Started).Milliseconds()

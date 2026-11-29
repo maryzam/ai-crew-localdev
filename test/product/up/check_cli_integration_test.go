@@ -22,6 +22,7 @@ echo "3 tests passed" > "$AI_CREW_CHECK_OUT/summary"
 
 type checkReply struct {
 	State     string   `json:"state"`
+	Execution string   `json:"execution"`
 	Outputs   []string `json:"outputs"`
 	Excerpt   string   `json:"excerpt"`
 	Truncated bool     `json:"truncated"`
@@ -111,8 +112,9 @@ func TestTaskContainerRunsChecksThroughTheHostAndSeesOnlyBoundedReplies(t *testi
 			t.Fatalf("ai check %s was not refused: %v\n%s", stale, err, out)
 		}
 	}
-	if reply, raw := o.check("run " + target); reply.State != "queued" && reply.State != "running" && reply.State != "passed" {
-		t.Fatalf("the check request did not start the check: %s", raw)
+	requested, raw := o.check("run " + target)
+	if requested.State != "queued" && requested.State != "running" && requested.State != "passed" || len(requested.Execution) != 16 {
+		t.Fatalf("the check request did not start the check with an execution ID: %s", raw)
 	}
 	deadline := time.Now().Add(2 * time.Minute)
 	for reply, raw := o.check("status " + target); reply.State != "passed"; reply, raw = o.check("status " + target) {
@@ -121,8 +123,11 @@ func TestTaskContainerRunsChecksThroughTheHostAndSeesOnlyBoundedReplies(t *testi
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	if reply, raw := o.check("run " + target); reply.State != "passed" || len(reply.Outputs) != 1 {
-		t.Fatalf("a repeated request did not return the stored result: %s", raw)
+	if reply, raw := o.check("run " + target); reply.State != "passed" || len(reply.Outputs) != 1 || reply.Execution != requested.Execution {
+		t.Fatalf("a repeated request did not return the stored result of the requested execution: %s", raw)
+	}
+	if audit, err := os.ReadFile(filepath.Join(o.evidence, "runs", run, "audit.jsonl")); err != nil || strings.Count(string(audit), `"execution":"`+requested.Execution+`"`) != 3 {
+		t.Fatalf("the audit does not name the execution in its queued, started and finished events: %v", err)
 	}
 	if o.auditCount(run, "check.started") != 1 || o.auditCount(run, "check.refused") != 3 {
 		t.Fatalf("the audit does not hold exactly one started check and three refusals: started %d, refused %d", o.auditCount(run, "check.started"), o.auditCount(run, "check.refused"))
@@ -155,7 +160,9 @@ func TestTaskContainerRunsChecksThroughTheHostAndSeesOnlyBoundedReplies(t *testi
 	if reply, raw := o.check("status " + target); reply.State != "absent" {
 		t.Fatalf("a set-aside result still answers status: %s", raw)
 	}
-	o.check("run " + target)
+	if reply, raw := o.check("run " + target); reply.Execution == "" || reply.Execution == requested.Execution {
+		t.Fatalf("a request after the owner's rerun did not start a new execution: %s", raw)
+	}
 	if o.auditCount(run, "check.queued") != 2 {
 		t.Fatal("a request after the owner's rerun did not queue the check again")
 	}

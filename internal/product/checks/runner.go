@@ -31,6 +31,7 @@ const (
 	labelNamespace  = "ai-crew.check"
 	labelRun        = "ai-crew.check-run"
 	labelInstance   = "ai-crew.check-instance"
+	labelExecution  = "ai-crew.check-execution"
 	podmanBudget    = time.Minute
 	reapBudget      = 10 * time.Second
 	podmanFailure   = 125
@@ -72,20 +73,22 @@ type lane struct {
 }
 
 type job struct {
-	request Request
-	key     string
-	work    string
-	stuck   string
+	request   Request
+	execution string
+	key       string
+	work      string
+	stuck     string
 }
 
 type event struct {
-	Key      string `json:"key"`
-	Check    string `json:"check"`
-	Head     string `json:"head"`
-	Base     string `json:"base,omitempty"`
-	State    string `json:"state,omitempty"`
-	ExitCode int    `json:"exit_code,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	Execution string `json:"execution,omitempty"`
+	Key       string `json:"key"`
+	Check     string `json:"check"`
+	Head      string `json:"head"`
+	Base      string `json:"base,omitempty"`
+	State     string `json:"state,omitempty"`
+	ExitCode  int    `json:"exit_code,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 func NewRunner(options Options) (*Runner, error) {
@@ -133,7 +136,7 @@ func (r *Runner) keepUnfinished() error {
 			return fmt.Errorf("keep the unfinished check %s: %w", leftover, err)
 		}
 		if request.Run != "" {
-			_ = r.options.Record(request.Run, "check.abandoned", event{Check: request.Check, Head: request.Head, Base: request.Base, Reason: "the broker stopped before the check finished; its work is kept under " + unfinished})
+			_ = r.options.Record(request.Run, "check.abandoned", event{Execution: filepath.Base(leftover), Key: request.Key(), Check: request.Check, Head: request.Head, Base: request.Base, Reason: "the broker stopped before the check finished; its work is kept under " + unfinished})
 		}
 	}
 	return err
@@ -152,15 +155,17 @@ func (r *Runner) Request(request Request, materialize func(dest string) error) (
 	}
 	key := request.Key()
 	r.mu.Lock()
-	status, err := r.statusLocked(request.Repository, key)
-	if err == nil && status.State == StateAbsent {
-		err = r.roomLocked(request.Repository)
-	}
+	status, err := r.admissionLocked(request.Repository, key)
 	if err != nil || status.State != StateAbsent {
 		r.mu.Unlock()
 		return status, err
 	}
-	reserved := &job{request: request, key: key}
+	execution := make([]byte, 8)
+	if _, err := rand.Read(execution); err != nil {
+		r.mu.Unlock()
+		return Status{}, err
+	}
+	reserved := &job{request: request, execution: hex.EncodeToString(execution), key: key}
 	queue := r.lane(request.Repository)
 	queue.preparing = append(queue.preparing, reserved)
 	r.mu.Unlock()
@@ -172,7 +177,7 @@ func (r *Runner) Request(request Request, materialize func(dest string) error) (
 		err = Refusal{Reason: "the broker is stopping"}
 	}
 	if err == nil {
-		err = r.options.Charge(request.Run, "check.queued", event{Key: key, Check: request.Check, Head: request.Head, Base: request.Base})
+		err = r.options.Charge(request.Run, "check.queued", event{Execution: reserved.execution, Key: key, Check: request.Check, Head: request.Head, Base: request.Base})
 	}
 	if err != nil {
 		return Status{}, errors.Join(err, removeTree(reserved.work))
@@ -185,8 +190,8 @@ func (r *Runner) Request(request Request, materialize func(dest string) error) (
 }
 
 func (r *Runner) prepare(reserved *job, materialize func(dest string) error) error {
-	work, err := os.MkdirTemp(filepath.Join(r.options.Store.Dir, workDir), reserved.key[:12]+"-")
-	if err != nil {
+	work := filepath.Join(r.options.Store.Dir, workDir, reserved.execution)
+	if err := os.Mkdir(work, 0o700); err != nil {
 		return err
 	}
 	reserved.work = work
@@ -251,11 +256,11 @@ func (r *Runner) status(repository, key string) (Status, error) {
 func (r *Runner) statusLocked(repository, key string) (Status, error) {
 	if queue := r.lanes[repository]; queue != nil {
 		if queue.running != nil && queue.running.key == key {
-			return Status{State: StateRunning}, nil
+			return Status{State: StateRunning, Execution: queue.running.execution}, nil
 		}
 		for position, waiting := range append(slices.Clone(queue.queue), queue.preparing...) {
 			if waiting.key == key {
-				return Status{State: StateQueued, Position: position + 1}, nil
+				return Status{State: StateQueued, Position: position + 1, Execution: waiting.execution}, nil
 			}
 		}
 	}
@@ -263,7 +268,24 @@ func (r *Runner) statusLocked(repository, key string) (Status, error) {
 	if err != nil || !found {
 		return Status{State: StateAbsent}, err
 	}
-	return Status{State: result.State, Result: &result}, nil
+	return Status{State: result.State, Execution: result.Execution, Result: &result}, nil
+}
+
+func (r *Runner) Admission(request Request) (Status, error) {
+	if err := request.validate(); err != nil {
+		return Status{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.admissionLocked(request.Repository, request.Key())
+}
+
+func (r *Runner) admissionLocked(repository, key string) (Status, error) {
+	status, err := r.statusLocked(repository, key)
+	if err == nil && status.State == StateAbsent {
+		err = r.roomLocked(repository)
+	}
+	return status, err
 }
 
 func (r *Runner) roomLocked(repository string) error {
@@ -317,7 +339,7 @@ func (r *Runner) execute(current *job) {
 
 func (r *Runner) run(current *job) (Result, bool) {
 	request := current.request
-	result := Result{Key: current.key, Repository: request.Repository, Check: request.Check, DefinitionSHA256: request.Definition.Digest(), Definition: request.Definition,
+	result := Result{Execution: current.execution, Key: current.key, Repository: request.Repository, Check: request.Check, DefinitionSHA256: request.Definition.Digest(), Definition: request.Definition,
 		Head: request.Head, Base: request.Base, Run: request.Run, Started: time.Now().UTC()}
 	writers, err := r.options.Store.lastWriters(request.Repository)
 	if err != nil {
@@ -331,7 +353,7 @@ func (r *Runner) run(current *job) (Result, bool) {
 	if r.leftover != nil {
 		return r.conclude(current, result, StateError, 0, "the host could not remove check containers left by an earlier broker: "+r.leftover.Error())
 	}
-	if err := r.options.Record(request.Run, "check.started", event{Key: current.key, Check: request.Check, Head: request.Head, Base: request.Base}); err != nil {
+	if err := r.options.Record(request.Run, "check.started", event{Execution: current.execution, Key: current.key, Check: request.Check, Head: request.Head, Base: request.Base}); err != nil {
 		return r.conclude(current, result, StateError, 0, "the host could not record the check's start, so it did not run: "+err.Error())
 	}
 	captured, err := openLog(filepath.Join(current.work, LogFile))
@@ -390,7 +412,7 @@ func (r *Runner) container(current *job, caches []CacheUse, captured *capturedLo
 	}
 	memory, name := strconv.Itoa(definition.MemoryMiB)+"m", containerPrefix+current.key[:24]
 	args := []string{"run", "--rm", "--pull=never", "--log-driver=none", "--name", name,
-		"--label", labelNamespace + "=" + r.options.Namespace, "--label", labelRun + "=" + current.request.Run, "--label", labelInstance + "=" + r.instance,
+		"--label", labelNamespace + "=" + r.options.Namespace, "--label", labelRun + "=" + current.request.Run, "--label", labelInstance + "=" + r.instance, "--label", labelExecution + "=" + current.execution,
 		"--network", network, "--http-proxy=false", "--user", "0:0", "--cap-drop", "all", "--security-opt", "no-new-privileges",
 		"--memory", memory, "--memory-swap", memory, "--pids-limit", strconv.Itoa(definition.Pids), "--cpus", strconv.Itoa(definition.CPUs),
 		"--env", "AI_CREW_CHECK=" + current.request.Check, "--env", "AI_CREW_CHECK_HEAD=" + current.request.Head,
@@ -450,7 +472,7 @@ func (r *Runner) container(current *job, caches []CacheUse, captured *capturedLo
 }
 
 func (r *Runner) record(current *job, name, state string, exitCode int, reason string) {
-	_ = r.options.Record(current.request.Run, name, event{Key: current.key, Check: current.request.Check, Head: current.request.Head, Base: current.request.Base, State: state, ExitCode: exitCode, Reason: reason})
+	_ = r.options.Record(current.request.Run, name, event{Execution: current.execution, Key: current.key, Check: current.request.Check, Head: current.request.Head, Base: current.request.Base, State: state, ExitCode: exitCode, Reason: reason})
 }
 
 func (r *Runner) abandon(current *job, reason string) {
@@ -468,21 +490,21 @@ func (r *Runner) removeLeftovers() error {
 	var listed bytes.Buffer
 	bounded, cancel := context.WithTimeout(context.Background(), podmanBudget)
 	defer cancel()
-	command := exec.CommandContext(bounded, "podman", "ps", "--all", "--filter", "label="+labelNamespace+"="+r.options.Namespace, "--format", "{{.ID}} {{index .Labels \""+labelInstance+"\"}} {{index .Labels \""+labelRun+"\"}}")
+	command := exec.CommandContext(bounded, "podman", "ps", "--all", "--filter", "label="+labelNamespace+"="+r.options.Namespace, "--format", "{{.ID}} {{index .Labels \""+labelInstance+"\"}} {{index .Labels \""+labelExecution+"\"}} {{index .Labels \""+labelRun+"\"}}")
 	command.Stdout = &listed
 	if err := command.Run(); err != nil {
 		return fmt.Errorf("list leftover check containers: %w", err)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(listed.String()), "\n") {
-		fields := strings.SplitN(line, " ", 3)
-		if len(fields) != 3 || fields[1] == r.instance {
+		fields := strings.SplitN(line, " ", 4)
+		if len(fields) != 4 || fields[1] == r.instance {
 			continue
 		}
-		id, run := fields[0], fields[2]
+		id, execution, run := fields[0], fields[2], fields[3]
 		if err := podman("rm", "--force", "--time", "0", "--ignore", id); err != nil {
 			return err
 		}
-		_ = r.options.Record(run, "check.abandoned", event{Reason: "the broker restarted while the check ran"})
+		_ = r.options.Record(run, "check.abandoned", event{Execution: execution, Reason: "the broker restarted while the check ran"})
 	}
 	return nil
 }

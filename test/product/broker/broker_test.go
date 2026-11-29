@@ -180,6 +180,9 @@ func startHost(t *testing.T) *host {
 		"  while [ -e hold-events ] || [ ! -e \"died-$id-$since\" ]; do sleep 0.05; done; echo died ;;\n" +
 		"wait) name=\"${2#id-}\"; name=\"${name%-*}\"; while [ ! -e \"down-$name\" ]; do sleep 0.05; done ;;\n" +
 		"info) if [ -e no-events ]; then echo none; else echo file; fi ;;\n" +
+		"run) while [ -e hold-checks ]; do sleep 0.05; done ;;\n" +
+		"ps|rm|kill) ;;\n" +
+		"unshare) shift; \"$@\" ;;\n" +
 		"*) echo \"unexpected podman $*\" >&2; exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)

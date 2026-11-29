@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,5 +102,92 @@ func TestCheckResultsAreReusedOnlyForHeadsUnderTheAskingRunsPrefix(t *testing.T)
 		if status, _, _ := askCheck(t, owner, http.MethodGet, path); status == http.StatusOK {
 			t.Fatalf("an oversized invalid request succeeded: %.80s", path)
 		}
+	}
+}
+
+func TestCheckRequestsShareMirrorRefreshesAndSkipThemWhenTheyStartNoWork(t *testing.T) {
+	base := t.TempDir()
+	remote := filepath.Join(base, "remote", "example", "demo.git")
+	checkout := filepath.Join(base, "checkout")
+	if err := os.MkdirAll(filepath.Dir(remote), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	git(t, base, "init", "--quiet", "--bare", "--initial-branch=main", remote)
+	git(t, base, "init", "--quiet", "--initial-branch=main", checkout)
+	var heads []string
+	for step := range 10 {
+		git(t, checkout, "commit", "--quiet", "--allow-empty", "--message", "step "+strconv.Itoa(step))
+		heads = append(heads, git(t, checkout, "rev-parse", "HEAD"))
+	}
+	git(t, checkout, "push", "--quiet", remote, "HEAD:refs/heads/ai/run-a/work")
+	t.Setenv("AI_CREW_GITHUB_REMOTE", "file://"+filepath.Join(base, "remote"))
+	h, _ := githubHost(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetches := filepath.Join(base, "fetches")
+	wrapper := "#!/bin/sh\ncase \"$*\" in *--prune*) echo fetch >>\"" + fetches + "\"; sleep 1 ;; esac\nexec " + realGit + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(h.podman, "git"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	counted := func() int {
+		data, _ := os.ReadFile(fetches)
+		return strings.Count(string(data), "fetch")
+	}
+	hold := filepath.Join(filepath.Dir(h.podman), "hold-checks")
+	if err := os.WriteFile(hold, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owner := checkRun(t, h, "run-a", "ai/run-a/")
+	target := func(head string) string { return "/checks/verify?head=" + head }
+
+	status, body, first := askCheck(t, owner, http.MethodPost, target(heads[0]))
+	execution, _ := first["execution"].(string)
+	if status != http.StatusOK || len(execution) != 16 {
+		t.Fatalf("the first request did not return its execution: %d %s", status, body)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for _, _, reply := askCheck(t, owner, http.MethodGet, target(heads[0])); reply["state"] != "running"; _, _, reply = askCheck(t, owner, http.MethodGet, target(heads[0])) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the first check never started: %v", reply)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var waiting sync.WaitGroup
+	for _, head := range heads[1:9] {
+		waiting.Go(func() {
+			if status, body, reply := askCheck(t, owner, http.MethodPost, target(head)); status != http.StatusOK || reply["state"] != "queued" {
+				t.Errorf("a concurrent request was not queued: %d %s", status, body)
+			}
+		})
+	}
+	waiting.Wait()
+	if counted() > 3 {
+		t.Fatalf("nine requests made %d mirror fetches; waiting requests did not share one", counted())
+	}
+	before := counted()
+	if status, body, reply := askCheck(t, owner, http.MethodPost, target(heads[0])); status != http.StatusOK || reply["state"] != "running" || reply["execution"] != execution {
+		t.Fatalf("a repeated request did not join the running check: %d %s", status, body)
+	}
+	if status, body, _ := askCheck(t, owner, http.MethodPost, target(heads[9])); status != http.StatusConflict || !strings.Contains(body, "already wait") {
+		t.Fatalf("a request for a full queue was not refused: %d %s", status, body)
+	}
+	if counted() != before {
+		t.Fatalf("a repeated request or a full-queue refusal refreshed the mirror %d times", counted()-before)
+	}
+
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(30 * time.Second)
+	for _, _, reply := askCheck(t, owner, http.MethodGet, target(heads[8])); reply["state"] != "passed"; _, _, reply = askCheck(t, owner, http.MethodGet, target(heads[8])) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the queued checks never finished: %v", reply)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if status, body, reply := askCheck(t, owner, http.MethodPost, target(heads[0])); status != http.StatusOK || reply["state"] != "passed" || reply["execution"] != execution || counted() != before+1 {
+		t.Fatalf("reusing a stored result did not refresh the mirror once and cite the same execution: %d %s, fetches %d", status, body, counted()-before)
 	}
 }

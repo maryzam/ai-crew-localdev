@@ -51,8 +51,11 @@ func (s *checkSources) commit(branch, content string) string {
 }
 
 func (s *checkSources) materialize(head, base string) (string, error) {
-	dest := filepath.Join(s.t.TempDir(), "src")
-	return dest, s.gateway.Materialize(context.Background(), gateway.Source{Repository: "example/demo", Prefix: "ai/run-a/", Head: head, Base: base, Dest: dest})
+	source := gateway.Source{Repository: "example/demo", Prefix: "ai/run-a/", Head: head, Base: base, Dest: filepath.Join(s.t.TempDir(), "src")}
+	if err := s.gateway.Eligible(context.Background(), source, true); err != nil {
+		return source.Dest, err
+	}
+	return source.Dest, s.gateway.Materialize(context.Background(), source)
 }
 
 func TestCheckSourceHoldsOnlyAPushedCommitUnderTheRunsPrefix(t *testing.T) {

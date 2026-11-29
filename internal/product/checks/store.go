@@ -80,6 +80,7 @@ type CacheUse struct {
 }
 
 type Result struct {
+	Execution        string     `json:"execution"`
 	Key              string     `json:"key"`
 	Repository       string     `json:"repository"`
 	Check            string     `json:"check"`
@@ -102,9 +103,10 @@ type Result struct {
 }
 
 type Status struct {
-	State    string
-	Position int
-	Result   *Result
+	State     string
+	Position  int
+	Execution string
+	Result    *Result
 }
 
 type Store struct{ Dir string }

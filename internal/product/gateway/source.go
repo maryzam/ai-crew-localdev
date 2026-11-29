@@ -29,7 +29,11 @@ func (g *Gateway) Eligible(ctx context.Context, source Source, refresh bool) err
 	if err := source.shape(); err != nil {
 		return err
 	}
-	return g.withMirror(ctx, source.Repository, source.ReadToken, refresh, func(mirror string) error {
+	mode := lastFetched
+	if refresh {
+		mode = sharedFetch
+	}
+	return g.withMirror(ctx, source.Repository, source.ReadToken, mode, func(mirror string) error {
 		return g.requirePushed(ctx, mirror, source)
 	})
 }
@@ -38,7 +42,7 @@ func (g *Gateway) Materialize(ctx context.Context, source Source) error {
 	if err := source.shape(); err != nil {
 		return err
 	}
-	return g.withFreshMirror(ctx, source.Repository, source.ReadToken, func(mirror string) error {
+	return g.withMirror(ctx, source.Repository, "", lastFetched, func(mirror string) error {
 		if err := g.requirePushed(ctx, mirror, source); err != nil {
 			return err
 		}
