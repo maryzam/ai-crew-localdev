@@ -1,6 +1,7 @@
 package broker_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -316,6 +317,35 @@ func TestAStalledUploadDoesNotBlockOtherRuns(t *testing.T) {
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("another run's GitHub access failed behind a stalled upload: %d", response.StatusCode)
+	}
+}
+
+func TestALosingBrokerStartupLeavesTheRunningBrokersWorkIntact(t *testing.T) {
+	p := startPublishing(t)
+	stalled, err := net.Dial("unix", filepath.Join(p.host.runtime, "ai-crew", "runs", "run-a", broker.RunSocketName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stalled.Close() }()
+	if _, err := stalled.Write([]byte("POST /github/push?branch=ai/check/feature HTTP/1.1\r\nHost: run\r\nContent-Length: 4096\r\n\r\npartial")); err != nil {
+		t.Fatal(err)
+	}
+	spooled := filepath.Join(p.host.data, "ai-crew", "broker", "git", "bundle-*")
+	deadline := time.Now().Add(5 * time.Second)
+	for found, _ := filepath.Glob(spooled); len(found) != 1; found, _ = filepath.Glob(spooled) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the running broker holds %d spooled uploads instead of one", len(found))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, aiBinary, "broker").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "another broker is already running") {
+		t.Fatalf("a second broker did not stop at the running one: %v\n%s", err, out)
+	}
+	if found, _ := filepath.Glob(spooled); len(found) != 1 {
+		t.Fatal("a losing broker startup removed the running broker's in-flight upload")
 	}
 }
 

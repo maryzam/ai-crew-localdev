@@ -344,3 +344,24 @@ func TestUnfinishedCheckWorkIsKeptAcrossABrokerStop(t *testing.T) {
 		t.Fatalf("the crashed check's source tree was kept: %v", err)
 	}
 }
+
+func TestASecondRunnerCannotRecoverAnActiveRunnersWork(t *testing.T) {
+	h := startCheckHost(t)
+	request := h.request("example/demo", "active", checks.Definition{Command: []string{"sh", "-c", "sleep 3; echo finished"}})
+	h.start(request)
+	deadline := time.Now().Add(20 * time.Second)
+	for status, _ := h.runner.Status(request); status.State != checks.StateRunning; status, _ = h.runner.Status(request) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the check never started: %s", status.State)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	quiet := func(string, string, any) error { return nil }
+	if second, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Charge: quiet, Record: quiet}); err == nil {
+		second.Close()
+		t.Fatal("a second runner opened the check store of an active one")
+	}
+	if result := h.await(request); result.State != checks.StatePassed {
+		t.Fatalf("the active check did not survive a second runner's startup: %+v", result)
+	}
+}

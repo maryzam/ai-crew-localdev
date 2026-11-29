@@ -53,6 +53,7 @@ type Daemon struct {
 	root       *evidence.Root
 	audit      *audit
 	runtimeDir string
+	lock       *os.File
 	configDir  string
 	stateDir   string
 	upstreams  map[string]*url.URL
@@ -75,6 +76,26 @@ func New(registry agents.Registry) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := securefile.EnsureOwnerOnlyDir(runtimeDir); err != nil {
+		return nil, err
+	}
+	lock, err := securefile.LockDirectory(runtimeDir, 0)
+	if errors.Is(err, securefile.ErrBusy) {
+		return nil, errors.New("another broker is already running")
+	}
+	if err != nil {
+		return nil, err
+	}
+	d, err := openDaemon(registry, runtimeDir)
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	d.lock = lock
+	return d, nil
+}
+
+func openDaemon(registry agents.Registry, runtimeDir string) (*Daemon, error) {
 	configDir, err := paths.Config()
 	if err != nil {
 		return nil, err
@@ -147,14 +168,7 @@ func (d *Daemon) startView() {
 }
 
 func (d *Daemon) Serve(ctx context.Context) error {
-	lock, err := securefile.LockDirectory(d.runtimeDir, 0)
-	if errors.Is(err, securefile.ErrBusy) {
-		return errors.New("another broker is already running")
-	}
-	if err != nil {
-		return err
-	}
-	defer func() { _ = lock.Close() }()
+	defer func() { _ = d.lock.Close() }()
 	socket := filepath.Join(d.runtimeDir, ControlSocketName)
 	_ = os.Remove(socket)
 	listener, err := net.Listen("unix", socket)

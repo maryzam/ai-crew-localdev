@@ -54,6 +54,7 @@ type Options struct {
 type Runner struct {
 	options  Options
 	instance string
+	lock     *os.File
 	ctx      context.Context
 	stop     context.CancelFunc
 	working  sync.WaitGroup
@@ -103,9 +104,21 @@ func NewRunner(options Options) (*Runner, error) {
 	if _, err := rand.Read(instance); err != nil {
 		return nil, err
 	}
+	lock, err := securefile.LockDirectory(options.Store.Dir, 0)
+	if errors.Is(err, securefile.ErrBusy) {
+		return nil, fmt.Errorf("another broker is using the check store %s", options.Store.Dir)
+	}
+	if err != nil {
+		return nil, err
+	}
 	ctx, stop := context.WithCancel(context.Background())
-	r := &Runner{options: options, instance: hex.EncodeToString(instance), ctx: ctx, stop: stop, lanes: map[string]*lane{}}
-	return r, r.keepUnfinished()
+	r := &Runner{options: options, instance: hex.EncodeToString(instance), lock: lock, ctx: ctx, stop: stop, lanes: map[string]*lane{}}
+	if err := r.keepUnfinished(); err != nil {
+		stop()
+		_ = lock.Close()
+		return nil, err
+	}
+	return r, nil
 }
 
 func (r *Runner) keepUnfinished() error {
@@ -207,6 +220,7 @@ func (r *Runner) Close() {
 		r.abandon(waiting, "the broker stopped before the check started")
 	}
 	r.working.Wait()
+	_ = r.lock.Close()
 }
 
 func (r *Runner) status(repository, key string) (Status, error) {
