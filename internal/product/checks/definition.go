@@ -22,6 +22,7 @@ const (
 	DefaultCPUs           = 2
 	DefaultTimeoutSeconds = 1800
 	commandLimit          = 64
+	SetLimit              = 16 << 10
 	inspectBudget         = 30 * time.Second
 )
 
@@ -81,6 +82,9 @@ func InspectImage(ctx context.Context, reference string) (string, error) {
 }
 
 func (s Set) Validate() error {
+	if encoded, _ := json.Marshal(s); len(encoded) > SetLimit {
+		return fmt.Errorf("the approved checks take %d bytes; keep them under %d", len(encoded), SetLimit)
+	}
 	for name, definition := range s {
 		if !nameShape.MatchString(name) {
 			return fmt.Errorf("check name %q must be 1 to 40 lowercase letters, digits, or hyphens", name)
