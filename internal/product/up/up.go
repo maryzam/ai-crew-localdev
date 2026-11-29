@@ -77,6 +77,7 @@ type container struct {
 	} `json:"State"`
 	Config struct {
 		Labels map[string]string `json:"Labels"`
+		Env    []string          `json:"Env"`
 	} `json:"Config"`
 }
 
@@ -130,12 +131,29 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 		if spec, err = s.start(ctx, client, root, checkout, name, options.Task, supported); err != nil {
 			return err
 		}
+		if existing, err = s.inspect(ctx, name); err != nil || existing == nil {
+			return errors.Join(fmt.Errorf("task container %s is gone after starting", name), err)
+		}
+	}
+	if leaked := proxyVariables(existing.Config.Env); len(leaked) > 0 {
+		return errors.Join(fmt.Errorf("task container %s carries the host proxy variables %s, which can hold proxy credentials; it predates AI Crew keeping them out, or the env list in Podman's containers.conf adds them. Remove any such entries, then run 'podman stop %s' so the next 'ai up' replaces it", name, strings.Join(leaked, ", "), name), root.AppendRunEvent(spec.Run, "run.isolation_refused", map[string]any{"container": name, "proxy_variables": leaked}))
 	}
 	if err := client.BindContainer(ctx, spec.Run, name); err != nil {
 		return err
 	}
 	workdir, started := workspacesRoot+checkout.Profile.Project, time.Now()
 	return s.continueAfterLimits(ctx, root, client, spec, name, workdir, options.Command, started, s.exec(ctx, name, workdir, options.Command))
+}
+
+func proxyVariables(env []string) []string {
+	var found []string
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if lower := strings.ToLower(name); strings.HasSuffix(lower, "_proxy") && lower != "no_proxy" {
+			found = append(found, name)
+		}
+	}
+	return found
 }
 
 func (s *Service) supportedAgents(command []string) (map[string]string, error) {
