@@ -155,7 +155,10 @@ func (r *Runner) Request(request Request, materialize func(dest string) error) (
 	}
 	key := request.Key()
 	r.mu.Lock()
-	status, err := r.admissionLocked(request.Repository, key)
+	status, err := r.statusLocked(request.Repository, key)
+	if err == nil && status.State == StateAbsent {
+		err = r.roomLocked(request.Repository)
+	}
 	if err != nil || status.State != StateAbsent {
 		r.mu.Unlock()
 		return status, err
@@ -271,23 +274,6 @@ func (r *Runner) statusLocked(repository, key string) (Status, error) {
 	return Status{State: result.State, Execution: result.Execution, Result: &result}, nil
 }
 
-func (r *Runner) Admission(request Request) (Status, error) {
-	if err := request.validate(); err != nil {
-		return Status{}, err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.admissionLocked(request.Repository, request.Key())
-}
-
-func (r *Runner) admissionLocked(repository, key string) (Status, error) {
-	status, err := r.statusLocked(repository, key)
-	if err == nil && status.State == StateAbsent {
-		err = r.roomLocked(repository)
-	}
-	return status, err
-}
-
 func (r *Runner) roomLocked(repository string) error {
 	if r.ctx.Err() != nil {
 		return Refusal{Reason: "the broker is stopping"}
@@ -370,7 +356,7 @@ func (r *Runner) run(current *job) (Result, bool) {
 		return result, false
 	}
 	for _, use := range result.Caches {
-		writers[use.Volume] = current.key
+		writers[use.Volume] = current.execution
 	}
 	if len(result.Caches) > 0 {
 		if err := r.options.Store.recordWriters(request.Repository, writers); err != nil && cause == nil {

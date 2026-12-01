@@ -173,17 +173,14 @@ func (s Store) recordWriters(repository string, writers map[string]string) error
 func (s Store) supersede(repository, key string) (string, error) {
 	current, now := s.resultDir(repository, key), time.Now().UTC()
 	moved := current + ".superseded-" + now.Format("20060102T150405.000000000Z")
-	note, err := json.Marshal(map[string]any{"superseded_at": now, "by": "owner"})
-	if err == nil {
-		err = securefile.WriteOwnerOnly(filepath.Join(current, "superseded.json"), note)
-	}
-	if err == nil {
-		err = os.Rename(current, moved)
-	}
-	if err != nil {
+	if err := os.Rename(current, moved); err != nil {
 		return "", err
 	}
-	return moved, securefile.SyncDirectory(filepath.Dir(current))
+	note, err := json.Marshal(map[string]any{"superseded_at": now, "by": "owner"})
+	if err == nil {
+		err = securefile.WriteOwnerOnly(filepath.Join(moved, "superseded.json"), note)
+	}
+	return moved, errors.Join(err, securefile.SyncDirectory(filepath.Dir(current)))
 }
 
 func (s Store) ensureRepository(repository string) error {

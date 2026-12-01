@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"os/exec"
+	"strings"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
@@ -40,13 +43,21 @@ func newCheckCommand(out io.Writer) *cobra.Command {
 			if !approved {
 				return fmt.Errorf("check %s is not approved for this checkout", args[0])
 			}
-			client, err := broker.Dial()
+			head, err := commit(command.Context(), args[1])
+			resolvedBase := ""
+			if err == nil && base != "" {
+				resolvedBase, err = commit(command.Context(), base)
+			}
+			var client *broker.Client
+			if err == nil {
+				client, err = broker.Dial()
+			}
 			if err == nil {
 				err = client.Ensure(command.Context())
 			}
 			var moved string
 			if err == nil {
-				moved, err = client.RerunCheck(command.Context(), broker.CheckRerun{Repository: checkout.Profile.Repository, Check: args[0], Definition: definition, Head: args[1], Base: base})
+				moved, err = client.RerunCheck(command.Context(), broker.CheckRerun{Repository: checkout.Profile.Repository, Check: args[0], Definition: definition, Head: head, Base: resolvedBase})
 			}
 			if err == nil {
 				_, err = fmt.Fprintf(out, "the stored result moved to %s; the next request runs check %s again\n", moved, args[0])
@@ -60,4 +71,12 @@ func newCheckCommand(out io.Writer) *cobra.Command {
 		inTask("excerpt", "excerpt <name> <log|output> [head]", "In a task container, read the tail of a finished check's log or a named output", cobra.RangeArgs(2, 3), true),
 		rerun)
 	return command
+}
+
+func commit(ctx context.Context, revision string) (string, error) {
+	out, err := exec.CommandContext(ctx, "git", "rev-parse", "--verify", "--end-of-options", revision+"^{commit}").Output()
+	if err != nil {
+		return "", fmt.Errorf("%s is not a commit in this checkout", revision)
+	}
+	return strings.TrimSpace(string(out)), nil
 }

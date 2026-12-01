@@ -19,11 +19,13 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 )
 
+var verify = checks.Definition{Image: "sha256:" + strings.Repeat("a", 64), Command: []string{"scripts/check"}, MemoryMiB: 512, Pids: 64, CPUs: 1, TimeoutSeconds: 60}
+
 func checkRun(t *testing.T, h *host, run, prefix string) *http.Client {
 	t.Helper()
 	runSpec := spec(run)
 	runSpec.Branch = prefix
-	runSpec.Checks = checks.Set{"verify": {Image: "sha256:" + strings.Repeat("a", 64), Command: []string{"scripts/check"}, MemoryMiB: 512, Pids: 64, CPUs: 1, TimeoutSeconds: 60}}
+	runSpec.Checks = checks.Set{"verify": verify}
 	registration, err := h.client.Create(context.Background(), runSpec)
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +49,7 @@ func askCheck(t *testing.T, client *http.Client, method, path string) (int, stri
 	return response.StatusCode, string(body), reply
 }
 
-func TestCheckResultsAreReusedOnlyForHeadsUnderTheAskingRunsPrefix(t *testing.T) {
+func TestAnyRunReadsStoredResultsButOnlyHeadsUnderItsPrefixStartChecks(t *testing.T) {
 	base := t.TempDir()
 	remote := filepath.Join(base, "remote", "example", "demo.git")
 	checkout := filepath.Join(base, "checkout")
@@ -59,12 +61,16 @@ func TestCheckResultsAreReusedOnlyForHeadsUnderTheAskingRunsPrefix(t *testing.T)
 	git(t, checkout, "commit", "--quiet", "--allow-empty", "--message", "work")
 	git(t, checkout, "push", "--quiet", remote, "HEAD:refs/heads/ai/run-a/work")
 	head := git(t, checkout, "rev-parse", "HEAD")
+	git(t, checkout, "commit", "--quiet", "--allow-empty", "--message", "more work")
+	git(t, checkout, "push", "--quiet", remote, "HEAD:refs/heads/ai/run-a/more")
+	unrequested := git(t, checkout, "rev-parse", "HEAD")
 	t.Setenv("AI_CREW_GITHUB_REMOTE", "file://"+filepath.Join(base, "remote"))
 	h, _ := githubHost(t)
 	owner, other := checkRun(t, h, "run-a", "ai/run-a/"), checkRun(t, h, "run-b", "ai/run-b/")
 	target := "/checks/verify?head=" + head
 
-	if status, body, _ := askCheck(t, owner, http.MethodPost, target); status != http.StatusOK {
+	status, body, requested := askCheck(t, owner, http.MethodPost, target)
+	if status != http.StatusOK {
 		t.Fatalf("the owning run could not request the check: %d %s", status, body)
 	}
 	deadline := time.Now().Add(30 * time.Second)
@@ -78,27 +84,21 @@ func TestCheckResultsAreReusedOnlyForHeadsUnderTheAskingRunsPrefix(t *testing.T)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	for _, method := range []string{http.MethodPost, http.MethodGet} {
-		for _, path := range []string{target, "/checks/verify/excerpt?file=log&head=" + head} {
-			if method == http.MethodPost && strings.Contains(path, "excerpt") {
-				continue
-			}
-			if status, body, _ := askCheck(t, other, method, path); status != http.StatusConflict || !strings.Contains(body, "check refused") {
-				t.Fatalf("another run read the result for a head outside its prefix with %s %s: %d %s", method, path, status, body)
+	git(t, remote, "update-ref", "-d", "refs/heads/ai/run-a/work")
+	for _, reader := range []*http.Client{owner, other} {
+		for _, ask := range [][2]string{{http.MethodPost, target}, {http.MethodGet, target}, {http.MethodGet, "/checks/verify/excerpt?file=log&head=" + head}} {
+			if status, body, reply := askCheck(t, reader, ask[0], ask[1]); status != http.StatusOK || reply["execution"] != requested["execution"] {
+				t.Fatalf("%s %s did not return the stored result of execution %v: %d %s", ask[0], ask[1], requested["execution"], status, body)
 			}
 		}
 	}
-
-	git(t, remote, "update-ref", "-d", "refs/heads/ai/run-a/work")
-	if status, body, _ := askCheck(t, owner, http.MethodPost, target); status != http.StatusConflict {
-		t.Fatalf("a request reused the result after the head's branch was deleted: %d %s", status, body)
-	}
-	if status, body, _ := askCheck(t, owner, http.MethodGet, target); status != http.StatusConflict {
-		t.Fatalf("status still presents the result after the mirror saw the branch deleted: %d %s", status, body)
+	if status, body, _ := askCheck(t, other, http.MethodPost, "/checks/verify?head="+unrequested); status != http.StatusConflict || !strings.Contains(body, "check refused") {
+		t.Fatalf("a run started a check of a head outside its prefix: %d %s", status, body)
 	}
 
 	long := strings.Repeat("x", 20000)
-	for _, path := range []string{"/checks/" + long + "?head=" + head, "/checks/verify?head=" + long, "/checks/verify/excerpt?head=" + head + "&file=" + url.QueryEscape(long)} {
+	escaped := url.QueryEscape(strings.Repeat("<\x01", 2000))
+	for _, path := range []string{"/checks/" + long + "?head=" + head, "/checks/verify?head=" + long, "/checks/verify/excerpt?head=" + head + "&file=" + url.QueryEscape(long), "/checks/" + escaped + "?head=" + escaped + "&base=" + escaped, "/checks/verify/excerpt?head=" + head + "&file=" + escaped} {
 		if status, _, _ := askCheck(t, owner, http.MethodGet, path); status == http.StatusOK {
 			t.Fatalf("an oversized invalid request succeeded: %.80s", path)
 		}
@@ -170,6 +170,11 @@ func TestCheckRequestsShareMirrorRefreshesAndSkipThemWhenTheyStartNoWork(t *test
 	if status, body, reply := askCheck(t, owner, http.MethodPost, target(heads[0])); status != http.StatusOK || reply["state"] != "running" || reply["execution"] != execution {
 		t.Fatalf("a repeated request did not join the running check: %d %s", status, body)
 	}
+	for head, refusal := range map[string]string{heads[0]: "still running", heads[9]: "no stored result"} {
+		if _, err := h.client.RerunCheck(context.Background(), broker.CheckRerun{Repository: "example/demo", Check: "verify", Definition: verify, Head: head}); err == nil || !strings.Contains(err.Error(), refusal) {
+			t.Fatalf("an owner rerun of %s was not refused with %q: %v", head, refusal, err)
+		}
+	}
 	if status, body, _ := askCheck(t, owner, http.MethodPost, target(heads[9])); status != http.StatusConflict || !strings.Contains(body, "already wait") {
 		t.Fatalf("a request for a full queue was not refused: %d %s", status, body)
 	}
@@ -187,7 +192,7 @@ func TestCheckRequestsShareMirrorRefreshesAndSkipThemWhenTheyStartNoWork(t *test
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if status, body, reply := askCheck(t, owner, http.MethodPost, target(heads[0])); status != http.StatusOK || reply["state"] != "passed" || reply["execution"] != execution || counted() != before+1 {
-		t.Fatalf("reusing a stored result did not refresh the mirror once and cite the same execution: %d %s, fetches %d", status, body, counted()-before)
+	if status, body, reply := askCheck(t, owner, http.MethodPost, target(heads[0])); status != http.StatusOK || reply["state"] != "passed" || reply["execution"] != execution || counted() != before {
+		t.Fatalf("reusing a stored result fetched the mirror or did not cite the same execution: %d %s, fetches %d", status, body, counted()-before)
 	}
 }

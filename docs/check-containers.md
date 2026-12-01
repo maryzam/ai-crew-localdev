@@ -33,15 +33,15 @@ The owner writes `.ai-crew/checks.json` in the checkout. `ai init --checks` read
 
 ## Source materialization
 
-The gateway gets `Eligible` and `Materialize`, which use the per-repository mirror and lock that pushes already use. Waiting for the lock respects the caller's deadline and cancellation.
+`Gateway.Materialize` uses the per-repository mirror and lock that pushes already use. Waiting for the lock respects the caller's deadline and cancellation. Steps 2 to 4 run under the lock; step 5 copies outside it, which is safe because the mirror never runs `gc` or maintenance, so validated objects cannot disappear.
 
 1. Head and base are full 40-hex SHAs. Base is optional.
-2. Refresh the mirror from GitHub using the run's read token. This step is audited like `github/heads`. A fetch that started after the request arrived already reflects GitHub at that moment, so every request that waited on the lock behind it reuses it instead of fetching again.
+2. Refresh the mirror from GitHub using the run's read token. This step is audited like `github/heads`. A fetch that started after a caller arrived already reflects GitHub at that moment, so every caller that waited on the lock behind it, pushes included, reuses it instead of fetching again.
 3. Stale check: `for-each-ref --contains <head> refs/heads/<run prefix>` must list at least one branch. Otherwise the request is refused because head is not on a pushed branch under the prefix. This covers unpushed commits and commits that only exist under another run's prefix.
 4. When a base is given, `merge-base --is-ancestor base head` must succeed. Otherwise the request is refused.
 5. `git init` a private sibling of `dest`, then fetch only `head` (and `base`) from the mirror over protocol v2, under the untrusted-git limits (pushed content is agent-written). Then point `refs/heads/check` and `refs/heads/base` at them and run `checkout --detach head` with hooks off and no system or global config, so no filters run. The tree therefore carries only head's history, which the agent already has. Objects are copied, never hardlinked, so a check cannot corrupt the mirror's packs. The finished copy is renamed into `dest`; any failure removes the sibling, so `dest` is either complete or absent.
 
-`Gateway.Eligible` applies steps 2 to 4 without copying, or steps 3 and 4 against the mirror as last fetched, and refuses when the host never fetched the repository. `Gateway.Materialize` applies steps 3 to 5 against the mirror as last fetched, so a request validated by `Eligible` copies from that mirror without a second fetch.
+These steps run only when a request starts a job, because that is the only point where the host builds and runs agent-written content. Reading or reusing a stored result needs no gate: a result is a fact about immutable SHAs, and every run's read token already reads the whole repository, so a prefix rule on reads would restrict a label, not access. Revisit this if read access is ever scoped per run.
 
 ## Container run contract
 
@@ -64,7 +64,7 @@ podman run --rm --pull=never --log-driver=none --name ai-crew-check-<key prefix>
 - A check whose `check.started` record the audit refuses ends in `error` without launching a container.
 - Disk is not quota'd while a check runs (owner decision): source, outputs, caches and container storage are bounded only by the timeout, and sizes are recorded afterwards.
 - stdout and stderr go to `log`, capped at 32 MiB with `log_truncated`, and the last 64 KiB is always kept in `log.tail`. Named outputs the check writes to `/out` are kept up to 64 files and 16 MiB in total, with names matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$`, and are read without following symlinks.
-- Cache volumes are shared per repository. Each result records the volumes it used and the result key of each volume's last writer before the run. Cache poisoning is an accepted single-user risk.
+- Cache volumes are shared per repository. Each result records the volumes it used and the execution ID of each volume's last writer before the run. Cache poisoning is an accepted single-user risk.
 
 ## Result store
 
@@ -72,25 +72,25 @@ podman run --rm --pull=never --log-driver=none --name ai-crew-check-<key prefix>
 - Layout: `<evidence>/checks/<owner>/<repo>/<key>/` holds `result.json`, `log`, `log.tail` and `out/`, plus a `caches.json` per repository with each volume's last writer.
 - Every accepted request gets a random 16-hex execution ID when it reserves its slot. It names the job's work directory, the container label, every `check.*` audit event and `result.json`, and every reply carries it, so a pull request can cite the exact execution and an owner rerun of the same key gets a new one.
 - `result.json` is written atomically and owner-only, and is never overwritten. It records the execution ID, check, definition and digest, head, base, state, exit code, reason, start and finish times, the requesting run, cache identity and last writer, log size and truncation, and output names.
-- The requesting run's audit records `check.queued`, `check.started`, `check.finished` and `check.abandoned`. Queueing and refused requests are charged against the run's audit budget. Status and excerpt reads write nothing.
-- Forcing a rerun is host-only: `ai check rerun NAME HEAD [--base SHA]` on the host loads the checkout profile, computes the key, and moves the result directory to `<key>.superseded-<time>` with a `superseded.json`. Evidence is never deleted. The agent's next request then runs the check again.
+- The requesting run's audit records `check.queued`, `check.started`, `check.finished` and `check.abandoned`. Queueing and refusals of requests for approved checks are charged against the run's audit budget. Requests for checks the run does not have, status reads and excerpt reads write nothing.
+- Forcing a rerun is host-only: `ai check rerun NAME HEAD [--base SHA]` on the host loads the checkout profile, computes the key, and renames the result directory to `<key>.superseded-<time>`, then writes `superseded.json` into it. Evidence is never deleted. The agent's next request then runs the check again.
 
 ## Queue
 
 - The daemon keeps one lane per repository: one running check container and at most 8 jobs that are queued or still copying their source, in FIFO order across runs. A full lane refuses new requests with the queue size in the reply.
-- A request first asks the runner, without network, whether its key already has a queued or running job, and whether its lane has room. A full lane refuses at once. A request that joins a queued or running job checks eligibility against the mirror as last fetched, like a status read, because it starts no work. Any other request, including one that reuses a stored result, checks eligibility against a refreshed mirror: a branch under the asking run's prefix must contain the head, and the base must be an ancestor. Only then does it return the stored result or join the job, or reserve a slot, copy the source tree from the validated mirror and queue the job, so concurrent and duplicate requests copy at most once. Admission, validation and the copy share one 18-minute deadline that also ends when the agent's request is cancelled.
-- Status and excerpt reads answer `absent` when no job or result exists, which reveals nothing. Otherwise they check eligibility against the mirror as last fetched, without network or audit. Historical evidence therefore stays readable only while a branch under the asking run's prefix holds the head; once a refresh sees that branch deleted, the result reads as refused, although it stays on the host.
+- A request returns the stored result if one exists, then the queued or running job with the same key (with its position), and a full lane refuses at once; none of these touches the network. Otherwise it reserves a slot, obtains the run's read token and materializes the source, which then waits in the queue. So duplicate requests copy at most once, and the token, fetch and copy happen only for work that starts. The reservation and copy share one 18-minute deadline that also ends when the agent's request is cancelled.
+- Status and excerpt reads look up the key and never start a job, fetch or write.
 - The queue lives in memory. The broker takes its single-instance lock before any startup recovery, and the runner holds an exclusive lock on the check store until it closes, so a second broker that loses the race touches no work of the running one. Before its first job, the runner removes containers that carry its namespace label but come from an earlier broker process, and records `check.abandoned` in the run named on the label. When the broker stops, it stops the running check and records `check.abandoned` for it and for every queued job. Their work directories, and any found at startup, move to `.unfinished/<execution ID>` without the source tree, so logs from an interrupted check survive. A lost job reappears when the agent requests it again.
 
 ## Route and CLI
 
 | Run socket route | Effect |
 |---|---|
-| `POST /checks/{name}?head=&base=` | check eligibility, then return the result or job state, enqueueing at most once |
+| `POST /checks/{name}?head=&base=` | return the result or job state, starting a job at most once and only for a head under the run's prefix |
 | `GET /checks/{name}?head=&base=` | status only: `absent`, `queued`, `running` or a final state |
-| `GET /checks/{name}/excerpt?head=&base=&file=log` or `file=<output>` | tail of `log.tail` or of an output file, within the reply cap |
+| `GET /checks/{name}/excerpt?head=&base=&file=log` or `file=<output>` | tail of `log.tail` or of an output file, within the reply cap; `log` always means the log, so an output named `log` is not readable |
 
-Every reply, refusals included, is JSON under 4 KiB, using the binary-search truncation from PR 157, with request fields capped at 128 characters. Each reply carries `check`, `head`, `base`, `state`, `execution`, `position`, `exit_code`, `reason`, `duration_ms`, `excerpt` and `truncated`. Inside the container, `ai check run|status NAME [HEAD] [--base SHA]` and `ai check excerpt NAME FILE [HEAD] [--base SHA]` default HEAD to `git rev-parse HEAD`.
+Every reply, refusals included, is JSON under 4 KiB, using the binary-search truncation from PR 157, with request fields capped at 128 characters; a reply that still exceeds the cap is replaced by its state and execution alone. Each reply carries `check`, `head`, `base`, `state`, `execution`, `position`, `exit_code`, `reason`, `duration_ms`, `excerpt` and `truncated`. Inside the container, `ai check run|status NAME [HEAD] [--base SHA]` and `ai check excerpt NAME FILE [HEAD] [--base SHA]` default HEAD to `git rev-parse HEAD`. On the host, `ai check rerun` resolves HEAD and `--base` with `git rev-parse` in the checkout.
 
 ## Proofs
 

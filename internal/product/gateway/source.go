@@ -25,40 +25,29 @@ type Source struct {
 	Dest       string
 }
 
-func (g *Gateway) Eligible(ctx context.Context, source Source, refresh bool) error {
-	if err := source.shape(); err != nil {
-		return err
-	}
-	mode := lastFetched
-	if refresh {
-		mode = sharedFetch
-	}
-	return g.withMirror(ctx, source.Repository, source.ReadToken, mode, func(mirror string) error {
-		return g.requirePushed(ctx, mirror, source)
-	})
-}
-
 func (g *Gateway) Materialize(ctx context.Context, source Source) error {
 	if err := source.shape(); err != nil {
 		return err
 	}
-	return g.withMirror(ctx, source.Repository, "", lastFetched, func(mirror string) error {
-		if err := g.requirePushed(ctx, mirror, source); err != nil {
-			return err
-		}
-		partial, err := os.MkdirTemp(filepath.Dir(source.Dest), ".partial-")
-		if err != nil {
-			return err
-		}
-		err = g.copyTree(ctx, mirror, source, partial)
-		if err == nil {
-			err = os.Rename(partial, source.Dest)
-		}
-		if err != nil {
-			return errors.Join(err, os.RemoveAll(partial))
-		}
-		return nil
-	})
+	var mirror string
+	if err := g.withFreshMirror(ctx, source.Repository, source.ReadToken, func(fetched string) error {
+		mirror = fetched
+		return g.requirePushed(ctx, fetched, source)
+	}); err != nil {
+		return err
+	}
+	partial, err := os.MkdirTemp(filepath.Dir(source.Dest), ".partial-")
+	if err != nil {
+		return err
+	}
+	err = g.copyTree(ctx, mirror, source, partial)
+	if err == nil {
+		err = os.Rename(partial, source.Dest)
+	}
+	if err != nil {
+		return errors.Join(err, os.RemoveAll(partial))
+	}
+	return nil
 }
 
 func (s Source) shape() error {

@@ -62,14 +62,6 @@ type mirrorLock struct {
 	fetched time.Time
 }
 
-type refresh int
-
-const (
-	lastFetched refresh = iota
-	sharedFetch
-	ownFetch
-)
-
 type Push struct {
 	Repository string
 	Prefix     string
@@ -196,21 +188,11 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 }
 
 func (g *Gateway) withFreshMirror(ctx context.Context, repository, readToken string, use func(mirror string) error) error {
-	return g.withMirror(ctx, repository, readToken, ownFetch, use)
-}
-
-func (g *Gateway) withMirror(ctx context.Context, repository, readToken string, mode refresh, use func(mirror string) error) error {
 	asked := time.Now()
 	if err := errors.Join(g.usable(), github.ValidateRepository(repository)); err != nil {
 		return err
 	}
 	mirror := filepath.Join(g.dir, "mirrors", repository+".git")
-	if mode == lastFetched {
-		if _, err := os.Stat(mirror); err != nil {
-			return refuse("the host has not fetched %s yet; request a check first", repository)
-		}
-		return use(mirror)
-	}
 	g.mu.Lock()
 	lock, ok := g.mirrors[repository]
 	if !ok {
@@ -224,7 +206,7 @@ func (g *Gateway) withMirror(ctx context.Context, repository, readToken string, 
 		return fmt.Errorf("wait for the host mirror of %s: %w", repository, ctx.Err())
 	}
 	defer func() { <-lock.held }()
-	if mode == sharedFetch && lock.fetched.After(asked) {
+	if lock.fetched.After(asked) {
 		return use(mirror)
 	}
 	if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
