@@ -3,6 +3,8 @@
 package up_test
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -67,7 +70,9 @@ func startCheckHost(t *testing.T) *checkHost {
 	namespace := "ai-crew-proof-" + randomCommit(t)[:8]
 	h.open(namespace)
 	t.Cleanup(func() {
-		h.runner.Close()
+		if err := h.runner.Close(); err != nil {
+			t.Error(err)
+		}
 		volumes, _ := exec.Command("podman", "volume", "ls", "--quiet", "--filter", "name="+namespace).Output()
 		for _, volume := range strings.Fields(string(volumes)) {
 			_ = exec.Command("podman", "volume", "rm", "--force", volume).Run()
@@ -88,7 +93,7 @@ func (h *checkHost) open(namespace string) {
 		return nil
 	}
 	var err error
-	if h.runner, err = checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Namespace: namespace, Charge: record, Record: record}); err != nil {
+	if h.runner, err = checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Namespace: namespace, Charge: record, Record: record, Replay: func(run, event, _ string, data any) error { return record(run, event, data) }}); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -124,7 +129,7 @@ func writeProbe(dest string) error {
 
 func (h *checkHost) start(request checks.Request) checks.Status {
 	h.t.Helper()
-	status, err := h.runner.Request(request, writeProbe)
+	status, err := h.runner.Request(context.Background(), request, func(_ context.Context, dest string) error { return writeProbe(dest) })
 	if err != nil {
 		h.t.Fatalf("request %s: %v", request.Check, err)
 	}
@@ -185,13 +190,20 @@ func TestAnAgentWrittenCheckReachesNoHostStateOrNetwork(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://operator:"+hostSecret+"@proxy.invalid:3128")
 	t.Setenv("http_proxy", "http://operator:"+hostSecret+"@proxy.invalid:3128")
 	h := startCheckHost(t)
+	override := filepath.Join(home, "podman.conf")
+	if err := os.WriteFile(override, []byte("[containers]\nenv = [\"HOST_DEFAULT="+hostSecret+"\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONTAINERS_CONF_OVERRIDE", override)
+	t.Setenv("CONTAINER_HOST", "unix://"+filepath.Join(home, "absent-podman.sock"))
 	probe := append([]string{"sh", "probe.sh", "/run/ai-crew", "/run/podman/podman.sock", os.Getenv("XDG_RUNTIME_DIR") + "/podman/podman.sock"}, hostState...)
 	request := h.request("example/demo", "probe", checks.Definition{Command: probe, MemoryMiB: 512, Pids: 256, CPUs: 1, TimeoutSeconds: 120, Caches: []string{"/cache/build"}})
 	h.start(request)
 	result := h.await(request)
 	text, _, err := h.runner.Excerpt(request, "report", 1<<20)
 	if result.State != checks.StatePassed || err != nil {
-		t.Fatalf("the probe check did not pass with a report: %+v %v", result, err)
+		log, _, _ := h.runner.Excerpt(request, checks.LogFile, 4096)
+		t.Fatalf("the probe check did not pass with a report: %+v %v, log %q", result, err, log)
 	}
 	for _, leaked := range append([]string{hostSecret, "reachable ", "GH_TOKEN", "AWS_", "SSH_AUTH_SOCK", "XDG_", "proxy.invalid"}, hostState...) {
 		if strings.Contains(text, leaked) {
@@ -209,6 +221,22 @@ func TestAnAgentWrittenCheckReachesNoHostStateOrNetwork(t *testing.T) {
 	}
 	if excerpt, _, err := h.runner.Excerpt(request, checks.LogFile, 4096); err != nil || !strings.Contains(excerpt, "probe finished") {
 		t.Fatalf("the log tail is not readable through the store: %q %v", excerpt, err)
+	}
+}
+
+func TestNetworkEnabledChecksUsePasta(t *testing.T) {
+	if _, err := exec.LookPath("pasta"); err != nil {
+		t.Skip("pasta not available")
+	}
+	h := startCheckHost(t)
+	request := h.request("example/network", "network", checks.Definition{
+		Network: true, Command: []string{"sh", "-c", "ls /sys/class/net >/out/interfaces"},
+	})
+	h.start(request)
+	result := h.await(request)
+	interfaces, _, err := h.runner.Excerpt(request, "interfaces", 4096)
+	if result.State != checks.StatePassed || err != nil || strings.TrimSpace(interfaces) == "lo" {
+		t.Fatalf("the approved network did not start: %+v, interfaces %q, err %v", result, interfaces, err)
 	}
 }
 
@@ -256,8 +284,12 @@ func TestChecksQueuePerRepositoryAndStopAtTheirTimeout(t *testing.T) {
 	}
 	hung := h.request("example/alpha", "hung", checks.Definition{Command: []string{"sh", "-c", "sleep 60"}, TimeoutSeconds: 2})
 	h.start(hung)
-	if result := h.await(hung); result.State != checks.StateError || !strings.Contains(result.Reason, "longer than its 2s budget") || checkContainers(t) != 0 {
+	result := h.await(hung)
+	if result.State != checks.StateError || !strings.Contains(result.Reason, "longer than its 2s budget") || checkContainers(t) != 0 {
 		t.Fatalf("a check past its timeout was not stopped and removed: %+v, %d containers", result, checkContainers(t))
+	}
+	if retry := h.start(hung); retry.Result == nil || retry.Execution != result.Execution {
+		t.Fatalf("a check timeout was treated as a host fault: %+v", retry)
 	}
 }
 
@@ -277,9 +309,8 @@ func TestRequestsReserveQueueRoomBeforeCopyingSources(t *testing.T) {
 	h := startCheckHost(t)
 	h.start(h.request("example/demo", "busy", checks.Definition{Command: []string{"sh", "-c", "sleep 30"}}))
 	var copies atomic.Int32
-	slowCopy := func(dest string) error {
+	slowCopy := func(_ context.Context, dest string) error {
 		copies.Add(1)
-		time.Sleep(300 * time.Millisecond)
 		return writeProbe(dest)
 	}
 	same := h.request("example/demo", "same", checks.Definition{Command: []string{"true"}})
@@ -293,7 +324,7 @@ func TestRequestsReserveQueueRoomBeforeCopyingSources(t *testing.T) {
 			if serial%2 == 1 {
 				request = h.request("example/demo", "other", checks.Definition{Command: []string{"true"}})
 			}
-			if _, err := h.runner.Request(request, slowCopy); err != nil {
+			if _, err := h.runner.Request(context.Background(), request, slowCopy); err != nil {
 				refused.Add(1)
 			} else {
 				accepted.Add(1)
@@ -301,7 +332,7 @@ func TestRequestsReserveQueueRoomBeforeCopyingSources(t *testing.T) {
 		}()
 	}
 	requests.Wait()
-	if copies.Load() > checks.DefaultQueue || refused.Load() < 20-checks.DefaultQueue-9 {
+	if copies.Load() != checks.DefaultQueue || refused.Load() < 20-checks.DefaultQueue-9 {
 		t.Fatalf("concurrent requests copied %d sources and were refused %d times; the queue holds %d", copies.Load(), refused.Load(), checks.DefaultQueue)
 	}
 	if status, err := h.runner.Status(same); err != nil || status.State != checks.StateQueued {
@@ -309,22 +340,57 @@ func TestRequestsReserveQueueRoomBeforeCopyingSources(t *testing.T) {
 	}
 }
 
-func TestAStartTheAuditCannotRecordNeverRuns(t *testing.T) {
+func TestAStartTheAuditCannotRecordNeverRunsAndCanBeRetried(t *testing.T) {
 	h := startCheckHost(t)
 	h.refuse = "check.started"
 	request := h.request("example/demo", "unrecorded", checks.Definition{Command: []string{"sh", "-c", "echo ran"}})
 	h.start(request)
-	if result := h.await(request); result.State != checks.StateError || !strings.Contains(result.Reason, "did not run") || result.LogBytes != 0 {
-		t.Fatalf("a check ran although its start was not recorded: %+v", result)
+	refused := h.await(request)
+	if refused.State != checks.StateError || !strings.Contains(refused.Reason, "did not run") || refused.LogBytes != 0 {
+		t.Fatalf("a check ran although its start was not recorded: %+v", refused)
+	}
+	h.mu.Lock()
+	h.refuse = ""
+	h.mu.Unlock()
+	h.start(request)
+	passed := h.await(request)
+	if passed.State != checks.StatePassed || passed.Execution == refused.Execution || passed.LogBytes == 0 {
+		t.Fatalf("the attempt did not run after the audit became available: %+v", passed)
+	}
+	retained, err := filepath.Glob(filepath.Join(h.store, "example", "demo", request.Key()+".superseded-*", "result.json"))
+	if err != nil || len(retained) != 1 {
+		t.Fatalf("retry lost the original attempt: %v %v", retained, err)
+	}
+}
+
+func TestCheckExit125IsAFailedCheck(t *testing.T) {
+	h := startCheckHost(t)
+	request := h.request("example/exit-code", "exit", checks.Definition{Command: []string{"sh", "-c", "exit 125"}})
+	h.start(request)
+	if result := h.await(request); result.State != checks.StateFailed || result.ExitCode != 125 {
+		t.Fatalf("exit 125 was not treated as a check failure: %+v", result)
 	}
 }
 
 func TestUnfinishedCheckWorkIsKeptAcrossABrokerStop(t *testing.T) {
 	h := startCheckHost(t)
 	request := h.request("example/demo", "interrupted", checks.Definition{Command: []string{"sh", "-c", "echo before the stop; sleep 30"}})
-	h.start(request)
-	time.Sleep(2 * time.Second)
-	h.runner.Close()
+	started := h.start(request)
+	logPath := filepath.Join(h.store, ".work", started.Execution, "log")
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		log, _ := os.ReadFile(logPath)
+		if strings.Contains(string(log), "before the stop") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the check did not produce output before shutdown: %q", log)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := h.runner.Close(); err != nil {
+		t.Fatal(err)
+	}
 	kept, _ := filepath.Glob(filepath.Join(h.store, ".unfinished", "*", "log"))
 	if len(kept) != 1 || h.count("check.abandoned") != 1 || checkContainers(t) != 0 {
 		t.Fatalf("stopping the broker did not keep the running check's log: %v, events %v", kept, h.events)
@@ -345,6 +411,109 @@ func TestUnfinishedCheckWorkIsKeptAcrossABrokerStop(t *testing.T) {
 	}
 }
 
+func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
+	const child = "AI_CREW_CHECK_CRASH_TEST_STORE"
+	namespace := os.Getenv("AI_CREW_CHECK_CRASH_TEST_NAMESPACE")
+	if store := os.Getenv(child); store != "" {
+		h := &checkHost{t: t, store: store, image: os.Getenv("AI_CREW_CHECK_CRASH_TEST_IMAGE")}
+		h.open(namespace)
+		h.start(h.request("example/crash", "running", checks.Definition{Command: []string{"sh", "-c", "echo ready >/cache/crash/ready && echo ready >/out/ready && echo ready; exec sleep 120"}, Caches: []string{"/cache/crash"}}))
+		time.Sleep(3 * time.Minute)
+		t.Fatal("test broker did not get stopped")
+	}
+	if _, err := exec.LookPath("podman"); err != nil {
+		t.Skip("podman not available")
+	}
+	h := &checkHost{t: t, image: baseImage(t), store: filepath.Join(t.TempDir(), "checks")}
+	namespace = "ai-crew-crash-" + randomCommit(t)[:12]
+	worker := exec.Command(os.Args[0], "-test.run=^TestCheckRecoveryAfterBrokerCrash$")
+	worker.Env = append(os.Environ(), child+"="+h.store, "AI_CREW_CHECK_CRASH_TEST_NAMESPACE="+namespace, "AI_CREW_CHECK_CRASH_TEST_IMAGE="+h.image)
+	var output bytes.Buffer
+	worker.Stdout, worker.Stderr = &output, &output
+	if err := worker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if worker.ProcessState == nil {
+			_ = worker.Process.Kill()
+			_ = worker.Wait()
+		}
+	}()
+	list := func() ([]byte, error) {
+		return exec.Command("podman", "ps", "--all", "--quiet", "--filter", "label=ai-crew.check="+namespace).Output()
+	}
+	defer func() {
+		containers, _ := list()
+		for _, id := range strings.Fields(string(containers)) {
+			_ = exec.Command("podman", "rm", "--force", "--time", "0", "--ignore", id).Run()
+		}
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		ready, err := filepath.Glob(filepath.Join(h.store, ".work", "*", "log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ready) == 1 {
+			log, _ := os.ReadFile(ready[0])
+			if strings.TrimSpace(string(log)) != "ready" {
+				time.Sleep(50 * time.Millisecond)
+				if time.Now().Before(deadline) {
+					continue
+				}
+				t.Fatalf("the container did not write its ready marker: %q", log)
+			}
+			info, err := os.Stat(filepath.Join(filepath.Dir(ready[0]), "raw", "out"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, ok := info.Sys().(*syscall.Stat_t)
+			if !ok || owner.Uid == uint32(os.Geteuid()) || owner.Uid == 0 {
+				t.Fatalf("check wrote to the host as the broker or host root: %+v", owner)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = worker.Process.Kill()
+			_ = worker.Wait()
+			t.Fatalf("the container never became ready: %s", &output)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := worker.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = worker.Wait()
+	containers, err := list()
+	if err != nil || len(strings.Fields(string(containers))) != 1 {
+		t.Fatalf("expected an orphaned check container after the crash: %q %v", containers, err)
+	}
+	h.open(namespace)
+	defer func() { _ = h.runner.Close() }()
+	containers, err = list()
+	preserved, globErr := filepath.Glob(filepath.Join(h.store, ".unfinished", "*", "attempt.json"))
+	if err != nil || globErr != nil || len(containers) != 0 || len(preserved) != 1 || h.count("check.abandoned") != 1 {
+		t.Fatalf("recovery left containers %q, attempts %v, events %v, errors %v %v", containers, preserved, h.events, err, globErr)
+	}
+	next := h.request("example/crash", "next", checks.Definition{Command: []string{"true"}, Caches: []string{"/cache/crash"}})
+	h.start(next)
+	result := h.await(next)
+	interrupted := filepath.Base(filepath.Dir(preserved[0]))
+	if result.State != checks.StatePassed || len(result.Caches) != 1 || result.Caches[0].UnknownWriter != interrupted || result.Caches[0].LastWriter != "" {
+		t.Fatalf("recovery lost interrupted cache provenance: %+v", result)
+	}
+	volumes, err := exec.Command("podman", "volume", "ls", "--quiet", "--filter", "name="+namespace).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range strings.Fields(string(volumes)) {
+		if err := exec.Command("podman", "volume", "rm", name).Run(); err != nil {
+			t.Error(err)
+		}
+	}
+
+}
+
 func TestASecondRunnerCannotRecoverAnActiveRunnersWork(t *testing.T) {
 	h := startCheckHost(t)
 	request := h.request("example/demo", "active", checks.Definition{Command: []string{"sh", "-c", "sleep 3; echo finished"}})
@@ -357,8 +526,8 @@ func TestASecondRunnerCannotRecoverAnActiveRunnersWork(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	quiet := func(string, string, any) error { return nil }
-	if second, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Charge: quiet, Record: quiet}); err == nil {
-		second.Close()
+	if second, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Charge: quiet, Record: quiet, Replay: func(run, event, _ string, data any) error { return quiet(run, event, data) }}); err == nil {
+		_ = second.Close()
 		t.Fatal("a second runner opened the check store of an active one")
 	}
 	if result := h.await(request); result.State != checks.StatePassed {
