@@ -149,11 +149,7 @@ func newBrokerCommand(registry agents.Registry) *cobra.Command {
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			daemon, err := broker.New(registry)
-			if err != nil {
-				return err
-			}
-			return daemon.Serve(command.Context())
+			return broker.Serve(command.Context(), registry)
 		},
 	}
 }

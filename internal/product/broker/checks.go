@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
+	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/gateway"
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 )
@@ -56,7 +57,11 @@ type checkReply struct {
 
 func (d *Daemon) openChecks(evidencePath, data string) error {
 	namespace := sha256.Sum256([]byte(data))
-	runner, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: filepath.Join(evidencePath, checksDir)}, Namespace: "ai-crew-" + hex.EncodeToString(namespace[:4]), Charge: d.audit.charged, Record: d.audit.run})
+	directory := filepath.Join(evidencePath, checksDir)
+	runner, err := checks.NewRunner(checks.Options{
+		Store: checks.Store{Dir: directory}, Namespace: "ai-crew-" + hex.EncodeToString(namespace[:4]), Charge: d.audit.chargeCheck, Record: d.audit.run, Replay: d.audit.replayCheck,
+		Prune: func() error { return d.root.PruneCheckArtifacts(directory, evidence.CheckArtifactBudget) },
+	})
 	d.checks = runner
 	return err
 }
@@ -101,9 +106,10 @@ func (c *checkAccess) serveRequest(w http.ResponseWriter, r *http.Request) {
 		err = c.daemon.gateway.Eligible(ctx, source, !inFlight)
 	}
 	if err == nil {
-		status, err = c.daemon.checks.Request(request, func(dest string) error {
+		source.ReadToken = ""
+		status, err = c.daemon.checks.Request(request, func(work context.Context, dest string) error {
 			source.Dest = dest
-			return c.daemon.gateway.Materialize(ctx, source)
+			return c.daemon.gateway.Materialize(work, source)
 		})
 	}
 	c.answer(w, request, status, err, true)
@@ -132,7 +138,7 @@ func (c *checkAccess) serveExcerpt(w http.ResponseWriter, r *http.Request) {
 	reply := replyFor(request, status)
 	reply.File = r.URL.Query().Get("file")
 	if reply.Excerpt, reply.Truncated, err = c.daemon.checks.Excerpt(request, reply.File, CheckReplyLimit); err != nil {
-		writeCheckFailure(w, http.StatusNotFound, request, "the file is not an output of this check")
+		writeCheckFailure(w, http.StatusNotFound, request, "the requested check artifact is unavailable")
 		return
 	}
 	writeCheckReply(w, http.StatusOK, reply)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 	"golang.org/x/sys/unix"
@@ -18,7 +19,8 @@ var journalName = regexp.MustCompile(`^[a-z][a-z0-9-]*\.jsonl$`)
 var ErrIncompleteRecord = errors.New("evidence journal ends with an incomplete record")
 
 type Root struct {
-	path string
+	path         string
+	checkPruning sync.Mutex
 }
 
 func Open(path string) (*Root, error) {

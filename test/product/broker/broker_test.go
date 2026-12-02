@@ -166,8 +166,8 @@ func startHost(t *testing.T) *host {
 	if err := os.WriteFile(certificate, pemBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\ncd \"" + base + "\"\ncase \"$1\" in\n" +
-		"container) case \"$6\" in missing*) echo \"Error: no such container $6\" >&2; exit 125 ;; esac\n" +
+	script := "#!/bin/sh\ncd \"" + base + "\"\n[ \"$1\" = --remote=false ] && shift 2\ncase \"$1\" in\n" +
+		"container) [ \"$2\" = exists ] && exit 1; case \"$6\" in missing*) echo \"Error: no such container $6\" >&2; exit 125 ;; esac\n" +
 		"  [ -e \"removed-$6\" ] && { echo \"Error: no such container \\\"$6\\\"\" >&2; exit 125; }\n" +
 		"  [ -e inspect-fails ] && { echo \"Error: database is locked\" >&2; exit 125; }\n" +
 		"  id=\"id-$6-$(cat \"instance-$6\" 2>/dev/null)\"; started=$(cat \"started-$6\" 2>/dev/null || echo 1000000000); running=true\n" +
@@ -180,9 +180,13 @@ func startHost(t *testing.T) *host {
 		"  while [ -e hold-events ] || [ ! -e \"died-$id-$since\" ]; do sleep 0.05; done; echo died ;;\n" +
 		"wait) name=\"${2#id-}\"; name=\"${name%-*}\"; while [ ! -e \"down-$name\" ]; do sleep 0.05; done ;;\n" +
 		"info) if [ -e no-events ]; then echo none; else echo file; fi ;;\n" +
-		"run) while [ -e hold-checks ]; do sleep 0.05; done ;;\n" +
+		"create) while [ \"$#\" -gt 1 ]; do case \"$1\" in --name) id=${2#ai-crew-check-} ;; --volume) case \"$2\" in *:/src:Z) src=${2%:/src:Z} ;; *:/out:Z) out=${2%:/out:Z} ;; esac ;; esac; shift; done; " +
+		"printf '%s\\n' \"$src\" \"$out\" >\"check-$id\"; echo \"$id\" ;;\n" +
+		"inspect) { read -r src; read -r out; } <\"check-$5\"; " +
+		"printf '{\"HostConfig\":{\"PidMode\":\"private\",\"IpcMode\":\"private\",\"UTSMode\":\"private\",\"NetworkMode\":\"none\"},\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"%s\",\"Destination\":\"/src\"},{\"Type\":\"bind\",\"Source\":\"%s\",\"Destination\":\"/out\"}]}' \"$src\" \"$out\" ;;\n" +
+		"start) while [ -e hold-checks ]; do sleep 0.05; done ;;\n" +
 		"ps|rm|kill) ;;\n" +
-		"unshare) shift; \"$@\" ;;\n" +
+		"unshare) shift; [ \"$1\" = chown ] || \"$@\" ;;\n" +
 		"*) echo \"unexpected podman $*\" >&2; exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)

@@ -19,22 +19,24 @@ import (
 )
 
 const (
-	StateAbsent  = "absent"
-	StateQueued  = "queued"
-	StateRunning = "running"
-	StatePassed  = "passed"
-	StateFailed  = "failed"
-	StateError   = "error"
-	LogFile      = "log"
-	resultFile   = "result.json"
-	cachesFile   = "caches.json"
-	tailFile     = "log.tail"
-	outDir       = "out"
-	srcDir       = "src"
-	workDir      = ".work"
-	unfinished   = ".unfinished"
-	requestFile  = "request.json"
-	recordLimit  = 1 << 20
+	StateAbsent   = "absent"
+	StateQueued   = "queued"
+	StateRunning  = "running"
+	StatePassed   = "passed"
+	StateFailed   = "failed"
+	StateError    = "error"
+	LogFile       = "log"
+	resultFile    = "result.json"
+	cachesFile    = "caches.json"
+	tailFile      = "log.tail"
+	outDir        = "out"
+	srcDir        = "src"
+	sourceTree    = "src/tree"
+	workDir       = ".work"
+	unfinished    = ".unfinished"
+	requestFile   = "request.json"
+	recordLimit   = 1 << 20
+	timeoutReason = "the check ran longer than its "
 )
 
 var (
@@ -74,9 +76,10 @@ func (r Request) validate() error {
 }
 
 type CacheUse struct {
-	Path       string `json:"path"`
-	Volume     string `json:"volume"`
-	LastWriter string `json:"last_writer,omitempty"`
+	Path          string `json:"path"`
+	Volume        string `json:"volume"`
+	LastWriter    string `json:"last_writer,omitempty"`
+	UnknownWriter string `json:"unknown_writer,omitempty"`
 }
 
 type Result struct {
@@ -102,6 +105,10 @@ type Result struct {
 	Outputs          []string   `json:"outputs,omitempty"`
 }
 
+func (r Result) retryable() bool {
+	return r.State == StateError && !strings.HasPrefix(r.Reason, timeoutReason)
+}
+
 type Status struct {
 	State     string
 	Position  int
@@ -117,17 +124,18 @@ func (s Store) resultDir(repository, key string) string {
 
 func (s Store) Result(repository, key string) (Result, bool, error) {
 	var result Result
-	data, err := securefile.ReadOwnerOnly(filepath.Join(s.resultDir(repository, key), resultFile), recordLimit)
+	err := readJSON(filepath.Join(s.resultDir(repository, key), resultFile), &result)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, false, nil
-	}
-	if err == nil {
-		err = json.Unmarshal(data, &result)
 	}
 	return result, err == nil, err
 }
 
 func (s Store) Excerpt(repository, key, name string, limit int64) (string, bool, error) {
+	if limit <= 0 {
+		return "", false, errors.New("excerpt limit must be positive")
+	}
+	limit = min(limit, TailLimit)
 	path := filepath.Join(s.resultDir(repository, key), tailFile)
 	if name != LogFile {
 		if !outputShape.MatchString(name) {
@@ -152,35 +160,27 @@ func (s Store) Excerpt(repository, key, name string, limit int64) (string, bool,
 
 func (s Store) lastWriters(repository string) (map[string]string, error) {
 	writers := map[string]string{}
-	data, err := securefile.ReadOwnerOnly(filepath.Join(s.Dir, repository, cachesFile), recordLimit)
+	err := readJSON(filepath.Join(s.Dir, repository, cachesFile), &writers)
 	if errors.Is(err, os.ErrNotExist) {
-		return writers, nil
-	}
-	if err == nil {
-		err = json.Unmarshal(data, &writers)
+		err = nil
 	}
 	return writers, err
 }
 
 func (s Store) recordWriters(repository string, writers map[string]string) error {
-	data, err := json.Marshal(writers)
-	if err = errors.Join(err, s.ensureRepository(repository)); err != nil {
+	if err := s.ensureRepository(repository); err != nil {
 		return err
 	}
-	return securefile.WriteOwnerOnly(filepath.Join(s.Dir, repository, cachesFile), data)
+	return writeJSON(filepath.Join(s.Dir, repository, cachesFile), writers)
 }
 
-func (s Store) supersede(repository, key string) (string, error) {
+func (s Store) supersede(repository, key, by string) (string, error) {
 	current, now := s.resultDir(repository, key), time.Now().UTC()
 	moved := current + ".superseded-" + now.Format("20060102T150405.000000000Z")
-	note, err := json.Marshal(map[string]any{"superseded_at": now, "by": "owner"})
-	if err == nil {
-		err = securefile.WriteOwnerOnly(filepath.Join(current, "superseded.json"), note)
+	if err := writeJSON(filepath.Join(current, "superseded.json"), map[string]any{"superseded_at": now, "by": by}); err != nil {
+		return "", err
 	}
-	if err == nil {
-		err = os.Rename(current, moved)
-	}
-	if err != nil {
+	if err := os.Rename(current, moved); err != nil {
 		return "", err
 	}
 	return moved, securefile.SyncDirectory(filepath.Dir(current))
@@ -188,23 +188,32 @@ func (s Store) supersede(repository, key string) (string, error) {
 
 func (s Store) ensureRepository(repository string) error {
 	owner, _, _ := strings.Cut(repository, "/")
-	return errors.Join(securefile.EnsureOwnerOnlyDir(filepath.Join(s.Dir, owner)), securefile.EnsureOwnerOnlyDir(filepath.Join(s.Dir, repository)))
+	ownerDir := filepath.Join(s.Dir, owner)
+	if err := securefile.EnsureOwnerOnlyDir(ownerDir); err != nil {
+		return err
+	}
+	return errors.Join(securefile.EnsureOwnerOnlyDir(filepath.Join(s.Dir, repository)), securefile.SyncDirectory(s.Dir), securefile.SyncDirectory(ownerDir))
 }
 
-func (s Store) finish(work string, result Result) error {
-	data, err := json.MarshalIndent(result, "", "  ")
+func readJSON(path string, target any) error {
+	data, err := securefile.ReadOwnerOnly(path, recordLimit)
 	if err != nil {
 		return err
 	}
-	if err := securefile.WriteOwnerOnly(filepath.Join(work, resultFile), append(data, '\n')); err != nil {
+	return json.Unmarshal(data, target)
+}
+
+func writeJSON(path string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
 		return err
 	}
-	final := s.resultDir(result.Repository, result.Key)
-	if err := s.ensureRepository(result.Repository); err != nil {
+	return securefile.WriteOwnerOnly(path, append(data, '\n'))
+}
+
+func moveAttempt(from, to string) error {
+	if err := os.Rename(from, to); err != nil {
 		return err
 	}
-	if err := os.Rename(work, final); err != nil {
-		return err
-	}
-	return securefile.SyncDirectory(filepath.Dir(final))
+	return errors.Join(securefile.SyncDirectory(filepath.Dir(to)), securefile.SyncDirectory(filepath.Dir(from)))
 }

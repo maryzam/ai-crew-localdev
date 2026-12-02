@@ -121,8 +121,8 @@ func (d Definition) validate() error {
 	if len(d.Command) == 0 || len(d.Command) > commandLimit || d.Command[0] == "" || slices.ContainsFunc(d.Command, func(arg string) bool { return strings.ContainsRune(arg, 0) }) {
 		return fmt.Errorf("command must be 1 to %d arguments with a non-empty entrypoint", commandLimit)
 	}
-	if d.MemoryMiB <= 0 || d.Pids <= 0 || d.CPUs <= 0 || d.TimeoutSeconds <= 0 {
-		return errors.New("memory_mib, pids, cpus, and timeout_seconds must be positive")
+	if d.MemoryMiB <= 0 || d.Pids <= 0 || d.CPUs <= 0 || d.TimeoutSeconds <= 0 || int64(d.TimeoutSeconds) > int64((1<<63-1)/time.Second)-1 {
+		return errors.New("memory_mib, pids, cpus, and timeout_seconds must be positive and timeout_seconds must fit a duration")
 	}
 	for _, cache := range d.Caches {
 		if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || strings.ContainsAny(cache, ":,") || cache == "/" || slices.ContainsFunc(reservedRoot, func(root string) bool { return cache == root || strings.HasPrefix(cache, root+"/") }) {

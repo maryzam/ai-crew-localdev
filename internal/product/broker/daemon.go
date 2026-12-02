@@ -54,7 +54,6 @@ type Daemon struct {
 	root       *evidence.Root
 	audit      *audit
 	runtimeDir string
-	lock       *os.File
 	configDir  string
 	stateDir   string
 	upstreams  map[string]*url.URL
@@ -73,28 +72,27 @@ type Daemon struct {
 	viewStart  sync.Mutex
 }
 
-func New(registry agents.Registry) (*Daemon, error) {
+func Serve(ctx context.Context, registry agents.Registry) (err error) {
 	runtimeDir, err := paths.Runtime()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := securefile.EnsureOwnerOnlyDir(runtimeDir); err != nil {
-		return nil, err
+		return err
 	}
 	lock, err := securefile.LockDirectory(runtimeDir, 0)
 	if errors.Is(err, securefile.ErrBusy) {
-		return nil, errors.New("another broker is already running")
+		return errors.New("another broker is already running")
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
 	d, err := openDaemon(registry, runtimeDir)
 	if err != nil {
-		_ = lock.Close()
-		return nil, err
+		return err
 	}
-	d.lock = lock
-	return d, nil
+	return d.serveControl(ctx)
 }
 
 func openDaemon(registry agents.Registry, runtimeDir string) (*Daemon, error) {
@@ -136,7 +134,7 @@ func openDaemon(registry agents.Registry, runtimeDir string) (*Daemon, error) {
 	if d.githubAPI, err = url.Parse(githubAPI); err != nil {
 		return nil, fmt.Errorf("GitHub API: %w", err)
 	}
-	for _, dir := range []string{data, d.stateDir, runtimeDir} {
+	for _, dir := range []string{data, d.stateDir} {
 		if err := securefile.EnsureOwnerOnlyDir(dir); err != nil {
 			return nil, err
 		}
@@ -169,8 +167,11 @@ func (d *Daemon) startView() {
 	}()
 }
 
-func (d *Daemon) Serve(ctx context.Context) error {
-	defer func() { _ = d.lock.Close() }()
+func (d *Daemon) serveControl(ctx context.Context) (err error) {
+	defer func() {
+		err = errors.Join(err, d.checks.Close())
+		d.closeAll()
+	}()
 	socket := filepath.Join(d.runtimeDir, ControlSocketName)
 	_ = os.Remove(socket)
 	listener, err := net.Listen("unix", socket)
@@ -187,10 +188,10 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	go func() { served <- server.Serve(listener) }()
 	select {
 	case err := <-served:
-		d.closeAll()
 		return err
 	case <-ctx.Done():
 	}
+	d.checks.Stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), shutdownBudget)
 	defer cancel()
 	err = server.Shutdown(shutdown)
@@ -198,7 +199,6 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		err = server.Close()
 	}
 	<-served
-	d.closeAll()
 	return err
 }
 
@@ -467,7 +467,6 @@ func (d *Daemon) closeAll() {
 	for _, server := range servers {
 		d.closeServer(server, "run.broker_disconnected", "broker stopped")
 	}
-	d.checks.Close()
 }
 
 func (d *Daemon) modelHandler(run, agent string, admission modelproxy.Admission) (http.Handler, string) {
