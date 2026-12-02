@@ -19,24 +19,23 @@ import (
 )
 
 const (
-	StateAbsent   = "absent"
-	StateQueued   = "queued"
-	StateRunning  = "running"
-	StatePassed   = "passed"
-	StateFailed   = "failed"
-	StateError    = "error"
-	LogFile       = "log"
-	resultFile    = "result.json"
-	cachesFile    = "caches.json"
-	tailFile      = "log.tail"
-	outDir        = "out"
-	srcDir        = "src"
-	sourceTree    = "src/tree"
-	workDir       = ".work"
-	unfinished    = ".unfinished"
-	requestFile   = "request.json"
-	recordLimit   = 1 << 20
-	timeoutReason = "the check ran longer than its "
+	StateAbsent  = "absent"
+	StateQueued  = "queued"
+	StateRunning = "running"
+	StatePassed  = "passed"
+	StateFailed  = "failed"
+	StateError   = "error"
+	LogFile      = "log"
+	resultFile   = "result.json"
+	cachesFile   = "caches.json"
+	tailFile     = "log.tail"
+	outDir       = "out"
+	srcDir       = "src"
+	sourceTree   = "src/tree"
+	workDir      = ".work"
+	unfinished   = ".unfinished"
+	requestFile  = "request.json"
+	recordLimit  = 1 << 20
 )
 
 var (
@@ -95,6 +94,7 @@ type Result struct {
 	State            string     `json:"state"`
 	ExitCode         int        `json:"exit_code"`
 	Reason           string     `json:"reason,omitempty"`
+	Retryable        bool       `json:"retryable,omitempty"`
 	Started          time.Time  `json:"started"`
 	Finished         time.Time  `json:"finished"`
 	Caches           []CacheUse `json:"caches,omitempty"`
@@ -106,7 +106,13 @@ type Result struct {
 }
 
 func (r Result) retryable() bool {
-	return r.State == StateError && !strings.HasPrefix(r.Reason, timeoutReason)
+	return r.State == StateError && r.Retryable
+}
+
+type checkTimeout struct{ budget time.Duration }
+
+func (t checkTimeout) Error() string {
+	return fmt.Sprintf("the check ran longer than its %s budget and was stopped", t.budget)
 }
 
 type Status struct {
@@ -131,16 +137,13 @@ func (s Store) Result(repository, key string) (Result, bool, error) {
 	return result, err == nil, err
 }
 
-func (s Store) Excerpt(repository, key, name string, limit int64) (string, bool, error) {
+func (s Store) excerpt(repository, key, name string, limit int64) (string, bool, error) {
 	if limit <= 0 {
 		return "", false, errors.New("excerpt limit must be positive")
 	}
 	limit = min(limit, TailLimit)
 	path := filepath.Join(s.resultDir(repository, key), tailFile)
 	if name != LogFile {
-		if !outputShape.MatchString(name) {
-			return "", false, fmt.Errorf("output %q is not a valid output name", name)
-		}
 		path = filepath.Join(s.resultDir(repository, key), outDir, name)
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -177,13 +180,11 @@ func (s Store) recordWriters(repository string, writers map[string]string) error
 func (s Store) supersede(repository, key, by string) (string, error) {
 	current, now := s.resultDir(repository, key), time.Now().UTC()
 	moved := current + ".superseded-" + now.Format("20060102T150405.000000000Z")
-	if err := writeJSON(filepath.Join(current, "superseded.json"), map[string]any{"superseded_at": now, "by": by}); err != nil {
-		return "", err
-	}
 	if err := os.Rename(current, moved); err != nil {
 		return "", err
 	}
-	return moved, securefile.SyncDirectory(filepath.Dir(current))
+	err := writeJSON(filepath.Join(moved, "superseded.json"), map[string]any{"superseded_at": now, "by": by})
+	return moved, errors.Join(err, securefile.SyncDirectory(filepath.Dir(current)))
 }
 
 func (s Store) ensureRepository(repository string) error {
@@ -209,11 +210,4 @@ func writeJSON(path string, value any) error {
 		return err
 	}
 	return securefile.WriteOwnerOnly(path, append(data, '\n'))
-}
-
-func moveAttempt(from, to string) error {
-	if err := os.Rename(from, to); err != nil {
-		return err
-	}
-	return errors.Join(securefile.SyncDirectory(filepath.Dir(to)), securefile.SyncDirectory(filepath.Dir(from)))
 }

@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	rawOutDir       = "container-out"
+	rawDir          = "raw"
+	rawOutDir       = "raw/out"
 	outputScanLimit = 4096
 )
 

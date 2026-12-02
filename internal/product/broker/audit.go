@@ -55,7 +55,7 @@ func (a *audit) chargeCheck(run, event string, data any) error {
 
 func (a *audit) replayCheck(run, event, execution string, data any) error {
 	return a.write(func() error {
-		return a.root.ReplayCheckAudit(run, event, execution, data, max(a.runBudget, DefaultRunAuditBudget))
+		return a.root.ReplayCheckAudit(run, event, execution, data)
 	})
 }
 

@@ -10,13 +10,14 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 )
 
 const attemptFile = "attempt.json"
 
 type attempt struct {
 	Request   Request `json:"request"`
-	Container string  `json:"container,omitempty"`
 	Result    *Result `json:"result,omitempty"`
 	Abandoned string  `json:"abandoned,omitempty"`
 }
@@ -32,28 +33,13 @@ func (j *job) event() event {
 func (r *Runner) run(j *job) error {
 	request := j.Request
 	result := &Result{Execution: j.execution, Key: request.Key(), Repository: request.Repository, Check: request.Check, DefinitionSHA256: request.Definition.Digest(), Definition: request.Definition,
-		Head: request.Head, Base: request.Base, Run: request.Run, Started: time.Now().UTC()}
-	if err := os.Mkdir(filepath.Join(j.work, srcDir), 0o700); err != nil {
-		return r.finish(j, result, 0, err)
-	}
-	prepare, cancel := context.WithTimeout(r.ctx, prepareBudget)
-	err := j.materialize(prepare, filepath.Join(j.work, sourceTree))
-	if err == nil {
-		result.SourceBytes, err = measureSource(prepare, j.work)
-	}
-	cancel()
-	if r.ctx.Err() != nil {
-		return r.abandon(j, "the broker stopped during source preparation", false)
-	}
-	if err != nil {
-		return r.finish(j, result, 0, fmt.Errorf("prepare source: %w", err))
-	}
+		Head: request.Head, Base: request.Base, Run: request.Run, Started: time.Now().UTC(), SourceBytes: j.sourceBytes}
 	exit, outcome, pending := r.execute(j, result)
 	if pending != nil {
 		return pending
 	}
 	if r.ctx.Err() != nil {
-		return r.abandon(j, "the broker stopped while the check was active", false)
+		return r.abandon(j, "the broker stopped while the check was active")
 	}
 	return r.finish(j, result, exit, outcome)
 }
@@ -94,7 +80,8 @@ func (r *Runner) finish(j *job, result *Result, exit int, outcome error) error {
 	result.ExitCode, result.Finished = exit, time.Now().UTC()
 	switch {
 	case outcome != nil:
-		result.State, result.Reason = StateError, outcome.Error()
+		var timedOut checkTimeout
+		result.State, result.Reason, result.Retryable = StateError, outcome.Error(), !errors.As(outcome, &timedOut)
 	case exit != 0:
 		result.State = StateFailed
 	default:
@@ -104,10 +91,10 @@ func (r *Runner) finish(j *job, result *Result, exit int, outcome error) error {
 	if err := j.save(); err != nil {
 		return err
 	}
-	return r.finalize(j, false)
+	return r.finalize(j)
 }
 
-func (r *Runner) abandon(j *job, reason string, replay bool) error {
+func (r *Runner) abandon(j *job, reason string) error {
 	if err := r.cleanWorkspace(j); err != nil {
 		return err
 	}
@@ -115,10 +102,10 @@ func (r *Runner) abandon(j *job, reason string, replay bool) error {
 	if err := j.save(); err != nil {
 		return err
 	}
-	return r.finalize(j, replay)
+	return r.finalize(j)
 }
 
-func (r *Runner) finalize(j *job, replay bool) error {
+func (r *Runner) finalize(j *job) error {
 	name, data := "check.abandoned", j.event()
 	data.Reason = j.Abandoned
 	if result := j.Result; result != nil {
@@ -127,13 +114,7 @@ func (r *Runner) finalize(j *job, replay bool) error {
 			return err
 		}
 	}
-	var err error
-	if replay {
-		err = r.options.Replay(j.Request.Run, name, j.execution, data)
-	} else {
-		err = r.options.Record(j.Request.Run, name, data)
-	}
-	if err != nil {
+	if err := r.options.Replay(j.Request.Run, name, j.execution, data); err != nil {
 		return fmt.Errorf("record %s for check %s: %w", name, j.execution, err)
 	}
 	destination := filepath.Join(r.options.Store.Dir, unfinished, j.execution)
@@ -143,14 +124,14 @@ func (r *Runner) finalize(j *job, replay bool) error {
 		}
 		destination = r.options.Store.resultDir(result.Repository, result.Key)
 	}
-	if err := moveAttempt(j.work, destination); err != nil || replay {
+	if err := os.Rename(j.work, destination); err != nil {
 		return err
 	}
-	return r.prune()
+	return errors.Join(securefile.SyncDirectory(filepath.Dir(destination)), securefile.SyncDirectory(filepath.Dir(j.work)))
 }
 
 func (r *Runner) cleanWorkspace(j *job) error {
-	return r.removeTrees(filepath.Join(j.work, srcDir), filepath.Join(j.work, rawOutDir))
+	return r.discard(filepath.Join(j.work, srcDir), filepath.Join(j.work, rawDir))
 }
 
 func (r *Runner) cacheVolume(repository, path string) string {
@@ -159,7 +140,7 @@ func (r *Runner) cacheVolume(repository, path string) string {
 }
 
 func (r *Runner) recover() error {
-	ctx, cancel := context.WithTimeout(context.Background(), podmanBudget)
+	ctx, cancel := context.WithTimeout(r.ctx, podmanBudget)
 	defer cancel()
 	entries, err := os.ReadDir(filepath.Join(r.options.Store.Dir, workDir))
 	if err != nil {
@@ -169,7 +150,7 @@ func (r *Runner) recover() error {
 		return err
 	}
 	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
+		if err := r.ctx.Err(); err != nil {
 			return err
 		}
 		execution := entry.Name()
@@ -182,14 +163,13 @@ func (r *Runner) recover() error {
 		}
 		switch {
 		case j.Request.Run == "":
-			err = r.cleanWorkspace(j)
-			if err == nil {
-				err = moveAttempt(j.work, filepath.Join(r.options.Store.Dir, unfinished, execution))
+			if err = r.cleanWorkspace(j); err == nil {
+				err = os.Rename(j.work, filepath.Join(r.options.Store.Dir, unfinished, execution))
 			}
 		case j.Result != nil || j.Abandoned != "":
-			err = r.finalize(j, true)
+			err = r.finalize(j)
 		default:
-			err = r.abandon(j, "the broker stopped before the check finished", true)
+			err = r.abandon(j, "the broker stopped before the check finished")
 		}
 		if err != nil {
 			return err
@@ -212,18 +192,12 @@ func (r *Runner) removeLeftovers(ctx context.Context, entries []os.DirEntry) err
 			continue
 		}
 		fields := strings.SplitN(line, " ", 6)
-		if len(fields) < 3 || !containerID.MatchString(fields[0]) {
+		if len(fields) != 6 || !containerID.MatchString(fields[0]) {
 			return fmt.Errorf("podman returned invalid check container identity: %q", line)
 		}
 		id, execution, run := fields[0], fields[1], fields[2]
-		if !work[execution] && run != "" {
-			if execution == "" {
-				execution = id
-			}
-			data := event{Execution: execution, Reason: "the broker restarted while the check ran"}
-			if len(fields) == 6 {
-				data.Key, data.Check, data.Head = fields[3], fields[4], fields[5]
-			}
+		if !work[execution] {
+			data := event{Execution: execution, Key: fields[3], Check: fields[4], Head: fields[5], Reason: "the broker restarted while the check ran"}
 			if err := r.options.Replay(run, "check.abandoned", execution, data); err != nil {
 				return err
 			}
@@ -238,19 +212,13 @@ func (r *Runner) removeLeftovers(ctx context.Context, entries []os.DirEntry) err
 func (j *job) load() error {
 	err := readJSON(filepath.Join(j.work, attemptFile), &j.attempt)
 	if errors.Is(err, os.ErrNotExist) {
-		err = readJSON(filepath.Join(j.work, requestFile), &j.Request)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+		return nil
 	}
 	if err != nil {
 		return err
 	}
 	if err := j.Request.validate(); err != nil {
 		return err
-	}
-	if j.Container != "" && j.Container != containerPrefix+j.execution && !containerID.MatchString(j.Container) {
-		return fmt.Errorf("invalid container identity for check %s", j.execution)
 	}
 	if result := j.Result; result != nil && (result.Repository != j.Request.Repository || result.Key != j.Request.Key() || result.Execution != j.execution) {
 		return fmt.Errorf("result does not match check attempt %s", j.execution)

@@ -185,7 +185,8 @@ func startHost(t *testing.T) *host {
 		"inspect) { read -r src; read -r out; } <\"check-$5\"; " +
 		"printf '{\"HostConfig\":{\"PidMode\":\"private\",\"IpcMode\":\"private\",\"UTSMode\":\"private\",\"NetworkMode\":\"none\"},\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"%s\",\"Destination\":\"/src\"},{\"Type\":\"bind\",\"Source\":\"%s\",\"Destination\":\"/out\"}]}' \"$src\" \"$out\" ;;\n" +
 		"start) while [ -e hold-checks ]; do sleep 0.05; done ;;\n" +
-		"ps|rm|kill) ;;\n" +
+		"ps) [ -e ps-fails ] && { echo \"Error: database is locked\" >&2; exit 125; }; exit 0 ;;\n" +
+		"rm|kill) ;;\n" +
 		"unshare) shift; [ \"$1\" = chown ] || \"$@\" ;;\n" +
 		"*) echo \"unexpected podman $*\" >&2; exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {

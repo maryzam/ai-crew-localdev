@@ -61,6 +61,12 @@ func TestCheckRetentionPrunesOldArtifactsAndKeepsEvidence(t *testing.T) {
 		!strings.Contains(string(records[2]), "example/demo/key.superseded-1/log") {
 		t.Fatalf("retention evidence = %s, %v", records, err)
 	}
+	if err := r.PruneCheckArtifacts(checks, 5); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := r.Records(checkPruningJournal, 1<<20); err != nil || len(again) != len(records) {
+		t.Fatalf("a sweep within budget wrote retention records: %d, %v", len(again), err)
+	}
 }
 
 func TestCheckRetentionKeepsArtifactsWhenAuditCannotBeWritten(t *testing.T) {

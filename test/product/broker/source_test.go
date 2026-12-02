@@ -51,11 +51,8 @@ func (s *checkSources) commit(branch, content string) string {
 }
 
 func (s *checkSources) materialize(head, base string) (string, error) {
-	source := gateway.Source{Repository: "example/demo", Prefix: "ai/run-a/", Head: head, Base: base, Dest: filepath.Join(s.t.TempDir(), "src")}
-	if err := s.gateway.Eligible(context.Background(), source, true); err != nil {
-		return source.Dest, err
-	}
-	return source.Dest, s.gateway.Materialize(context.Background(), source)
+	dest := filepath.Join(s.t.TempDir(), "src")
+	return dest, s.gateway.Materialize(context.Background(), gateway.Source{Repository: "example/demo", Prefix: "ai/run-a/", Head: head, Base: base, Dest: dest})
 }
 
 func TestCheckSourceHoldsOnlyAPushedCommitUnderTheRunsPrefix(t *testing.T) {
@@ -92,26 +89,7 @@ func TestCheckSourceHoldsOnlyAPushedCommitUnderTheRunsPrefix(t *testing.T) {
 	if _, err := s.materialize(removed, head); err != nil {
 		t.Fatalf("a pushed head was refused before its branch was deleted: %v", err)
 	}
-	eligible := func(head, prefix string, refresh bool) error {
-		return s.gateway.Eligible(context.Background(), gateway.Source{Repository: "example/demo", Prefix: prefix, Head: head}, refresh)
-	}
-	if err := eligible(removed, "ai/run-a/", false); err != nil {
-		t.Fatalf("a pushed head is not eligible from the mirror: %v", err)
-	}
-	if err := eligible(head, "ai/run-b/", false); err == nil {
-		t.Fatal("another run's prefix made a head eligible")
-	}
 	git(t, s.remote, "update-ref", "-d", "refs/heads/ai/run-a/temporary")
-	if eligible(removed, "ai/run-a/", true) == nil || eligible(removed, "ai/run-a/", false) == nil {
-		t.Fatal("a head whose branch was deleted stayed eligible after the mirror was refreshed")
-	}
-	unfetched, err := gateway.New(gateway.Options{Dir: filepath.Join(t.TempDir(), "gateway"), Remote: &url.URL{Scheme: "file", Path: filepath.Dir(filepath.Dir(s.remote))}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if unfetched.Eligible(context.Background(), gateway.Source{Repository: "example/demo", Prefix: "ai/run-a/", Head: head}, false) == nil {
-		t.Fatal("a head was eligible from a mirror the host never fetched")
-	}
 
 	occupied := filepath.Join(t.TempDir(), "src")
 	if err := os.MkdirAll(occupied, 0o700); err != nil || os.WriteFile(filepath.Join(occupied, "kept"), nil, 0o600) != nil {

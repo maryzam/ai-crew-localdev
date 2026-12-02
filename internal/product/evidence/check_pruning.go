@@ -47,6 +47,9 @@ func (r *Root) PruneCheckArtifacts(directory string, budget int64) error {
 			}
 		}
 	}
+	if total <= budget {
+		return nil
+	}
 	sortPrunables(items)
 	if err := r.Append(checkPruningJournal, map[string]any{"time": time.Now().UTC(), "artifact_bytes": total, "budget_bytes": budget}); err != nil {
 		return err

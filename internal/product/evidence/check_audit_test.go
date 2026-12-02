@@ -15,7 +15,7 @@ func TestCheckAuditReplayIsIdempotentAndRejectsConflictingEvidence(t *testing.T)
 	if err := root.AppendAudit("run-a", "check.finished", data); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.ReplayCheckAudit("run-a", "check.finished", data["execution"], data, 1<<20); err != nil {
+	if err := root.ReplayCheckAudit("run-a", "check.finished", data["execution"], data); err != nil {
 		t.Fatal(err)
 	}
 	dir, err := root.RunDir("run-a")
@@ -31,7 +31,7 @@ func TestCheckAuditReplayIsIdempotentAndRejectsConflictingEvidence(t *testing.T)
 		t.Fatalf("replayed audit has %d records, %v", count, err)
 	}
 	data["state"] = "failed"
-	if err := root.ReplayCheckAudit("run-a", "check.finished", data["execution"], data, 1<<20); err == nil {
+	if err := root.ReplayCheckAudit("run-a", "check.finished", data["execution"], data); err == nil {
 		t.Fatal("recovery accepted a conflicting outcome")
 	}
 }

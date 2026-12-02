@@ -129,7 +129,7 @@ func writeProbe(dest string) error {
 
 func (h *checkHost) start(request checks.Request) checks.Status {
 	h.t.Helper()
-	status, err := h.runner.Request(request, func(_ context.Context, dest string) error { return writeProbe(dest) })
+	status, err := h.runner.Request(context.Background(), request, func(_ context.Context, dest string) error { return writeProbe(dest) })
 	if err != nil {
 		h.t.Fatalf("request %s: %v", request.Check, err)
 	}
@@ -324,7 +324,7 @@ func TestRequestsReserveQueueRoomBeforeCopyingSources(t *testing.T) {
 			if serial%2 == 1 {
 				request = h.request("example/demo", "other", checks.Definition{Command: []string{"true"}})
 			}
-			if _, err := h.runner.Request(request, slowCopy); err != nil {
+			if _, err := h.runner.Request(context.Background(), request, slowCopy); err != nil {
 				refused.Add(1)
 			} else {
 				accepted.Add(1)
@@ -332,7 +332,7 @@ func TestRequestsReserveQueueRoomBeforeCopyingSources(t *testing.T) {
 		}()
 	}
 	requests.Wait()
-	if copies.Load() != 0 || refused.Load() < 20-checks.DefaultQueue-9 {
+	if copies.Load() != checks.DefaultQueue || refused.Load() < 20-checks.DefaultQueue-9 {
 		t.Fatalf("concurrent requests copied %d sources and were refused %d times; the queue holds %d", copies.Load(), refused.Load(), checks.DefaultQueue)
 	}
 	if status, err := h.runner.Status(same); err != nil || status.State != checks.StateQueued {
@@ -463,7 +463,7 @@ func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
 				}
 				t.Fatalf("the container did not write its ready marker: %q", log)
 			}
-			info, err := os.Stat(filepath.Join(filepath.Dir(ready[0]), "container-out"))
+			info, err := os.Stat(filepath.Join(filepath.Dir(ready[0]), "raw", "out"))
 			if err != nil {
 				t.Fatal(err)
 			}

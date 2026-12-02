@@ -13,7 +13,6 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/gateway"
-	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 )
 
 const (
@@ -62,8 +61,11 @@ func (d *Daemon) openChecks(evidencePath, data string) error {
 		Store: checks.Store{Dir: directory}, Namespace: "ai-crew-" + hex.EncodeToString(namespace[:4]), Charge: d.audit.chargeCheck, Record: d.audit.run, Replay: d.audit.replayCheck,
 		Prune: func() error { return d.root.PruneCheckArtifacts(directory, evidence.CheckArtifactBudget) },
 	})
+	if err != nil {
+		return err
+	}
 	d.checks = runner
-	return err
+	return nil
 }
 
 func (c *checkAccess) routes(mux *http.ServeMux) {
@@ -83,10 +85,6 @@ func (c *checkAccess) request(w http.ResponseWriter, r *http.Request) (checks.Re
 	return request, true
 }
 
-func (c *checkAccess) source(request checks.Request) gateway.Source {
-	return gateway.Source{Repository: request.Repository, Prefix: c.spec.Branch, Head: request.Head, Base: request.Base}
-}
-
 func (c *checkAccess) serveRequest(w http.ResponseWriter, r *http.Request) {
 	request, ok := c.request(w, r)
 	if !ok {
@@ -94,30 +92,28 @@ func (c *checkAccess) serveRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), checkAdmissionBudget)
 	defer cancel()
-	source := c.source(request)
-	status, err := c.daemon.checks.Admission(request)
-	inFlight := status.State == checks.StateQueued || status.State == checks.StateRunning
-	if err == nil && !inFlight {
-		var token github.Token
-		token, _, err = c.github.obtain(ctx, "github.token_held")
-		source.ReadToken = token.Value
-	}
-	if err == nil {
-		err = c.daemon.gateway.Eligible(ctx, source, !inFlight)
-	}
-	if err == nil {
-		source.ReadToken = ""
-		status, err = c.daemon.checks.Request(request, func(work context.Context, dest string) error {
-			source.Dest = dest
-			return c.daemon.gateway.Materialize(work, source)
-		})
-	}
+	status, err := c.daemon.checks.Request(ctx, request, func(work context.Context, dest string) error {
+		return c.materialize(work, request, dest)
+	})
 	c.answer(w, request, status, err, true)
+}
+
+func (c *checkAccess) materialize(ctx context.Context, request checks.Request, dest string) error {
+	token, _, err := c.github.obtain(ctx, "github.token_held")
+	if err != nil {
+		return err
+	}
+	err = c.daemon.gateway.Materialize(ctx, gateway.Source{Repository: request.Repository, Prefix: c.spec.Branch, Head: request.Head, Base: request.Base, ReadToken: token.Value, Dest: dest})
+	var refused gateway.Refusal
+	if errors.As(err, &refused) {
+		return checks.Refusal{Reason: refused.Reason}
+	}
+	return err
 }
 
 func (c *checkAccess) serveStatus(w http.ResponseWriter, r *http.Request) {
 	if request, ok := c.request(w, r); ok {
-		status, err := c.readable(r.Context(), request)
+		status, err := c.daemon.checks.Status(request)
 		c.answer(w, request, status, err, false)
 	}
 }
@@ -127,7 +123,7 @@ func (c *checkAccess) serveExcerpt(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	status, err := c.readable(r.Context(), request)
+	status, err := c.daemon.checks.Status(request)
 	if err == nil && status.Result == nil {
 		err = checks.Refusal{Reason: "this check has no result for this head and base yet"}
 	}
@@ -144,24 +140,12 @@ func (c *checkAccess) serveExcerpt(w http.ResponseWriter, r *http.Request) {
 	writeCheckReply(w, http.StatusOK, reply)
 }
 
-func (c *checkAccess) readable(ctx context.Context, request checks.Request) (checks.Status, error) {
-	status, err := c.daemon.checks.Status(request)
-	if err != nil || status.State == checks.StateAbsent {
-		return status, err
-	}
-	if err := c.daemon.gateway.Eligible(ctx, c.source(request), false); err != nil {
-		return checks.Status{}, err
-	}
-	return status, nil
-}
-
 func (c *checkAccess) answer(w http.ResponseWriter, request checks.Request, status checks.Status, err error, audited bool) {
-	var stale gateway.Refusal
 	var refused checks.Refusal
 	evidence := map[string]string{"check": bounded(request.Check, checkFieldLimit), "head": bounded(request.Head, checkFieldLimit), "base": bounded(request.Base, checkFieldLimit)}
 	switch {
-	case errors.As(err, &stale) || errors.As(err, &refused):
-		evidence["reason"] = stale.Reason + refused.Reason
+	case errors.As(err, &refused):
+		evidence["reason"] = refused.Reason
 		if recorded := c.record(audited, "check.refused", evidence); recorded != nil {
 			writeCheckFailure(w, http.StatusServiceUnavailable, request, auditFailure)
 			return
@@ -225,6 +209,9 @@ func encodeCheckReply(reply checkReply) []byte {
 		} else {
 			high = keep - 1
 		}
+	}
+	if len(best) >= CheckReplyLimit {
+		best, _ = json.Marshal(checkReply{State: reply.State, Execution: reply.Execution, Truncated: true})
 	}
 	return append(best, '\n')
 }
