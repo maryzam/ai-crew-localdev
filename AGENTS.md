@@ -11,6 +11,7 @@ Keep changes small, secure, and easy to verify.
 - Give every operational tradeoff a measurable budget, emitted evidence, and a deterministic failure policy. Security and governance paths fail closed.
 - Persist governance configuration and audit evidence atomically and durably. Never silently discard audit evidence.
 - Do not hard-wrap prose or break text at arbitrary column widths. Keep each paragraph and list item on one source line so text remains readable and token-efficient.
+- Durable docs record only what code cannot: purpose, trust boundaries, invariants with the proof that holds each, and decisions or accepted risks with their reasons. Never restate what code defines (flags, limits, formats, paths, field or event lists) or how work was split (PRs, commits, steps); build plans belong in PR descriptions. When a change makes a doc statement wrong, generalize or delete it instead of copying the new detail in. `scripts/check-docs-intent.sh` rejects PR, issue, commit, and date references and caps design notes in `docs/` at 800 words.
 - Do not add version, revision date, or status metadata to durable documentation. Git history records versions and dates; repository, branch, and pull request state communicate document status.
 - Run focused checks first. Use ai-agent check for noisy commands.
 - Put stable team rules here. Put detailed procedures in docs or skills.

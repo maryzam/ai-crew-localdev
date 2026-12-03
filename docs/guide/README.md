@@ -2,10 +2,13 @@
 
 For people running Claude Code or Codex with `ai`.
 
-| Doc | What's in it |
-|-----|--------------|
-| [Running Agents with `ai`](ai.md) | Start here: host setup, acceptance, `ai init`, `ai up`, publishing through the host, and evidence |
-| [Agent Login](login.md) | `ai login claude` and `ai login codex`: broker-held subscription logins, generations, and their evidence |
-| [Telemetry and Wire Capture](telemetry.md) | `ai logs` and `ai capture`: run evidence, usage, cache, and full request and response capture |
+| Guide | When |
+|---|---|
+| [Running agents](ai.md) | Every day: commands, what agents can reach, troubleshooting |
+| [Host setup](setup.md) | Once per machine: install, logins, GitHub, AWS, acceptance |
+| [Project setup](project.md) | Once per project: `ai init` and approved files |
+| [Checks](checks.md) | Approving checks and running them from a task |
+| [Agent login](login.md) | `ai login`: what it stores and what success means |
+| [Telemetry and wire capture](telemetry.md) | `ai logs`, `ai capture`, evidence and its limits |
 
-The design, its accepted risks, and the proofs it must pass are in the [pivot proposal](../../pivot_proposal.md).
+Why it works the way it does: the [pivot proposal](../../pivot_proposal.md) for the overall design and its accepted risks, and the design notes on [check containers](../check-containers.md), [telemetry collection](../telemetry-collection.md) and [raw body capture](../spikes/raw-body-capture.md).
