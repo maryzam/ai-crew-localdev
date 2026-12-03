@@ -98,7 +98,7 @@ ai check run <name> [head]       in the task container: start a check of a pushe
 ai check rerun <execution>       on the host: set a stored result aside so the next request runs the check again
 ```
 
-`ai check run` does not wait. It prints one JSON line of at most 4 KiB with the check, head, state, execution, exit code, reason, duration, summary and, for a failed check, the end of its log, and exits 0 when the check passed, 75 while it is running or busy, and 1 when it failed, timed out, hit a host error or was refused. Running the same command again polls: it joins the running execution or returns the stored result.
+`ai check run` does not wait. It prints one JSON line of at most 4 KiB with the check, head, state, execution, exit code, reason, duration, summary and, for a check that did not pass, the end of its log, and exits 0 when the check passed, 75 while it is running or busy, and 1 when it failed, timed out, hit a host error, was abandoned by a broker restart or was refused. Running the same command again polls: it joins the running execution or returns the stored result. A host error or an abandoned check is reported once; the next run of the command starts the check again.
 
 Only a commit pushed through the host to a branch under the run's prefix is eligible. One check runs at a time on the host, so a request for another check gets `busy` and should be retried later. A pass, a failure and a timeout are final for the repository, check, definition and head; `ai check rerun` with the execution from the reply sets one aside and is recorded in the audit of the run that produced it. Full logs stay on the host under `evidence/checks/`. [The design note](../check-containers.md) has the details.
 

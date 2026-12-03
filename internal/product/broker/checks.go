@@ -108,7 +108,7 @@ func (d *Daemon) serveCheck(spec RunSpec) http.HandlerFunc {
 		case err != nil:
 			code := http.StatusBadGateway
 			answer.State, answer.Reason = checks.StateError, checkFailure
-			if d.audit.run(spec.Run, "check.failed", map[string]string{"check": answer.Check, "head": answer.Head, "reason": err.Error()}) != nil {
+			if d.audit.charged(spec.Run, "check.failed", map[string]string{"check": answer.Check, "head": answer.Head, "reason": err.Error()}) != nil {
 				code, answer.State, answer.Reason = http.StatusServiceUnavailable, "unavailable", auditFailure
 			}
 			writeCheck(w, code, answer)
@@ -132,7 +132,7 @@ func (d *Daemon) checkResult(answer checkReply, status checks.Status) checkReply
 	}
 	answer.ExitCode, answer.Reason, answer.Summary = result.ExitCode, result.Reason, result.Summary
 	answer.DurationMS = result.Finished.Sub(result.Started).Milliseconds()
-	if slices.Contains([]string{checks.StateFailed, checks.StateTimeout, checks.StateError}, result.State) {
+	if slices.Contains([]string{checks.StateFailed, checks.StateTimeout, checks.StateError, checks.StateAbandoned}, result.State) {
 		var err error
 		answer.Log, answer.Truncated, err = d.checks.Tail(result.Execution, CheckReplyLimit)
 		answer.Truncated = answer.Truncated || err != nil
