@@ -166,7 +166,8 @@ func startHost(t *testing.T) *host {
 	if err := os.WriteFile(certificate, pemBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\ncd \"" + base + "\"\ncase \"$1\" in\n" +
+	script := "#!/bin/sh\ncd \"" + base + "\"\n" +
+		"[ \"$1 $2 $CONTAINERS_CONF\" = \"--remote=false --default-mounts-file=/dev/null /dev/null\" ] || { echo \"podman without the locked configuration: $*\" >&2; exit 2; }\nshift 2\ncase \"$1\" in\n" +
 		"container) case \"$6\" in missing*) echo \"Error: no such container $6\" >&2; exit 125 ;; esac\n" +
 		"  [ -e \"removed-$6\" ] && { echo \"Error: no such container \\\"$6\\\"\" >&2; exit 125; }\n" +
 		"  [ -e inspect-fails ] && { echo \"Error: database is locked\" >&2; exit 125; }\n" +
@@ -578,7 +579,7 @@ func TestRestartedBrokerRebindsARunOnlyToItsRecordedRunningContainer(t *testing.
 func TestLostContainerWatchOrInterruptNeverEndsARunWhoseContainerStillRuns(t *testing.T) {
 	h := startHost(t)
 	registration := h.bound("run-a", "container-a")
-	if out, err := exec.Command("pkill", "-INT", "-f", filepath.Join(h.podman, "podman")+" events --since 1.000000000 --filter container=id-container-a-").CombinedOutput(); err != nil {
+	if out, err := exec.Command("pkill", "-INT", "-f", filepath.Join(h.podman, "podman")+" --remote=false --default-mounts-file=/dev/null events --since 1.000000000 --filter container=id-container-a-").CombinedOutput(); err != nil {
 		t.Fatalf("interrupt the container watch: %v %s", err, out)
 	}
 	audit := filepath.Join(h.evidence, "runs", "run-a", evidence.AuditFile)
@@ -648,7 +649,7 @@ func TestRunsNeedAContainerEventLogAndTheirWatchesDieWithTheBroker(t *testing.T)
 	if err := h.client.BindContainer(context.Background(), "run-a", "container-a"); err != nil {
 		t.Fatal(err)
 	}
-	watcher := filepath.Join(h.podman, "podman") + " events"
+	watcher := filepath.Join(h.podman, "podman") + " --remote=false --default-mounts-file=/dev/null events"
 	if err := exec.Command("pgrep", "-f", watcher).Run(); err != nil {
 		t.Fatal("no container watch is running")
 	}

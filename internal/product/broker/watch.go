@@ -5,12 +5,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/podman"
 )
 
 const watchDetailLimit = 512
@@ -35,7 +36,7 @@ func (d *Daemon) watchContainer(bound containerBinding) (*containerWatch, error)
 	}
 	since := fmt.Sprintf("%d.%09d", started/int64(time.Second), started%int64(time.Second))
 	ctx, cancel := context.WithCancel(context.Background())
-	events := exec.CommandContext(ctx, "podman", "events", "--since", since, "--filter", "container="+bound.ID, "--filter", "event=died", "--filter", "event=remove", "--format", "{{.Status}}")
+	events := podman.Container(ctx, "events", "--since", since, "--filter", "container="+bound.ID, "--filter", "event=died", "--filter", "event=remove", "--format", "{{.Status}}")
 	events.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	var stderr bytes.Buffer
 	events.Stderr = &stderr
@@ -76,7 +77,7 @@ func (d *Daemon) requireEventLog() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), inspectBudget)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "podman", "info", "--format", "{{.Host.EventLogger}}").Output()
+	out, err := podman.Container(ctx, "info", "--format", "{{.Host.EventLogger}}").Output()
 	if logger := strings.TrimSpace(string(out)); err != nil || (logger != "journald" && logger != "file") {
 		return fmt.Errorf("podman must record container events (events_logger journald or file, found %q): %v", logger, err)
 	}
@@ -88,7 +89,7 @@ func inspectContainer(container string) (containerBinding, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), inspectBudget)
 	defer cancel()
 	var stderr bytes.Buffer
-	inspect := exec.CommandContext(ctx, "podman", "container", "inspect", "--format", "{{.Id}} {{.State.Running}} {{.State.StartedAt.UnixNano}}", "--", container)
+	inspect := podman.Container(ctx, "container", "inspect", "--format", "{{.Id}} {{.State.Running}} {{.State.StartedAt.UnixNano}}", "--", container)
 	inspect.Stderr = &stderr
 	out, err := inspect.Output()
 	if err != nil && strings.Contains(stderr.String(), "no such container") {

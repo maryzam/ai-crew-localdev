@@ -9,6 +9,7 @@
 - Model requests carry a placeholder; the broker swaps in your subscription login, which never enters the container.
 - GitHub reads use a short-lived read-only token for the project's repository. `git push`, `gh pr create`, `gh pr edit`, and `gh pr comment` are performed by the host, only for branches under `ai/<task>/` and the draft pull request of such a branch.
 - AWS access is a 15-minute read-only session for the project's role.
+- Task containers and image builds ignore Podman's `containers.conf`, its overrides, `CONTAINER_HOST`, and `mounts.conf`, so host settings cannot add environment variables, volumes, or a remote engine. The container starts with no host proxy variables.
 - Every credential release and host action is written to the run's audit before it happens. Native telemetry is stored locally, with counters for refused or lost data.
 
 ## Before you start
@@ -99,6 +100,9 @@ Traces also appear in a local Phoenix at <http://127.0.0.1:6006>, which the brok
 |---|---|
 | `no supported agent` or `is not a supported agent here` | Run `ai login <agent>`, then `make v0-acceptance`; the agent is launched only once its line is in `supported-agents`. |
 | `already runs for this checkout` | One task container runs per checkout. Attach with the same `--task` label, or use another clone or worktree. |
+| `was started without AI Crew's isolation` | The running task container predates `ai up` ignoring host Podman settings. Run the `podman stop` command shown; the next `ai up` replaces it. |
+| `refusing to build: the host proxy variable` | Image builds pass your proxy variables to build steps, which could copy them into the image, so a proxy URL with a user name or password is refused. Point the named variable at a proxy without credentials, or unset it, for `ai up`. |
+| `start task container with Podman's containers.conf ignored` | Podman settings that the container needs to start, such as a runtime or network setting made only in `containers.conf`, are not applied to task containers. |
 | `refusing to start` | Evidence storage is over its 50 GiB budget with active runs alone, or the evidence volume has less than 1 GiB free. Free space or end other runs. |
 | The agent reports that its host login is unavailable | The broker cannot read a published login. Run `ai login <agent>` again and start a new run. |
 | `GitHub access failed on the host` or `AWS access failed on the host` | The reason is in the run's `audit.jsonl`, which the container cannot read. Typical causes are a missing `github-app.json`, an App that is not installed on the repository, or a role whose trust policy lacks `sts:SetSourceIdentity`. |
@@ -107,4 +111,4 @@ Traces also appear in a local Phoenix at <http://127.0.0.1:6006>, which the brok
 
 ## What is not protected
 
-Network egress from the container is open, so project content can leave it. A compromised agent can spend subscription quota while its run is live and can use its read-only GitHub token and AWS session until they expire. CI triggered by `ai/**` pushes runs agent-written code with whatever your workflows grant, so keep deployment secrets and self-hosted runners away from workflows that such branches trigger.
+Network egress from the container is open, so project content can leave it. The container connects directly: your host's proxy variables are not passed into it. Image builds use credential-free host proxy variables. A compromised agent can spend subscription quota while its run is live and can use its read-only GitHub token and AWS session until they expire. CI triggered by `ai/**` pushes runs agent-written code with whatever your workflows grant, so keep deployment secrets and self-hosted runners away from workflows that such branches trigger.

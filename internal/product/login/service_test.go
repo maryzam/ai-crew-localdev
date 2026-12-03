@@ -381,12 +381,15 @@ func installFakePodman(t *testing.T) fakePodman {
 	t.Setenv("FAKE_CLAUDE_TOKEN", validClaudeToken)
 	script := `#!/bin/sh
 set -eu
+locked=
+if [ "$1 ${2:-} ${CONTAINERS_CONF:-}" = "--remote=false --default-mounts-file=/dev/null /dev/null" ]; then locked=yes; shift 2; fi
 printf '%s\n' "$@" >>"$FAKE_PODMAN_LOG"
 printf -- '----\n' >>"$FAKE_PODMAN_LOG"
 operation=$1
 shift
 case "$operation" in
-info|create|rm|build) exit 0 ;;
+build) [ -n "$locked" ] || exit 3; exit 0 ;;
+info|create|rm) exit 0 ;;
 image)
   case "$1" in
   exists) [ -z "${FAKE_IMAGE_MISSING:-}" ] || exit 1; exit 0 ;;

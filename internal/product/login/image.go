@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/podman"
 )
 
 //go:embed assets/Containerfile
@@ -67,7 +69,10 @@ func (s *Service) buildImage(ctx context.Context, ref, packages string) error {
 	if err := os.WriteFile(filepath.Join(contextDir, "Containerfile"), loginContainerfile, 0o600); err != nil {
 		return fmt.Errorf("prepare login image: %w", err)
 	}
-	if err := s.podman(ctx, imageBuildBudget, stdio{out: s.console.Out, err: s.console.Err}, nil, "build", "--pull=missing", "--build-arg", "AGENT_PACKAGES="+packages, "--tag", ref, contextDir); err != nil {
+	build := func(commandCtx context.Context) (*exec.Cmd, error) {
+		return podman.Build(commandCtx, "build", "--pull=missing", "--build-arg", "AGENT_PACKAGES="+packages, "--tag", ref, contextDir)
+	}
+	if err := s.bounded(ctx, imageBuildBudget, stdio{out: s.console.Out, err: s.console.Err}, build); err != nil {
 		return fmt.Errorf("build pinned login image within %s: %w", imageBuildBudget, err)
 	}
 	return nil

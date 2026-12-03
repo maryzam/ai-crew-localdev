@@ -25,6 +25,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
+	"github.com/maryzam/ai-crew-localdev/internal/product/podman"
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
@@ -109,6 +110,9 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	existing, err := s.inspect(ctx, name)
 	if err != nil {
 		return err
+	}
+	if existing != nil && existing.State.Running && existing.Config.Labels[podman.IsolationLabel] != "1" {
+		return fmt.Errorf("task container %s was started without AI Crew's isolation from host Podman settings; run 'podman stop %s' so the next 'ai up' replaces it", name, name)
 	}
 	attached := false
 	if existing != nil {
@@ -284,7 +288,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		return broker.RunSpec{}, err
 	}
 	workspace := workspacesRoot + checkout.Profile.Project
-	args := []string{"run", "--detach", "--init", "--name", name, "--pull=never",
+	args := []string{"--detach", "--init", "--name", name, "--pull=never",
 		"--label", labelSpec + "=" + string(encoded), "--label", labelRun + "=" + spec.Run,
 		"--userns", "keep-id:uid=" + strconv.Itoa(telemetry.ContainerAgentUID) + ",gid=" + strconv.Itoa(telemetry.ContainerAgentUID),
 		"--user", "0:0", "--security-opt", "no-new-privileges",
@@ -302,8 +306,8 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		digest := sha256.Sum256([]byte(cache))
 		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+hex.EncodeToString(digest[:8])+":"+cache)
 	}
-	if err := s.podman(ctx, s.console.Err, append(args, strings.TrimPrefix(image, "sha256:"))...); err != nil {
-		return broker.RunSpec{}, errors.Join(fmt.Errorf("start task container: %w", err), root.AppendRunEvent(spec.Run, "run.start_failed", map[string]any{"container": name, "error": err.Error()}))
+	if err := s.podman(ctx, s.console.Err, podman.Isolated("run", append(args, strings.TrimPrefix(image, "sha256:"))...)...); err != nil {
+		return broker.RunSpec{}, errors.Join(fmt.Errorf("start task container with Podman's containers.conf ignored: %w", err), root.AppendRunEvent(spec.Run, "run.start_failed", map[string]any{"container": name, "error": err.Error()}))
 	}
 	if err := s.prepareCaches(ctx, name, checkout.Profile.Caches); err != nil {
 		return broker.RunSpec{}, errors.Join(err, root.AppendRunEvent(spec.Run, "run.cache_setup_failed", map[string]any{"container": name, "error": err.Error()}))
@@ -332,7 +336,7 @@ func (s *Service) prepareCaches(ctx context.Context, name string, caches []strin
 }
 
 func (s *Service) inspect(ctx context.Context, name string) (*container, error) {
-	err := exec.CommandContext(ctx, "podman", "container", "exists", name).Run()
+	err := podman.Container(ctx, "container", "exists", name).Run()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return nil, nil
@@ -371,7 +375,7 @@ func (s *Service) exec(ctx context.Context, name, workdir string, command []stri
 	if s.console.Terminal {
 		args = append(args, "--tty")
 	}
-	cmd := exec.CommandContext(ctx, "podman", append(append(args, name), command...)...)
+	cmd := podman.Container(ctx, append(append(args, name), command...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.console.In, s.console.Out, s.console.Err
 	err := cmd.Run()
 	var exit *exec.ExitError
@@ -385,7 +389,10 @@ func (s *Service) exec(ctx context.Context, name, workdir string, command []stri
 }
 
 func (s *Service) podman(ctx context.Context, out io.Writer, args ...string) error {
-	cmd := exec.CommandContext(ctx, "podman", args...)
+	return s.run(podman.Container(ctx, args...), out)
+}
+
+func (s *Service) run(cmd *exec.Cmd, out io.Writer) error {
 	cmd.Stdout, cmd.Stderr = out, s.console.Err
 	if out == nil {
 		cmd.Stdout = io.Discard
