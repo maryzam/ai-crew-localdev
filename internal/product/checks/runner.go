@@ -55,6 +55,7 @@ type Runner struct {
 	pruneErr  error
 	current   *job
 	final     map[string]Result
+	faults    map[string]Result
 }
 
 type event struct {
@@ -90,7 +91,7 @@ func NewRunner(options Options) (*Runner, error) {
 		return nil, err
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	r := &Runner{options: options, lock: lock, ctx: ctx, stop: stop, final: map[string]Result{}}
+	r := &Runner{options: options, lock: lock, ctx: ctx, stop: stop, final: map[string]Result{}, faults: map[string]Result{}}
 	if err := errors.Join(securefile.SyncDirectory(options.Dir), securefile.SyncDirectory(filepath.Dir(options.Dir)), r.recover()); err != nil {
 		r.blocked = fmt.Errorf("startup recovery failed: %w", err)
 	}
@@ -203,6 +204,9 @@ func (r *Runner) statusLocked(key string) Status {
 	if result, ok := r.final[key]; ok {
 		return Status{State: result.State, Execution: result.Execution, Result: &result}
 	}
+	if fault, ok := r.faults[key]; ok {
+		return Status{State: fault.State, Execution: fault.Execution, Result: &fault}
+	}
 	return Status{State: StateAbsent}
 }
 
@@ -212,6 +216,9 @@ func (r *Runner) admissionLocked(request Request) (Status, error) {
 	}
 	status := r.statusLocked(request.Key())
 	switch {
+	case status.Result != nil && !status.Result.Final():
+		delete(r.faults, request.Key())
+		return status, nil
 	case status.State != StateAbsent:
 		return status, nil
 	case r.blocked != nil:
@@ -241,8 +248,13 @@ func (r *Runner) release(result *Result, err error) {
 	defer r.mu.Unlock()
 	r.blocked = errors.Join(r.blocked, err)
 	r.current = nil
-	if err == nil && result != nil && result.Final() {
+	if err != nil || result == nil {
+		return
+	}
+	if result.Final() {
 		r.final[result.Key] = *result
+	} else {
+		r.faults[result.Key] = *result
 	}
 }
 

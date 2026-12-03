@@ -180,10 +180,14 @@ func (r *Runner) recoverExecution(j *job) error {
 		return err
 	}
 	if j.Result == nil {
-		return r.abandon(j, "the broker stopped before the check finished")
-	}
-	if err := r.finalize(j); err != nil {
+		if err := r.abandon(j, "the broker stopped before the check finished"); err != nil {
+			return err
+		}
+	} else if err := r.finalize(j); err != nil {
 		return err
+	}
+	if !j.Result.Final() {
+		r.faults[j.Result.Key] = *j.Result
 	}
 	return r.index(j, *j.Result)
 }

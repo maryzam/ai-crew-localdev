@@ -47,7 +47,7 @@ Each check gets 4 GiB of memory, two CPUs, 4,096 processes, a read-only root and
 - Reading a stored result is not gated by run. A result is a fact about an immutable commit, and every run can already read the whole repository. Revisit this if read access becomes per run.
 - A commit pushed to GitHub outside the broker is not eligible until the broker's mirror next refreshes, which happens on every push and branch listing through the host.
 - Disk use is not capped while a check runs. The timeout bounds it, the broker requires 1 GiB free on the evidence filesystem before admitting a check, and retention keeps logs within 5 GiB.
-- A pass, a failure and a timeout are final. A fault on the host's side or a check abandoned by a broker restart is kept as evidence but not reused, so the next request runs the check again.
+- A pass, a failure and a timeout are final. A fault on the host's side or a check abandoned by a broker restart is kept as evidence and reported once, to the next request for the same check and head; the request after that runs the check again.
 - Failure policy follows what is at stake. If evidence cannot be recorded or a container or workspace cannot be removed, the broker refuses new checks until it restarts. Housekeeping failures never stop the broker from serving runs.
 - Only the owner can force a rerun of a final result, by its execution ID and only from the host.
 - Polls and reads of stored results are not audited. The execution ID a pull request cites links it to the producing run's audit.
