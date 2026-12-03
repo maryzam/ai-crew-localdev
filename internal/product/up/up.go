@@ -288,13 +288,13 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		return broker.RunSpec{}, err
 	}
 	workspace := workspacesRoot + checkout.Profile.Project
-	args := podman.Isolated("run", "--detach", "--init", "--name", name, "--pull=never",
-		"--label", labelSpec+"="+string(encoded), "--label", labelRun+"="+spec.Run,
-		"--userns", "keep-id:uid="+strconv.Itoa(telemetry.ContainerAgentUID)+",gid="+strconv.Itoa(telemetry.ContainerAgentUID),
+	args := []string{"--detach", "--init", "--name", name, "--pull=never",
+		"--label", labelSpec + "=" + string(encoded), "--label", labelRun + "=" + spec.Run,
+		"--userns", "keep-id:uid=" + strconv.Itoa(telemetry.ContainerAgentUID) + ",gid=" + strconv.Itoa(telemetry.ContainerAgentUID),
 		"--user", "0:0", "--security-opt", "no-new-privileges",
-		"--volume", checkout.Root+":"+workspace+":Z",
-		"--volume", registration.SocketDir+":/run/ai-crew:ro,Z",
-		"--env", "AI_CREW_RUN="+spec.Run, "--workdir", workspace)
+		"--volume", checkout.Root + ":" + workspace + ":Z",
+		"--volume", registration.SocketDir + ":/run/ai-crew:ro,Z",
+		"--env", "AI_CREW_RUN=" + spec.Run, "--workdir", workspace}
 	placeholderEnv := map[string]string{"claude": "CLAUDE_CODE_OAUTH_TOKEN", "codex": CodexPlaceholderEnv}
 	for agent := range supported {
 		args = append(args, "--volume", namespace+"-home-"+agent+":"+containerHome+agent, "--env", placeholderEnv[agent]+"="+broker.Placeholder(agent))
@@ -306,7 +306,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		digest := sha256.Sum256([]byte(cache))
 		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+hex.EncodeToString(digest[:8])+":"+cache)
 	}
-	if err := s.podman(ctx, s.console.Err, append(args, strings.TrimPrefix(image, "sha256:"))...); err != nil {
+	if err := s.podman(ctx, s.console.Err, podman.Isolated("run", append(args, strings.TrimPrefix(image, "sha256:"))...)...); err != nil {
 		return broker.RunSpec{}, errors.Join(fmt.Errorf("start task container with Podman's containers.conf ignored: %w", err), root.AppendRunEvent(spec.Run, "run.start_failed", map[string]any{"container": name, "error": err.Error()}))
 	}
 	if err := s.prepareCaches(ctx, name, checkout.Profile.Caches); err != nil {

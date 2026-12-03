@@ -391,6 +391,7 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 	if _, err := o.run("up", "--task", "check", "--", "codex", "exec", "hi"); err == nil || !strings.Contains(err.Error(), "not a supported agent") {
 		t.Fatalf("an agent without a host login was launched: %v", err)
 	}
+	o.env = append(o.env, "HTTPS_PROXY=http://proxy.invalid:3128", "https_proxy=http://proxy.invalid:3128", "HTTP_PROXY=http://proxy.invalid:3128", "http_proxy=http://proxy.invalid:3128")
 	out, err := o.run("up", "--task", "check", "--", "claude", "-p", "Reply with the marker.", "--output-format", "text")
 	if err != nil {
 		t.Fatalf("ai up: %v\n%s", err, out)
@@ -416,7 +417,7 @@ func TestThinUpCarriesTheGenuineClaudeCLIThroughTheModelProxy(t *testing.T) {
 		t.Fatalf("the task container holds the host credential or cannot be inspected: %v", err)
 	}
 	inside, err := o.run("up", "--task", "check", "--", "sh", "-c", "env; cat /proc/1/environ; grep -rs . /agent-home /etc/claude-code /etc/codex; echo kept >/agent-home/claude/replacement-marker")
-	if err != nil || strings.Contains(inside, hostToken) || strings.Contains(inside, hostToken[:20]) || strings.Contains(inside, hostSecret) {
+	if err != nil || strings.Contains(inside, hostToken) || strings.Contains(inside, hostToken[:20]) || strings.Contains(inside, hostSecret) || strings.Contains(inside, "proxy.invalid") {
 		t.Fatalf("the agent can see a host credential: %v", err)
 	}
 	pinned, err := o.run("up", "--task", "check", "--", "sh", "-c", "claude --version; codex --version; ls -d /root/.ssh /home/*/.ssh /home/*/.aws /home/*/.config/gh 2>/dev/null; true")
