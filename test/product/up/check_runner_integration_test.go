@@ -394,7 +394,14 @@ func TestChecksWithTheSameDefinitionKeepTheirOwnResults(t *testing.T) {
 	}
 }
 
-func TestHostFaultsAreKeptAsEvidenceAndRunAgainOnTheNextRequest(t *testing.T) {
+func (h *checkHost) reportedOnce(request checks.Request, fault checks.Result) {
+	h.t.Helper()
+	if told := h.start(request); told.State != fault.State || told.Execution != fault.Execution || told.Result == nil || told.Result.Reason != fault.Reason {
+		h.t.Fatalf("the next request was not told about %s %s: %+v", fault.State, fault.Execution, told)
+	}
+}
+
+func TestHostFaultsAreReportedOnceAndRunAgainOnTheFollowingRequest(t *testing.T) {
 	h := startCheckHost(t)
 	request := h.request("example/demo", "unrecorded", checks.Definition{Command: []string{"sh", "-c", "echo ran"}})
 	h.refuse = "check.started"
@@ -402,6 +409,7 @@ func TestHostFaultsAreKeptAsEvidenceAndRunAgainOnTheNextRequest(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(h.store, "executions", refused.Execution, "log")); refused.State != checks.StateError || !strings.Contains(refused.Reason, "did not run") || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a check ran although its start was not recorded: %+v", refused)
 	}
+	h.reportedOnce(request, refused)
 	h.mu.Lock()
 	h.refuse, h.copyFails = "", true
 	h.mu.Unlock()
@@ -409,6 +417,7 @@ func TestHostFaultsAreKeptAsEvidenceAndRunAgainOnTheNextRequest(t *testing.T) {
 	if uncopied.State != checks.StateError || !strings.Contains(uncopied.Reason, "copy the source") || uncopied.Execution == refused.Execution {
 		t.Fatalf("a failed source copy was not a fresh host fault: %+v", uncopied)
 	}
+	h.reportedOnce(request, uncopied)
 	h.mu.Lock()
 	h.copyFails = false
 	h.mu.Unlock()
@@ -497,13 +506,19 @@ func TestUnfinishedCheckWorkIsKeptAcrossABrokerStop(t *testing.T) {
 		t.Fatalf("the kept log lost the check's output: %q", log)
 	}
 	crashed := filepath.Join(h.store, "executions", "00000000000000c1")
-	attempt, _ := json.Marshal(map[string]any{"request": h.request("example/demo", "crashed", checks.Definition{Command: []string{"true"}})})
+	crashedRequest := h.request("example/demo", "crashed", checks.Definition{Command: []string{"true"}})
+	attempt, _ := json.Marshal(map[string]any{"request": crashedRequest})
 	if err := os.MkdirAll(filepath.Join(crashed, "src"), 0o700); err != nil || os.WriteFile(filepath.Join(crashed, "attempt.json"), attempt, 0o600) != nil || os.WriteFile(filepath.Join(crashed, "log"), []byte("written before a crash\n"), 0o600) != nil {
 		t.Fatal(err)
 	}
 	h.open("ai-crew-proof-" + randomCommit(t)[:8])
-	if result := h.await("00000000000000c1"); result.State != checks.StateAbandoned || h.count("check.abandoned") != 2 {
-		t.Fatalf("a restarted broker did not abandon a crashed check: %+v, events %v", result, h.events)
+	crashedResult := h.await("00000000000000c1")
+	if crashedResult.State != checks.StateAbandoned || h.count("check.abandoned") != 2 {
+		t.Fatalf("a restarted broker did not abandon a crashed check: %+v, events %v", crashedResult, h.events)
+	}
+	h.reportedOnce(crashedRequest, crashedResult)
+	if rerun := h.run(crashedRequest); rerun.State != checks.StatePassed {
+		t.Fatalf("the crashed check did not run again after it was reported: %+v", rerun)
 	}
 	if log, err := os.ReadFile(filepath.Join(crashed, "log")); err != nil || string(log) != "written before a crash\n" {
 		t.Fatalf("a restarted broker did not keep a crashed check's log: %v", err)
