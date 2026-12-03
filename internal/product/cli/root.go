@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -74,6 +76,9 @@ func newInitCommand(out io.Writer) *cobra.Command {
 			if err == nil && options.ApproveContainerfile {
 				_, err = fmt.Fprintf(out, "approved .ai-crew/Containerfile with SHA-256 %s\n", checkout.Profile.ContainerfileSHA256)
 			}
+			if err == nil && options.ApproveChecks {
+				err = printChecks(out, checkout.Profile)
+			}
 			if err == nil && checkout.Profile.Repository != "" {
 				_, err = fmt.Fprintf(out, "task containers get read-only GitHub access to %s\n", checkout.Profile.Repository)
 			}
@@ -87,12 +92,26 @@ func newInitCommand(out io.Writer) *cobra.Command {
 		},
 	}
 	command.Flags().BoolVar(&options.ApproveContainerfile, "containerfile", false, "create or approve .ai-crew/Containerfile, layered on the task image")
+	command.Flags().BoolVar(&options.ApproveChecks, "checks", false, "approve .ai-crew/checks.json, pinning each check image to its local image ID")
 	command.Flags().StringVar(&options.Repository, "repository", "", "GitHub repository as owner/name that task containers may read")
 	command.Flags().StringVar(&options.AWSRole, "aws-role", "", "IAM role ARN that task containers may use through short read-only sessions")
 	command.Flags().StringVar(&options.AWSProfile, "aws-profile", "", "host AWS CLI profile the broker uses to assume the role")
 	command.Flags().StringVar(&options.AWSRegion, "aws-region", "", "AWS region set in task containers")
 	command.Flags().StringArrayVar(&options.Caches, "cache", nil, "container path kept across container replacement, such as a dependency cache; repeat for more, replacing the earlier list")
 	return command
+}
+
+func printChecks(out io.Writer, profile project.Profile) error {
+	if len(profile.Checks) == 0 {
+		_, err := fmt.Fprintln(out, "no checks approved")
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(profile.Checks)) {
+		if _, err := fmt.Fprintf(out, "approved check %s with image %s\n", name, profile.Checks[name].Image); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func newShimCommand() *cobra.Command {
@@ -130,11 +149,7 @@ func newBrokerCommand(registry agents.Registry) *cobra.Command {
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			daemon, err := broker.New(registry)
-			if err != nil {
-				return err
-			}
-			return daemon.Serve(command.Context())
+			return broker.Serve(command.Context(), registry)
 		},
 	}
 }

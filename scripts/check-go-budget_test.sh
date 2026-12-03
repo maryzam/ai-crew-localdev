@@ -5,8 +5,8 @@ script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/check-go-budget.sh"
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 mkdir -p "$fixture/cmd/ai" "$fixture/internal/product/demo"
-awk 'BEGIN { print "package main"; for (i = 1; i < 11000; i++) print "" }' > "$fixture/cmd/ai/main.go"
-awk 'BEGIN { for (i = 0; i < 12000; i++) print "" }' > "$fixture/internal/product/demo/ignored_test.go"
+awk 'BEGIN { print "package main"; for (i = 1; i < 12500; i++) print "" }' > "$fixture/cmd/ai/main.go"
+awk 'BEGIN { for (i = 0; i < 13000; i++) print "" }' > "$fixture/internal/product/demo/ignored_test.go"
 (cd "$fixture" && bash "$script") > "$fixture/result"
 printf '\n' >> "$fixture/cmd/ai/main.go"
 if (cd "$fixture" && bash "$script") > "$fixture/result" 2>&1; then

@@ -174,6 +174,20 @@ func LockDirectory(path string, budget time.Duration) (*os.File, error) {
 	}
 }
 
+const MinEvidenceFreeBytes uint64 = 1 << 30
+
+func RequireFreeSpace(path string, minimum uint64) error {
+	var stat unix.Statfs_t
+	if err := unix.Statfs(path, &stat); err != nil {
+		return fmt.Errorf("inspect storage at %s: %w", path, err)
+	}
+	free := stat.Bavail * uint64(stat.Bsize)
+	if free < minimum {
+		return fmt.Errorf("%s has %d bytes free, below the %d byte floor", path, free, minimum)
+	}
+	return nil
+}
+
 func SyncDirectory(path string) error {
 	directory, err := os.Open(path)
 	if err != nil {
