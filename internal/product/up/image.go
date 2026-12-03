@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/maryzam/ai-crew-localdev/internal/product/podman"
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
 	"github.com/maryzam/ai-crew-localdev/internal/product/shim"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
@@ -156,7 +157,11 @@ func (s *Service) build(ctx context.Context, tag string, containerfile []byte, f
 			return "", err
 		}
 	}
-	if err := s.podman(ctx, s.console.Err, "build", "--quiet", "--pull=missing", "--build-arg", buildArg, "--file", filepath.Join(dir, "Containerfile"), "--tag", tag, filepath.Join(dir, "image")); err != nil {
+	build, err := podman.Build(ctx, "build", "--quiet", "--pull=missing", "--build-arg", buildArg, "--file", filepath.Join(dir, "Containerfile"), "--tag", tag, filepath.Join(dir, "image"))
+	if err != nil {
+		return "", err
+	}
+	if err := s.run(build, s.console.Err); err != nil {
 		return "", fmt.Errorf("build %s: %w", tag, err)
 	}
 	return s.imageID(ctx, tag)

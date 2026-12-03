@@ -25,6 +25,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/login"
 	"github.com/maryzam/ai-crew-localdev/internal/product/paths"
+	"github.com/maryzam/ai-crew-localdev/internal/product/podman"
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
@@ -78,7 +79,6 @@ type container struct {
 	} `json:"State"`
 	Config struct {
 		Labels map[string]string `json:"Labels"`
-		Env    []string          `json:"Env"`
 	} `json:"Config"`
 }
 
@@ -111,6 +111,9 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
+	if existing != nil && existing.State.Running && !podman.IsIsolated(existing.Config.Labels) {
+		return fmt.Errorf("task container %s was started without AI Crew's isolation from host Podman settings; run 'podman stop %s' so the next 'ai up' replaces it", name, name)
+	}
 	attached := false
 	if existing != nil {
 		attached, err = s.resume(ctx, client, root, existing, &spec, options, supported, name)
@@ -135,29 +138,12 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 		if spec, err = s.start(ctx, client, root, checkout, name, options.Task, supported); err != nil {
 			return err
 		}
-		if existing, err = s.inspect(ctx, name); err != nil || existing == nil {
-			return errors.Join(fmt.Errorf("task container %s is gone after starting", name), err)
-		}
-	}
-	if leaked := proxyVariables(existing.Config.Env); len(leaked) > 0 {
-		return errors.Join(fmt.Errorf("task container %s carries the host proxy variables %s, which can hold proxy credentials; it predates AI Crew keeping them out, or the env list in Podman's containers.conf adds them. Remove any such entries, then run 'podman stop %s' so the next 'ai up' replaces it", name, strings.Join(leaked, ", "), name), root.AppendRunEvent(spec.Run, "run.isolation_refused", map[string]any{"container": name, "proxy_variables": leaked}))
 	}
 	if err := client.BindContainer(ctx, spec.Run, name); err != nil {
 		return err
 	}
 	workdir, started := workspacesRoot+checkout.Profile.Project, time.Now()
 	return s.continueAfterLimits(ctx, root, client, spec, name, workdir, options.Command, started, s.exec(ctx, name, workdir, options.Command))
-}
-
-func proxyVariables(env []string) []string {
-	var found []string
-	for _, entry := range env {
-		name, _, _ := strings.Cut(entry, "=")
-		if lower := strings.ToLower(name); strings.HasSuffix(lower, "_proxy") && lower != "no_proxy" {
-			found = append(found, name)
-		}
-	}
-	return found
 }
 
 func (s *Service) supportedAgents(command []string) (map[string]string, error) {
@@ -302,13 +288,13 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		return broker.RunSpec{}, err
 	}
 	workspace := workspacesRoot + checkout.Profile.Project
-	args := []string{"run", "--detach", "--init", "--name", name, "--pull=never",
-		"--label", labelSpec + "=" + string(encoded), "--label", labelRun + "=" + spec.Run,
-		"--userns", "keep-id:uid=" + strconv.Itoa(telemetry.ContainerAgentUID) + ",gid=" + strconv.Itoa(telemetry.ContainerAgentUID),
-		"--user", "0:0", "--security-opt", "no-new-privileges", "--http-proxy=false",
-		"--volume", checkout.Root + ":" + workspace + ":Z",
-		"--volume", registration.SocketDir + ":/run/ai-crew:ro,Z",
-		"--env", "AI_CREW_RUN=" + spec.Run, "--workdir", workspace}
+	args := podman.Isolated("run", "--detach", "--init", "--name", name, "--pull=never",
+		"--label", labelSpec+"="+string(encoded), "--label", labelRun+"="+spec.Run,
+		"--userns", "keep-id:uid="+strconv.Itoa(telemetry.ContainerAgentUID)+",gid="+strconv.Itoa(telemetry.ContainerAgentUID),
+		"--user", "0:0", "--security-opt", "no-new-privileges",
+		"--volume", checkout.Root+":"+workspace+":Z",
+		"--volume", registration.SocketDir+":/run/ai-crew:ro,Z",
+		"--env", "AI_CREW_RUN="+spec.Run, "--workdir", workspace)
 	placeholderEnv := map[string]string{"claude": "CLAUDE_CODE_OAUTH_TOKEN", "codex": CodexPlaceholderEnv}
 	for agent := range supported {
 		args = append(args, "--volume", namespace+"-home-"+agent+":"+containerHome+agent, "--env", placeholderEnv[agent]+"="+broker.Placeholder(agent))
@@ -321,7 +307,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		args = append(args, "--volume", namespace+"-cache-"+checkout.ID+"-"+hex.EncodeToString(digest[:8])+":"+cache)
 	}
 	if err := s.podman(ctx, s.console.Err, append(args, strings.TrimPrefix(image, "sha256:"))...); err != nil {
-		return broker.RunSpec{}, errors.Join(fmt.Errorf("start task container: %w", err), root.AppendRunEvent(spec.Run, "run.start_failed", map[string]any{"container": name, "error": err.Error()}))
+		return broker.RunSpec{}, errors.Join(fmt.Errorf("start task container with Podman's containers.conf ignored: %w", err), root.AppendRunEvent(spec.Run, "run.start_failed", map[string]any{"container": name, "error": err.Error()}))
 	}
 	if err := s.prepareCaches(ctx, name, checkout.Profile.Caches); err != nil {
 		return broker.RunSpec{}, errors.Join(err, root.AppendRunEvent(spec.Run, "run.cache_setup_failed", map[string]any{"container": name, "error": err.Error()}))
@@ -350,7 +336,7 @@ func (s *Service) prepareCaches(ctx context.Context, name string, caches []strin
 }
 
 func (s *Service) inspect(ctx context.Context, name string) (*container, error) {
-	err := exec.CommandContext(ctx, "podman", "container", "exists", name).Run()
+	err := podman.Container(ctx, "container", "exists", name).Run()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return nil, nil
@@ -389,7 +375,7 @@ func (s *Service) exec(ctx context.Context, name, workdir string, command []stri
 	if s.console.Terminal {
 		args = append(args, "--tty")
 	}
-	cmd := exec.CommandContext(ctx, "podman", append(append(args, name), command...)...)
+	cmd := podman.Container(ctx, append(append(args, name), command...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.console.In, s.console.Out, s.console.Err
 	err := cmd.Run()
 	var exit *exec.ExitError
@@ -403,7 +389,10 @@ func (s *Service) exec(ctx context.Context, name, workdir string, command []stri
 }
 
 func (s *Service) podman(ctx context.Context, out io.Writer, args ...string) error {
-	cmd := exec.CommandContext(ctx, "podman", args...)
+	return s.run(podman.Container(ctx, args...), out)
+}
+
+func (s *Service) run(cmd *exec.Cmd, out io.Writer) error {
 	cmd.Stdout, cmd.Stderr = out, s.console.Err
 	if out == nil {
 		cmd.Stdout = io.Discard
