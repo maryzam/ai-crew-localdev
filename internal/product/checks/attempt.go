@@ -65,12 +65,10 @@ func (r *Runner) run(j *job) error {
 }
 
 func (r *Runner) execute(j *job, result *Result) (int, error, error) {
-	copying, cancel := context.WithCancel(r.ctx)
-	defer cancel()
 	if err := os.Mkdir(filepath.Join(j.dir, srcDir), 0o700); err != nil {
 		return 0, err, nil
 	}
-	if err := r.options.Source.CopySource(copying, j.Request.Repository, j.Request.Head, filepath.Join(j.dir, sourceTree)); err != nil {
+	if err := r.options.Source.CopySource(r.ctx, j.Request.Repository, j.Request.Head, filepath.Join(j.dir, sourceTree)); err != nil {
 		return 0, fmt.Errorf("copy the source of %s: %w", j.Request.Head, err), nil
 	}
 	if err := r.options.Record(j.Request.Run, "check.started", j.event()); err != nil {
