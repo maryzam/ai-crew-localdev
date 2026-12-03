@@ -33,6 +33,7 @@ type checkHost struct {
 	t       *testing.T
 	runner  *checks.Runner
 	store   string
+	scratch string
 	refuse  string
 	image   string
 	mu      sync.Mutex
@@ -65,7 +66,7 @@ func startCheckHost(t *testing.T) *checkHost {
 	if _, err := exec.LookPath("podman"); err != nil {
 		t.Skip("podman not available")
 	}
-	h := &checkHost{t: t, image: baseImage(t), sources: map[string]string{}, store: filepath.Join(t.TempDir(), "checks")}
+	h := &checkHost{t: t, image: baseImage(t), sources: map[string]string{}, store: filepath.Join(t.TempDir(), "checks"), scratch: checkScratch(t)}
 	namespace := "ai-crew-proof-" + randomCommit(t)[:8]
 	h.open(namespace)
 	t.Cleanup(func() {
@@ -80,6 +81,24 @@ func startCheckHost(t *testing.T) *checkHost {
 	return h
 }
 
+func checkScratch(t *testing.T) string {
+	t.Helper()
+	parent := os.Getenv("AI_CREW_TEST_CHECK_SCRATCH")
+	if parent == "" {
+		parent = "/dev/shm"
+	}
+	dir, err := os.MkdirTemp(parent, "ai-crew-check-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
 func (h *checkHost) open(namespace string) {
 	h.t.Helper()
 	record := func(run, event string, _ any) error {
@@ -92,7 +111,7 @@ func (h *checkHost) open(namespace string) {
 		return nil
 	}
 	var err error
-	if h.runner, err = checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Namespace: namespace, Charge: record, Record: record, Replay: func(run, event, _ string, data any) error { return record(run, event, data) }}); err != nil {
+	if h.runner, err = checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Scratch: h.scratch, Namespace: namespace, Charge: record, Record: record, Replay: func(run, event, _ string, data any) error { return record(run, event, data) }}); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -196,7 +215,7 @@ func TestAnAgentWrittenCheckReachesNoHostStateOrNetwork(t *testing.T) {
 	t.Setenv("CONTAINERS_CONF_OVERRIDE", override)
 	t.Setenv("CONTAINER_HOST", "unix://"+filepath.Join(home, "absent-podman.sock"))
 	probe := append([]string{"sh", "probe.sh", "/run/ai-crew", "/run/podman/podman.sock", os.Getenv("XDG_RUNTIME_DIR") + "/podman/podman.sock"}, hostState...)
-	request := h.request("example/demo", "probe", checks.Definition{Command: probe, MemoryMiB: 512, Pids: 256, CPUs: 1, TimeoutSeconds: 120, Caches: []string{"/cache/build"}})
+	request := h.request("example/demo", "probe", checks.Definition{Command: probe, MemoryMiB: 512, Pids: 256, CPUs: 1, TimeoutSeconds: 120})
 	h.start(request)
 	result := h.await(request)
 	text, _, err := h.runner.Excerpt(request, "report", 1<<20)
@@ -215,11 +234,54 @@ func TestAnAgentWrittenCheckReachesNoHostStateOrNetwork(t *testing.T) {
 			t.Fatalf("the check ran with network, limits or capabilities beyond its definition (want %q):\n%s", want, text)
 		}
 	}
-	if len(result.Caches) != 1 || result.Caches[0].LastWriter != "" || result.Outputs[0] != "report" || result.LogBytes == 0 || result.SourceBytes == 0 {
-		t.Fatalf("the result does not record cache identity, outputs and sizes: %+v", result)
+	if len(result.Outputs) != 1 || result.Outputs[0] != "report" || result.Disk == nil || result.LogBytes == 0 || result.SourceBytes == 0 {
+		t.Fatalf("the result does not record outputs, sizes and the disk budget: %+v", result)
 	}
 	if excerpt, _, err := h.runner.Excerpt(request, checks.LogFile, 4096); err != nil || !strings.Contains(excerpt, "probe finished") {
 		t.Fatalf("the log tail is not readable through the store: %q %v", excerpt, err)
+	}
+}
+
+func TestCheckRefusesSharedScratchAndPersistentCaches(t *testing.T) {
+	h := startCheckHost(t)
+	request := h.request("example/repo", "verify", checks.Definition{Command: []string{"true"}, Caches: []string{"/cache/build"}})
+	noCopy := func(context.Context, string) error { return errors.New("refused check started a source copy") }
+	_, err := h.runner.Request(context.Background(), request, noCopy)
+	if err == nil || !strings.Contains(err.Error(), "persistent check caches are disabled") {
+		t.Fatalf("persistent caches were accepted: %v", err)
+	}
+	store := filepath.Join(t.TempDir(), "checks")
+	scratch := filepath.Join(t.TempDir(), "scratch")
+	if err := os.Mkdir(scratch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	quiet := func(string, string, any) error { return nil }
+	runner, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: store}, Scratch: scratch, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Charge: quiet, Record: quiet, Replay: func(string, string, string, any) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runner.Close() }()
+	request.Definition.Caches = nil
+	_, err = runner.Request(context.Background(), request, noCopy)
+	if err == nil || !strings.Contains(err.Error(), "must be on a separate filesystem") {
+		t.Fatalf("scratch on the evidence filesystem was accepted: %v", err)
+	}
+}
+
+func TestCheckHasReadOnlyRootAndBoundedTempWithRecordedResult(t *testing.T) {
+	h := startCheckHost(t)
+	command := `if (echo writable >/etc/check-write) 2>/dev/null; then exit 90; fi
+if dd if=/dev/zero of=/tmp/full bs=1M count=257 2>/out/write-error; then exit 91; fi
+grep -q 'No space left on device' /out/write-error || exit 92
+echo 'temporary write refused' && exit 23`
+	request := h.request("example/repo", "verify", checks.Definition{Command: []string{"sh", "-c", command}, MemoryMiB: 512})
+	h.start(request)
+	result := h.await(request)
+	if result.State != checks.StateFailed || result.ExitCode != 23 || result.Disk == nil || h.count("check.finished") != 1 {
+		t.Fatalf("the bounded check failed to record its outcome: %+v, %v", result, h.events)
+	}
+	if output, _, err := h.runner.Excerpt(request, "write-error", 4096); err != nil || !strings.Contains(output, "No space left on device") {
+		t.Fatalf("the failed write was not in the stored evidence: %q, %v", output, err)
 	}
 }
 
@@ -449,19 +511,19 @@ func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
 	const child = "AI_CREW_CHECK_CRASH_TEST_STORE"
 	namespace := os.Getenv("AI_CREW_CHECK_CRASH_TEST_NAMESPACE")
 	if store := os.Getenv(child); store != "" {
-		h := &checkHost{t: t, store: store, image: os.Getenv("AI_CREW_CHECK_CRASH_TEST_IMAGE")}
+		h := &checkHost{t: t, store: store, scratch: os.Getenv("AI_CREW_CHECK_CRASH_TEST_SCRATCH"), image: os.Getenv("AI_CREW_CHECK_CRASH_TEST_IMAGE")}
 		h.open(namespace)
-		h.start(h.request("example/crash", "running", checks.Definition{Command: []string{"sh", "-c", "echo ready >/cache/crash/ready && echo ready >/out/ready && echo ready; exec sleep 120"}, Caches: []string{"/cache/crash"}}))
+		h.start(h.request("example/crash", "running", checks.Definition{Command: []string{"sh", "-c", "echo ready >/out/ready && echo ready; exec sleep 120"}}))
 		time.Sleep(3 * time.Minute)
 		t.Fatal("test broker did not get stopped")
 	}
 	if _, err := exec.LookPath("podman"); err != nil {
 		t.Skip("podman not available")
 	}
-	h := &checkHost{t: t, image: baseImage(t), store: filepath.Join(t.TempDir(), "checks")}
+	h := &checkHost{t: t, image: baseImage(t), store: filepath.Join(t.TempDir(), "checks"), scratch: checkScratch(t)}
 	namespace = "ai-crew-crash-" + randomCommit(t)[:12]
 	worker := exec.Command(os.Args[0], "-test.run=^TestCheckRecoveryAfterBrokerCrash$")
-	worker.Env = append(os.Environ(), child+"="+h.store, "AI_CREW_CHECK_CRASH_TEST_NAMESPACE="+namespace, "AI_CREW_CHECK_CRASH_TEST_IMAGE="+h.image)
+	worker.Env = append(os.Environ(), child+"="+h.store, "AI_CREW_CHECK_CRASH_TEST_NAMESPACE="+namespace, "AI_CREW_CHECK_CRASH_TEST_IMAGE="+h.image, "AI_CREW_CHECK_CRASH_TEST_SCRATCH="+h.scratch)
 	var output bytes.Buffer
 	worker.Stdout, worker.Stderr = &output, &output
 	if err := worker.Start(); err != nil {
@@ -497,7 +559,7 @@ func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
 				}
 				t.Fatalf("the container did not write its ready marker: %q", log)
 			}
-			info, err := os.Stat(filepath.Join(filepath.Dir(ready[0]), "raw", "out"))
+			info, err := os.Stat(filepath.Join(h.scratch, filepath.Base(filepath.Dir(ready[0])), "raw", "out"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -529,21 +591,13 @@ func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
 	if err != nil || globErr != nil || len(containers) != 0 || len(preserved) != 1 || h.count("check.abandoned") != 1 {
 		t.Fatalf("recovery left containers %q, attempts %v, events %v, errors %v %v", containers, preserved, h.events, err, globErr)
 	}
-	next := h.request("example/crash", "next", checks.Definition{Command: []string{"true"}, Caches: []string{"/cache/crash"}})
+	if _, err := os.Stat(filepath.Join(h.scratch, filepath.Base(filepath.Dir(preserved[0])))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recovery kept the interrupted scratch workspace: %v", err)
+	}
+	next := h.request("example/crash", "next", checks.Definition{Command: []string{"true"}})
 	h.start(next)
-	result := h.await(next)
-	interrupted := filepath.Base(filepath.Dir(preserved[0]))
-	if result.State != checks.StatePassed || len(result.Caches) != 1 || result.Caches[0].UnknownWriter != interrupted || result.Caches[0].LastWriter != "" {
-		t.Fatalf("recovery lost interrupted cache provenance: %+v", result)
-	}
-	volumes, err := exec.Command("podman", "volume", "ls", "--quiet", "--filter", "name="+namespace).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range strings.Fields(string(volumes)) {
-		if err := exec.Command("podman", "volume", "rm", name).Run(); err != nil {
-			t.Error(err)
-		}
+	if result := h.await(next); result.State != checks.StatePassed {
+		t.Fatalf("a new check could not use scratch after recovery: %+v", result)
 	}
 
 }
@@ -560,7 +614,7 @@ func TestASecondRunnerCannotRecoverAnActiveRunnersWork(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	quiet := func(string, string, any) error { return nil }
-	if second, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Charge: quiet, Record: quiet, Replay: func(run, event, _ string, data any) error { return quiet(run, event, data) }}); err == nil {
+	if second, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Scratch: h.scratch, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Charge: quiet, Record: quiet, Replay: func(run, event, _ string, data any) error { return quiet(run, event, data) }}); err == nil {
 		_ = second.Close()
 		t.Fatal("a second runner opened the check store of an active one")
 	}

@@ -17,15 +17,16 @@ import (
 )
 
 const (
-	MaxMemoryMiB          = 4096
-	DefaultMemoryMiB      = MaxMemoryMiB
-	DefaultPids           = 4096
-	MaxCPUs               = 2
-	DefaultCPUs           = MaxCPUs
-	DefaultTimeoutSeconds = 1800
-	commandLimit          = 64
-	SetLimit              = 16 << 10
-	inspectBudget         = 30 * time.Second
+	MaxMemoryMiB             = 4096
+	DefaultMemoryMiB         = MaxMemoryMiB
+	DefaultPids              = 4096
+	MaxCPUs                  = 2
+	DefaultCPUs              = MaxCPUs
+	DefaultTimeoutSeconds    = 1800
+	commandLimit             = 64
+	SetLimit                 = 16 << 10
+	inspectBudget            = 30 * time.Second
+	persistentCachesDisabled = "persistent check caches are disabled; remove caches from the check definition"
 )
 
 var (
@@ -60,6 +61,9 @@ func Approve(ctx context.Context, data []byte, resolve ImageResolver) (Set, erro
 	}
 	approved := Set{}
 	for name, definition := range proposed.Checks {
+		if len(definition.Caches) != 0 {
+			return nil, fmt.Errorf("check %q: %s", name, persistentCachesDisabled)
+		}
 		if definition.Image == "" || strings.HasPrefix(definition.Image, "-") {
 			return nil, fmt.Errorf("check %q needs an image reference", name)
 		}

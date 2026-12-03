@@ -2,8 +2,6 @@ package checks
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -17,9 +15,10 @@ import (
 const attemptFile = "attempt.json"
 
 type attempt struct {
-	Request   Request `json:"request"`
-	Result    *Result `json:"result,omitempty"`
-	Abandoned string  `json:"abandoned,omitempty"`
+	Request   Request        `json:"request"`
+	Result    *Result        `json:"result,omitempty"`
+	Disk      *scratchBudget `json:"disk,omitempty"`
+	Abandoned string         `json:"abandoned,omitempty"`
 }
 
 func (j *job) save() error {
@@ -27,13 +26,13 @@ func (j *job) save() error {
 }
 
 func (j *job) event() event {
-	return event{Execution: j.execution, Key: j.Request.Key(), Check: j.Request.Check, Head: j.Request.Head, Base: j.Request.Base}
+	return event{Execution: j.execution, Key: j.Request.Key(), Check: j.Request.Check, Head: j.Request.Head, Base: j.Request.Base, Disk: j.Disk}
 }
 
 func (r *Runner) run(j *job) error {
 	request := j.Request
 	result := &Result{Execution: j.execution, Key: request.Key(), Repository: request.Repository, Check: request.Check, DefinitionSHA256: request.Definition.Digest(), Definition: request.Definition,
-		Head: request.Head, Base: request.Base, Run: request.Run, Started: time.Now().UTC(), SourceBytes: j.sourceBytes}
+		Head: request.Head, Base: request.Base, Run: request.Run, Started: time.Now().UTC(), SourceBytes: j.sourceBytes, Disk: j.Disk}
 	exit, outcome, pending := r.execute(j, result)
 	if pending != nil {
 		return pending
@@ -45,19 +44,6 @@ func (r *Runner) run(j *job) error {
 }
 
 func (r *Runner) execute(j *job, result *Result) (int, error, error) {
-	writers, err := r.options.Store.lastWriters(strings.ToLower(j.Request.Repository))
-	if err != nil {
-		return 0, err, nil
-	}
-	for _, path := range j.Request.Definition.Caches {
-		volume := r.cacheVolume(j.Request.Repository, path)
-		writer := writers[volume]
-		use := CacheUse{Path: path, Volume: volume, LastWriter: writer}
-		if unknown, found := strings.CutPrefix(writer, "unknown:"); found {
-			use.LastWriter, use.UnknownWriter = "", unknown
-		}
-		result.Caches = append(result.Caches, use)
-	}
 	if err := r.options.Record(j.Request.Run, "check.started", j.event()); err != nil {
 		return 0, fmt.Errorf("the host could not record the check's start, so it did not run: %w", err), nil
 	}
@@ -65,14 +51,14 @@ func (r *Runner) execute(j *job, result *Result) (int, error, error) {
 	if err != nil {
 		return 0, err, nil
 	}
-	exit, outcome, pending := r.container(j, result.Caches, captured, writers)
+	exit, outcome, pending := r.container(j, captured)
 	result.LogBytes, result.LogTruncated = captured.written, captured.truncated
 	return exit, errors.Join(outcome, captured.close(filepath.Join(j.work, tailFile))), pending
 }
 
 func (r *Runner) finish(j *job, result *Result, exit int, outcome error) error {
 	var err error
-	result.Outputs, result.OutputBytes, err = collectOutputs(j.work)
+	result.Outputs, result.OutputBytes, err = collectOutputs(r.scratchPath(j), j.work)
 	outcome = errors.Join(outcome, err)
 	if err := r.cleanWorkspace(j); err != nil {
 		return err
@@ -131,12 +117,13 @@ func (r *Runner) finalize(j *job) error {
 }
 
 func (r *Runner) cleanWorkspace(j *job) error {
-	return r.discard(filepath.Join(j.work, srcDir), filepath.Join(j.work, rawDir))
-}
-
-func (r *Runner) cacheVolume(repository, path string) string {
-	key := sha256.Sum256([]byte(strings.ToLower(repository) + "\x00" + path))
-	return r.options.Namespace + "-check-" + hex.EncodeToString(key[:16])
+	if j.Disk == nil {
+		return r.discard(filepath.Join(j.work, srcDir), filepath.Join(j.work, rawDir))
+	}
+	if _, err := r.scratchCapacity(); err != nil {
+		return err
+	}
+	return r.discard(r.scratchPath(j))
 }
 
 func (r *Runner) recover() error {

@@ -71,6 +71,10 @@ func TestCheckSourceHoldsOnlyAPushedCommitUnderTheRunsPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a pushed head under the run's prefix was refused: %v", err)
 	}
+	siblings, err := os.ReadDir(filepath.Dir(dest))
+	if err != nil || len(siblings) != 1 || siblings[0].Name() != filepath.Base(dest) {
+		t.Fatalf("check source left its fetch or staging files behind: %v, %v", siblings, err)
+	}
 	content, _ := os.ReadFile(filepath.Join(dest, "work.txt"))
 	if git(t, dest, "rev-parse", "HEAD") != head || string(content) != "second\n" || git(t, dest, "status", "--porcelain") != "" {
 		t.Fatalf("the source tree is not head's clean tree: HEAD %s, work.txt %q", git(t, dest, "rev-parse", "HEAD"), content)
@@ -92,7 +96,10 @@ func TestCheckSourceHoldsOnlyAPushedCommitUnderTheRunsPrefix(t *testing.T) {
 	eligible := func(head, prefix string, refresh bool) error {
 		return s.gateway.Eligible(context.Background(), gateway.Source{Repository: "example/demo", Prefix: prefix, Head: head}, refresh)
 	}
-	if err := eligible(removed, "ai/run-a/", false); err != nil {
+	if err := eligible(removed, "ai/run-a/", false); err == nil {
+		t.Fatal("materializing check source updated the shared gateway mirror")
+	}
+	if err := eligible(removed, "ai/run-a/", true); err != nil {
 		t.Fatalf("a pushed head is not eligible from the mirror: %v", err)
 	}
 	if err := eligible(head, "ai/run-b/", false); err == nil {
@@ -118,7 +125,7 @@ func TestCheckSourceHoldsOnlyAPushedCommitUnderTheRunsPrefix(t *testing.T) {
 		t.Fatal("a copy onto an occupied destination succeeded")
 	}
 	entries, _ := os.ReadDir(occupied)
-	siblings, _ := os.ReadDir(filepath.Dir(occupied))
+	siblings, _ = os.ReadDir(filepath.Dir(occupied))
 	if len(entries) != 1 || len(siblings) != 1 {
 		t.Fatalf("a copy that failed after it started left %d entries in the destination and %d beside it", len(entries), len(siblings))
 	}

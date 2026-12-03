@@ -3,10 +3,13 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 )
 
 const (
@@ -34,27 +37,43 @@ func (g *Gateway) Eligible(ctx context.Context, source Source, refresh bool) err
 	})
 }
 
-func (g *Gateway) Materialize(ctx context.Context, source Source) error {
+func (g *Gateway) Materialize(ctx context.Context, source Source) (err error) {
 	if err := source.shape(); err != nil {
 		return err
 	}
-	return g.withFreshMirror(ctx, source.Repository, source.ReadToken, func(mirror string) error {
-		if err := g.requirePushed(ctx, mirror, source); err != nil {
-			return err
-		}
-		partial, err := os.MkdirTemp(filepath.Dir(source.Dest), ".partial-")
-		if err != nil {
-			return err
-		}
-		err = g.copyTree(ctx, mirror, source, partial)
-		if err == nil {
-			err = os.Rename(partial, source.Dest)
-		}
-		if err != nil {
-			return errors.Join(err, os.RemoveAll(partial))
-		}
-		return nil
-	})
+	if err := errors.Join(g.usable(), github.ValidateRepository(source.Repository)); err != nil {
+		return err
+	}
+	scratch := filepath.Dir(source.Dest)
+	mirror, err := os.MkdirTemp(scratch, ".mirror-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(mirror)) }()
+	local := g.trusted("", "", localBudget)
+	local.tempDir = scratch
+	if _, err := local.run(ctx, scratch, "init", "--quiet", "--bare", "--template=", mirror); err != nil {
+		return err
+	}
+	fetch := g.trusted(g.remote.Scheme, source.ReadToken, networkBudget)
+	fetch.tempDir = scratch
+	remote := g.remote.JoinPath(source.Repository + ".git").String()
+	runHeads := "refs/heads/" + source.Prefix + "*"
+	if _, err := fetch.run(ctx, mirror, "-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, "+"+runHeads+":"+runHeads); err != nil {
+		return fmt.Errorf("fetch check source for %s: %w", source.Repository, err)
+	}
+	if err := g.requirePushed(ctx, mirror, source); err != nil {
+		return err
+	}
+	partial, err := os.MkdirTemp(scratch, ".partial-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(partial)) }()
+	if err := errors.Join(g.copyTree(ctx, mirror, source, partial), os.RemoveAll(mirror)); err != nil {
+		return err
+	}
+	return os.Rename(partial, source.Dest)
 }
 
 func (s Source) shape() error {
@@ -100,6 +119,7 @@ func (g *Gateway) requirePushed(ctx context.Context, mirror string, source Sourc
 
 func (g *Gateway) copyTree(ctx context.Context, mirror string, source Source, dest string) error {
 	local := g.trusted("", "", localBudget)
+	local.tempDir = filepath.Dir(dest)
 	if _, err := local.run(ctx, g.dir, "init", "--quiet", "--template=", dest); err != nil {
 		return err
 	}
@@ -108,6 +128,7 @@ func (g *Gateway) copyTree(ctx context.Context, mirror string, source Source, de
 		wanted = append(wanted, source.Base+":"+BaseRef)
 	}
 	copying := g.untrusted()
+	copying.tempDir = filepath.Dir(dest)
 	if _, err := copying.run(ctx, dest, append([]string{"-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", mirror}, wanted...)...); err != nil {
 		return refuse("the host could not copy %s from its mirror within %d MiB of memory, %d seconds of processor time, or %s", source.Head, g.budget.memoryMiB, g.budget.cpuSeconds, importBudget)
 	}

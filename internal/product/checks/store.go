@@ -28,7 +28,6 @@ const (
 	StateError     = "error"
 	LogFile        = "log"
 	resultFile     = "result.json"
-	cachesFile     = "caches.json"
 	tailFile       = "log.tail"
 	outDir         = "out"
 	srcDir         = "src"
@@ -83,27 +82,28 @@ type CacheUse struct {
 }
 
 type Result struct {
-	Execution        string     `json:"execution"`
-	Key              string     `json:"key"`
-	Repository       string     `json:"repository"`
-	Check            string     `json:"check"`
-	DefinitionSHA256 string     `json:"definition_sha256"`
-	Definition       Definition `json:"definition"`
-	Head             string     `json:"head"`
-	Base             string     `json:"base,omitempty"`
-	Run              string     `json:"run"`
-	State            string     `json:"state"`
-	ExitCode         int        `json:"exit_code"`
-	Reason           string     `json:"reason,omitempty"`
-	Retryable        bool       `json:"retryable,omitempty"`
-	Started          time.Time  `json:"started"`
-	Finished         time.Time  `json:"finished"`
-	Caches           []CacheUse `json:"caches,omitempty"`
-	SourceBytes      int64      `json:"source_bytes"`
-	OutputBytes      int64      `json:"output_bytes"`
-	LogBytes         int64      `json:"log_bytes"`
-	LogTruncated     bool       `json:"log_truncated,omitempty"`
-	Outputs          []string   `json:"outputs,omitempty"`
+	Execution        string         `json:"execution"`
+	Key              string         `json:"key"`
+	Repository       string         `json:"repository"`
+	Check            string         `json:"check"`
+	DefinitionSHA256 string         `json:"definition_sha256"`
+	Definition       Definition     `json:"definition"`
+	Head             string         `json:"head"`
+	Base             string         `json:"base,omitempty"`
+	Run              string         `json:"run"`
+	State            string         `json:"state"`
+	ExitCode         int            `json:"exit_code"`
+	Reason           string         `json:"reason,omitempty"`
+	Retryable        bool           `json:"retryable,omitempty"`
+	Started          time.Time      `json:"started"`
+	Finished         time.Time      `json:"finished"`
+	Caches           []CacheUse     `json:"caches,omitempty"`
+	Disk             *scratchBudget `json:"disk,omitempty"`
+	SourceBytes      int64          `json:"source_bytes"`
+	OutputBytes      int64          `json:"output_bytes"`
+	LogBytes         int64          `json:"log_bytes"`
+	LogTruncated     bool           `json:"log_truncated,omitempty"`
+	Outputs          []string       `json:"outputs,omitempty"`
 }
 
 func (r Result) retryable() bool {
@@ -160,22 +160,6 @@ func (s Store) excerpt(repository, key, name string, limit int64) (string, bool,
 	start := max(info.Size()-limit, 0)
 	data, err := io.ReadAll(io.NewSectionReader(file, start, limit))
 	return strings.ToValidUTF8(string(data), "�"), start > 0, err
-}
-
-func (s Store) lastWriters(repository string) (map[string]string, error) {
-	writers := map[string]string{}
-	err := readJSON(filepath.Join(s.Dir, repository, cachesFile), &writers)
-	if errors.Is(err, os.ErrNotExist) {
-		err = nil
-	}
-	return writers, err
-}
-
-func (s Store) recordWriters(repository string, writers map[string]string) error {
-	if err := s.ensureRepository(repository); err != nil {
-		return err
-	}
-	return writeJSON(filepath.Join(s.Dir, repository, cachesFile), writers)
 }
 
 func (s Store) supersede(repository, key, by string) (string, error) {

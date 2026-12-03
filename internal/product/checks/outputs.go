@@ -38,8 +38,8 @@ func measureSource(ctx context.Context, work string) (int64, error) {
 	return total, err
 }
 
-func collectOutputs(work string) ([]string, int64, error) {
-	raw := filepath.Join(work, rawOutDir)
+func collectOutputs(scratch, work string) ([]string, int64, error) {
+	raw := filepath.Join(scratch, rawOutDir)
 	if _, err := os.Lstat(raw); errors.Is(err, os.ErrNotExist) {
 		return nil, 0, nil
 	}

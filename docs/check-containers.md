@@ -13,7 +13,7 @@ An agent needs evidence that a commit passes the owner's gate, and that evidence
 
 ## Invariants
 
-- A check starts only for a commit on a branch the requesting run pushed through the host, and its source comes from the host's mirror, never from the agent's checkout.
+- A check starts only for a commit on a pushed branch under the requesting run's prefix. The broker fetches those branches into a temporary mirror on check scratch and copies the approved head and base from it.
 - A result is final for its repository, check, definition, head and base. Repeating a request or reading status never starts a second run.
 - Every check that starts is recorded in the requesting run's audit, and every recorded start ends in exactly one terminal record, including across a broker crash.
 - One check occupies the broker-wide slot from source preparation through container and workspace cleanup. A different check receives a retryable `busy` response, and each check may use up to 4 GiB of memory and two CPUs.
@@ -30,16 +30,20 @@ request ──► stored result, or the same job already preparing or running? �
 gate: pushed under this run's prefix? ──no──► refuse
    │ yes
    ▼
-copy source from the mirror ──► audit admission ──► run ──► clean up ──► audit and publish result
+fetch and copy source on scratch ──► audit admission ──► run ──► clean up ──► audit and publish result
 ```
 
 The broker assigns the slot before gating and copying. A second caller asking about the same check sees `preparing` with no execution ID until its admission is durable.
 
+## Local storage
+
+Provision an owner-only directory at `<evidence>/checks/.scratch` on a dedicated local filesystem with at most 16 GiB and 4,194,304 inodes. Reserve its backing space separately from evidence and allow execution from the mount if a check invokes a script or binary in `/src` directly. The broker checks the filesystem limits and requires at least 1 GiB free on the evidence filesystem before admitting a check. If the mount is absent, shares the evidence filesystem, or exceeds either limit, new runs are refused and stored results remain readable.
+
+Check fetches, source trees and raw output all use scratch. The container root is read-only and `/tmp` is temporary storage capped at 256 MiB. Persistent check caches are disabled. Remove a check's `caches` setting and approve the definition again before requesting a new run. The admitted attempt records the scratch byte and inode limits. Audit, result metadata and retained artifacts stay on the evidence filesystem, which retains a 5 GiB artifact budget.
+
 ## Decisions and accepted risks
 
 - Reading a stored result is not gated by run. A result is a fact about immutable commits, and every run can already read the whole repository. Revisit this if read access becomes per run.
-- Caches are shared within a repository so checks stay fast. A check can poison them for later checks of the same repository; this is accepted on a single-user workstation, and each result names the last writer of each cache.
-- Disk use is not capped while a check runs. The time limit bounds it, and retention bounds what is kept afterwards.
 - A pass, a failure and a timeout are final. A fault on the host's side can be retried, and the earlier attempt is archived, not deleted.
 - Failure policy follows what is at stake. If evidence cannot be recorded or a container or workspace cannot be removed, the broker refuses new checks until it restarts. If housekeeping fails (cleanup, pruning, recovery after a crash), checks wait or are refused, but the broker keeps serving runs.
 - Only the owner can force a rerun of a final result, and only from the host.

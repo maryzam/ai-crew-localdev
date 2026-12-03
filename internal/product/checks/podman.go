@@ -59,9 +59,10 @@ func podmanOutput(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-func (r *Runner) container(j *job, caches []CacheUse, log io.Writer, writers map[string]string) (int, error, error) {
-	source, output := filepath.Join(j.work, sourceTree), filepath.Join(j.work, rawOutDir)
-	if err := errors.Join(os.Mkdir(filepath.Join(j.work, rawDir), 0o700), os.Mkdir(output, 0o700)); err != nil {
+func (r *Runner) container(j *job, log io.Writer) (int, error, error) {
+	scratch := r.scratchPath(j)
+	source, output := filepath.Join(scratch, sourceTree), filepath.Join(scratch, rawOutDir)
+	if err := errors.Join(os.Mkdir(filepath.Join(scratch, rawDir), 0o700), os.Mkdir(output, 0o700)); err != nil {
 		return 0, err, nil
 	}
 	name := containerPrefix + j.execution
@@ -69,18 +70,18 @@ func (r *Runner) container(j *job, caches []CacheUse, log io.Writer, writers map
 	defer cancel()
 	_, outcome := podmanOutput(ctx, "unshare", "chown", "-hR", "1:1", "--", source, output)
 	if outcome == nil {
-		_, outcome = podmanOutput(ctx, r.createArgs(j, caches, name, source, output)...)
+		_, outcome = podmanOutput(ctx, r.createArgs(j, name, source, output)...)
 	}
 	exit := 0
 	if outcome == nil {
-		exit, outcome = r.start(j, name, caches, log, writers)
+		exit, outcome = r.start(j, name, log)
 	}
 	cleanup, cancelCleanup := context.WithTimeout(context.Background(), podmanBudget)
 	defer cancelCleanup()
 	return exit, outcome, removeContainer(cleanup, name)
 }
 
-func (r *Runner) createArgs(j *job, caches []CacheUse, name, source, output string) []string {
+func (r *Runner) createArgs(j *job, name, source, output string) []string {
 	definition, network := j.Request.Definition, "none"
 	if definition.Network {
 		network = "pasta:--no-map-gw"
@@ -93,18 +94,13 @@ func (r *Runner) createArgs(j *job, caches []CacheUse, name, source, output stri
 		"--network", network, "--http-proxy=false", "--user", "0:0", "--userns=nomap", "--pid=private", "--ipc=private", "--uts=private",
 		"--cap-drop", "all", "--security-opt", "no-new-privileges", "--hooks-dir", filepath.Join(r.options.Store.Dir, hooksDir), "--image-volume=ignore", "--no-healthcheck",
 		"--memory", memory, "--memory-swap", memory, "--pids-limit", strconv.Itoa(definition.Pids), "--cpus", strconv.Itoa(definition.CPUs), "--timeout", strconv.Itoa(definition.TimeoutSeconds + 1),
+		"--read-only", "--read-only-tmpfs=false", "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
 		"--env", "AI_CREW_CHECK=" + j.Request.Check, "--env", "AI_CREW_CHECK_HEAD=" + j.Request.Head, "--env", "AI_CREW_CHECK_BASE=" + j.Request.Base, "--env", "AI_CREW_CHECK_OUT=/out",
 		"--volume", source + ":/src:Z", "--volume", output + ":/out:Z"}
-	for _, use := range caches {
-		args = append(args, "--volume", use.Volume+":"+use.Path)
-	}
 	return append(args, "--workdir", "/src", "--entrypoint", string(entrypoint), strings.TrimPrefix(definition.Image, "sha256:"))
 }
 
-func (r *Runner) start(j *job, name string, caches []CacheUse, log io.Writer, writers map[string]string) (int, error) {
-	if err := r.cacheWriters(j, caches, writers, "unknown:"+j.execution); err != nil {
-		return 0, err
-	}
+func (r *Runner) start(j *job, name string, log io.Writer) (int, error) {
 	timeout := time.Duration(j.Request.Definition.TimeoutSeconds) * time.Second
 	ctx, cancel := context.WithTimeout(r.ctx, timeout)
 	defer cancel()
@@ -129,17 +125,7 @@ func (r *Runner) start(j *job, name string, caches []CacheUse, log io.Writer, wr
 			return 0, errors.Join(fmt.Errorf("podman could not run the check: %w", err), inspectErr)
 		}
 	}
-	return exit, r.cacheWriters(j, caches, writers, j.execution)
-}
-
-func (r *Runner) cacheWriters(j *job, caches []CacheUse, writers map[string]string, value string) error {
-	if len(caches) == 0 {
-		return nil
-	}
-	for _, cache := range caches {
-		writers[cache.Volume] = value
-	}
-	return r.options.Store.recordWriters(strings.ToLower(j.Request.Repository), writers)
+	return exit, nil
 }
 
 func removeContainer(ctx context.Context, name string) error {

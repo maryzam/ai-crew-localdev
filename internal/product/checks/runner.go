@@ -32,6 +32,7 @@ type Recorder func(run, event string, data any) error
 
 type Options struct {
 	Store     Store
+	Scratch   string
 	Namespace string
 	Charge    Recorder
 	Record    Recorder
@@ -62,19 +63,26 @@ type job struct {
 }
 
 type event struct {
-	Execution string `json:"execution,omitempty"`
-	Key       string `json:"key"`
-	Check     string `json:"check"`
-	Head      string `json:"head"`
-	Base      string `json:"base,omitempty"`
-	State     string `json:"state,omitempty"`
-	ExitCode  int    `json:"exit_code,omitempty"`
-	Reason    string `json:"reason,omitempty"`
+	Execution string         `json:"execution,omitempty"`
+	Key       string         `json:"key"`
+	Check     string         `json:"check"`
+	Head      string         `json:"head"`
+	Base      string         `json:"base,omitempty"`
+	State     string         `json:"state,omitempty"`
+	Disk      *scratchBudget `json:"disk,omitempty"`
+	ExitCode  int            `json:"exit_code,omitempty"`
+	Reason    string         `json:"reason,omitempty"`
 }
 
 func NewRunner(options Options) (*Runner, error) {
 	if strings.ContainsAny(options.Store.Dir, ":,") {
 		return nil, fmt.Errorf("check store %s must not contain ':' or ','", options.Store.Dir)
+	}
+	if options.Scratch == "" {
+		options.Scratch = filepath.Join(options.Store.Dir, ".scratch")
+	}
+	if !filepath.IsAbs(options.Scratch) || filepath.Clean(options.Scratch) != options.Scratch || strings.ContainsAny(options.Scratch, ":,") {
+		return nil, errors.New("the check scratch path must be clean and absolute without ':' or ','")
 	}
 	if os.Geteuid() == 0 {
 		return nil, errors.New("check containers require rootless Podman")
@@ -126,12 +134,24 @@ func (r *Runner) Request(ctx context.Context, request Request, materialize func(
 		r.mu.Unlock()
 		return status, err
 	}
+	disk, err := r.scratchCapacity()
+	if err == nil {
+		err = securefile.RequireFreeSpace(r.options.Store.Dir, securefile.MinEvidenceFreeBytes)
+	}
+	if err != nil {
+		r.mu.Unlock()
+		return Status{}, Refusal{Reason: err.Error()}
+	}
+	if len(request.Definition.Caches) != 0 {
+		r.mu.Unlock()
+		return Status{}, Refusal{Reason: persistentCachesDisabled + " and approve it again"}
+	}
 	execution, err := randomHex()
 	if err != nil {
 		r.mu.Unlock()
 		return Status{}, err
 	}
-	current := &job{attempt: attempt{Request: request}, execution: execution}
+	current := &job{attempt: attempt{Request: request, Disk: &disk}, execution: execution}
 	current.work = filepath.Join(r.options.Store.Dir, workDir, current.execution)
 	r.current = current
 	r.working.Add(1)
@@ -171,7 +191,10 @@ func (r *Runner) Request(ctx context.Context, request Request, materialize func(
 }
 
 func (r *Runner) rejectPreparation(current *job, cause error) error {
-	cleanup := r.discard(current.work)
+	cleanup := r.cleanWorkspace(current)
+	if cleanup == nil {
+		cleanup = os.RemoveAll(current.work)
+	}
 	r.release(cleanup)
 	return errors.Join(cause, cleanup)
 }
@@ -180,17 +203,24 @@ func (r *Runner) prepare(ctx context.Context, current *job, materialize func(con
 	if err := os.Mkdir(current.work, 0o700); err != nil {
 		return err
 	}
-	if err := errors.Join(current.save(), securefile.SyncDirectory(filepath.Dir(current.work)), os.Mkdir(filepath.Join(current.work, srcDir), 0o700)); err != nil {
+	if err := errors.Join(current.save(), securefile.SyncDirectory(filepath.Dir(current.work))); err != nil {
+		return err
+	}
+	scratch := r.scratchPath(current)
+	if err := os.Mkdir(scratch, 0o700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(filepath.Join(scratch, srcDir), 0o700); err != nil {
 		return err
 	}
 	bounded, cancel := context.WithTimeout(ctx, prepareBudget)
 	defer cancel()
 	defer context.AfterFunc(r.ctx, cancel)()
-	if err := materialize(bounded, filepath.Join(current.work, sourceTree)); err != nil {
+	if err := materialize(bounded, filepath.Join(scratch, sourceTree)); err != nil {
 		return err
 	}
 	var err error
-	current.sourceBytes, err = measureSource(bounded, current.work)
+	current.sourceBytes, err = measureSource(bounded, scratch)
 	return err
 }
 
