@@ -54,6 +54,12 @@ func (c *Client) BindContainer(ctx context.Context, run, container string) error
 	return c.call(ctx, http.MethodPost, "/runs/"+run+"/container", map[string]string{"container": container}, nil)
 }
 
+func (c *Client) RerunCheck(ctx context.Context, execution string) (CheckRerun, error) {
+	var rerun CheckRerun
+	err := c.call(ctx, http.MethodPost, "/checks/rerun", map[string]string{"execution": execution}, &rerun)
+	return rerun, err
+}
+
 func (c *Client) call(ctx context.Context, method, path string, body, out any) error {
 	encoded, err := json.Marshal(body)
 	if err != nil {

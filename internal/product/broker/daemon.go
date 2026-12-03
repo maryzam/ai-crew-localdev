@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
+	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/gateway"
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
@@ -66,6 +67,8 @@ type Daemon struct {
 	githubMu   sync.Mutex
 	github     *github.App
 	gateway    *gateway.Gateway
+	checks     *checks.Runner
+	checksErr  error
 	view       phoenix.View
 	viewStart  sync.Mutex
 }
@@ -150,6 +153,7 @@ func openDaemon(registry agents.Registry, runtimeDir string) (*Daemon, error) {
 	if d.gateway, err = gateway.New(gateway.Options{Dir: filepath.Join(d.stateDir, "git"), Remote: githubRemote, MemoryMiB: memoryMiB, CPUSeconds: cpuSeconds}); err != nil {
 		return nil, err
 	}
+	d.openChecks(evidencePath, data)
 	return d, nil
 }
 
@@ -165,8 +169,13 @@ func (d *Daemon) startView() {
 	}()
 }
 
-func (d *Daemon) serveControl(ctx context.Context) error {
-	defer d.closeAll()
+func (d *Daemon) serveControl(ctx context.Context) (err error) {
+	defer func() {
+		if d.checks != nil {
+			err = errors.Join(err, d.checks.Close())
+		}
+		d.closeAll()
+	}()
 	socket := filepath.Join(d.runtimeDir, ControlSocketName)
 	_ = os.Remove(socket)
 	listener, err := net.Listen("unix", socket)
@@ -177,6 +186,7 @@ func (d *Daemon) serveControl(ctx context.Context) error {
 	mux.HandleFunc("POST /runs", d.handleRegister(true))
 	mux.HandleFunc("POST /runs/{run}/attach", d.handleRegister(false))
 	mux.HandleFunc("POST /runs/{run}/container", d.handleContainer)
+	mux.HandleFunc("POST /checks/rerun", d.handleCheckRerun)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
@@ -184,6 +194,9 @@ func (d *Daemon) serveControl(ctx context.Context) error {
 	case err := <-served:
 		return err
 	case <-ctx.Done():
+	}
+	if d.checks != nil {
+		d.checks.Stop()
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), shutdownBudget)
 	defer cancel()
