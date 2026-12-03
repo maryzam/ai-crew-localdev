@@ -126,33 +126,38 @@ func (s Shim) call(ctx context.Context, method, path string, payload io.Reader, 
 }
 
 func (s Shim) exchange(ctx context.Context, method, path, contentType string, payload io.Reader, budget time.Duration, out any) error {
-	client := &http.Client{Timeout: budget, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", s.Socket)
-	}}}
-	request, err := http.NewRequestWithContext(ctx, method, "http://run"+path, payload)
+	status, answer, err := s.do(ctx, method, path, contentType, payload, budget)
 	if err != nil {
 		return err
 	}
-	if contentType != "" {
-		request.Header.Set("Content-Type", contentType)
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return fmt.Errorf("the host broker is unreachable: %w", err)
-	}
-	defer func() { _ = response.Body.Close() }()
-	answer, err := io.ReadAll(io.LimitReader(response.Body, replyLimit+1))
-	if err != nil {
-		return err
-	}
-	if len(answer) > replyLimit {
-		return fmt.Errorf("the host broker's reply is larger than %d MiB", replyLimit>>20)
-	}
-	if response.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		return errors.New(strings.TrimSpace(string(answer)))
 	}
 	if out == nil {
 		return nil
 	}
 	return json.Unmarshal(answer, out)
+}
+
+func (s Shim) do(ctx context.Context, method, path, contentType string, payload io.Reader, budget time.Duration) (int, []byte, error) {
+	client := &http.Client{Timeout: budget, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", s.Socket)
+	}}}
+	request, err := http.NewRequestWithContext(ctx, method, "http://run"+path, payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, nil, fmt.Errorf("the host broker is unreachable: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	answer, err := io.ReadAll(io.LimitReader(response.Body, replyLimit+1))
+	if err == nil && len(answer) > replyLimit {
+		err = fmt.Errorf("the host broker's reply is larger than %d MiB", replyLimit>>20)
+	}
+	return response.StatusCode, answer, err
 }

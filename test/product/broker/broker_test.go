@@ -181,6 +181,13 @@ func startHost(t *testing.T) *host {
 		"  while [ -e hold-events ] || [ ! -e \"died-$id-$since\" ]; do sleep 0.05; done; echo died ;;\n" +
 		"wait) name=\"${2#id-}\"; name=\"${name%-*}\"; while [ ! -e \"down-$name\" ]; do sleep 0.05; done ;;\n" +
 		"info) if [ -e no-events ]; then echo none; else echo file; fi ;;\n" +
+		"ps|rm) ;;\n" +
+		"unshare) shift; [ \"$1\" = chown ] || \"$@\" ;;\n" +
+		"create) while [ \"$#\" -gt 1 ]; do case \"$1\" in --name) name=$2 ;; --volume) case \"$2\" in *:/src:Z) src=${2%:/src:Z} ;; *:/out:Z) out=${2%:/out:Z} ;; esac ;; esac; shift; done\n" +
+		"  printf '%s\\n' \"$src\" \"$out\" >\"$name\" ;;\n" +
+		"start) while [ -e hold-checks ]; do sleep 0.05; done; { read -r src; read -r out; } <\"$4\"\n" +
+		"  (cd \"$src\" && AI_CREW_CHECK_SUMMARY=\"$out/summary\" sh check); code=$?; echo \"$code\" >\"$4.exit\"; exit \"$code\" ;;\n" +
+		"inspect) echo \"exited $(cat \"$5.exit\")\" ;;\n" +
 		"*) echo \"unexpected podman $*\" >&2; exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(h.podman, "podman"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)

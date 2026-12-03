@@ -37,7 +37,7 @@ func NewRoot(registry agents.Registry, service loginService, tasks upService, ev
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetOut(out)
 	root.SetErr(errOut)
-	root.AddCommand(newInitCommand(out), newUpCommand(tasks), newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry), newShimCommand())
+	root.AddCommand(newInitCommand(out), newUpCommand(tasks), newLoginCommand(registry, service, out), newLogsCommand(evidence, out), newCaptureCommand(evidence, out), newBrokerCommand(registry), newShimCommand(), newCheckCommand(out))
 	return root
 }
 
