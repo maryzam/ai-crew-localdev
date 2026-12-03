@@ -239,13 +239,17 @@ func (r *Root) prunables() ([]prunable, int64, error) {
 			total += size
 		}
 	}
+	sortPrunables(items)
+	return items, total, nil
+}
+
+func sortPrunables(items []prunable) {
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].modified.Equal(items[j].modified) {
 			return items[i].path < items[j].path
 		}
 		return items[i].modified.Before(items[j].modified)
 	})
-	return items, total, nil
 }
 
 func measure(path string) (int64, time.Time, error) {

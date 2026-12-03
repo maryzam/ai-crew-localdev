@@ -70,11 +70,30 @@ type Daemon struct {
 	viewStart  sync.Mutex
 }
 
-func New(registry agents.Registry) (*Daemon, error) {
+func Serve(ctx context.Context, registry agents.Registry) (err error) {
 	runtimeDir, err := paths.Runtime()
 	if err != nil {
-		return nil, err
+		return err
 	}
+	if err := securefile.EnsureOwnerOnlyDir(runtimeDir); err != nil {
+		return err
+	}
+	lock, err := securefile.LockDirectory(runtimeDir, 0)
+	if errors.Is(err, securefile.ErrBusy) {
+		return errors.New("another broker is already running")
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	d, err := openDaemon(registry, runtimeDir)
+	if err != nil {
+		return err
+	}
+	return d.serveControl(ctx)
+}
+
+func openDaemon(registry agents.Registry, runtimeDir string) (*Daemon, error) {
 	configDir, err := paths.Config()
 	if err != nil {
 		return nil, err
@@ -113,7 +132,7 @@ func New(registry agents.Registry) (*Daemon, error) {
 	if d.githubAPI, err = url.Parse(githubAPI); err != nil {
 		return nil, fmt.Errorf("GitHub API: %w", err)
 	}
-	for _, dir := range []string{data, d.stateDir, runtimeDir} {
+	for _, dir := range []string{data, d.stateDir} {
 		if err := securefile.EnsureOwnerOnlyDir(dir); err != nil {
 			return nil, err
 		}
@@ -146,15 +165,8 @@ func (d *Daemon) startView() {
 	}()
 }
 
-func (d *Daemon) Serve(ctx context.Context) error {
-	lock, err := securefile.LockDirectory(d.runtimeDir, 0)
-	if errors.Is(err, securefile.ErrBusy) {
-		return errors.New("another broker is already running")
-	}
-	if err != nil {
-		return err
-	}
-	defer func() { _ = lock.Close() }()
+func (d *Daemon) serveControl(ctx context.Context) error {
+	defer d.closeAll()
 	socket := filepath.Join(d.runtimeDir, ControlSocketName)
 	_ = os.Remove(socket)
 	listener, err := net.Listen("unix", socket)
@@ -170,7 +182,6 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	go func() { served <- server.Serve(listener) }()
 	select {
 	case err := <-served:
-		d.closeAll()
 		return err
 	case <-ctx.Done():
 	}
@@ -181,7 +192,6 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		err = server.Close()
 	}
 	<-served
-	d.closeAll()
 	return err
 }
 
