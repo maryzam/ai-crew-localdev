@@ -27,6 +27,8 @@ verify-go:
 	$(MAKE) lint
 
 docs-check:
+	bash scripts/check-docs-intent_test.sh
+	bash scripts/check-docs-intent.sh
 	@set -e; \
 	missing=0; \
 	for tool in lychee markdownlint-cli2 codespell; do \

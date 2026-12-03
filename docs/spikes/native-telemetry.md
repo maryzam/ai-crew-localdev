@@ -1,6 +1,6 @@
 # Native telemetry spike
 
-Step 0(b) of the v0 pivot: what the genuine Claude Code 2.1.302 and Codex 0.163.0 CLIs (the versions pinned in PR #120) emit over OTLP, which settings layers control it, and how a run's correlation context reaches every record. The spike informed the collection design in `pivot_proposal.md` section 3 and its implementation in `internal/product/telemetry` and `internal/product/evidence`.
+Step 0(b) of the v0 pivot: what the genuine Claude Code 2.1.302 and Codex 0.163.0 CLIs (the versions the product pins) emit over OTLP, which settings layers control it, and how a run's correlation context reaches every record. The spike informed the collection design in `pivot_proposal.md` section 3 and its implementation in `internal/product/telemetry` and `internal/product/evidence`.
 
 ## Result
 
@@ -17,7 +17,7 @@ Collection and use are separate layers. Collection stores everything each CLI em
 
 ## Method
 
-`make telemetry-check` runs the black-box suite in `test/product/telemetry`. It builds each pinned CLI from the npm registry on the digest-pinned Node image used by PR #120, adds the product's `telemetry.ImageFiles` and `ImageEnv`, and runs it in rootless Podman with `--network none`. No credential is used: a scripted model on a Unix socket answers the first turn with one shell tool call and the second with a final answer, so each run produces a prompt, a response, tool input, and tool output, each marked by a random sentinel. Claude uses the Anthropic Messages stream with a placeholder `CLAUDE_CODE_OAUTH_TOKEN`; Codex uses a custom `responses` provider with `gpt-6-sol`, whose only shell path in 0.163.0 is the namespaced JavaScript `functions.exec` tool calling `tools.exec_command`.
+`make telemetry-check` runs the black-box suite in `test/product/telemetry`. It builds each pinned CLI from the npm registry on the product's digest-pinned Node image, adds the product's `telemetry.ImageFiles` and `ImageEnv`, and runs it in rootless Podman with `--network none`. No credential is used: a scripted model on a Unix socket answers the first turn with one shell tool call and the second with a final answer, so each run produces a prompt, a response, tool input, and tool output, each marked by a random sentinel. Claude uses the Anthropic Messages stream with a placeholder `CLAUDE_CODE_OAUTH_TOKEN`; Codex uses a custom `responses` provider with `gpt-6-sol`, whose only shell path in 0.163.0 is the namespaced JavaScript `functions.exec` tool calling `tools.exec_command`.
 
 The OTLP path is the production one. The container is launched as the product must launch it: `--userns keep-id:uid=1000,gid=1000 --user 0:0`, so the operator's UID maps to the agent user whatever the host UID is. The root entrypoint starts the loopback forwarder on port 4318 to the run-socket path and drops to the agent user. The `runtelemetry.Receiver` on that socket writes into an `evidence.Root`. Each CLI also gets a hostile launch environment, hostile user settings, hostile repository settings (Claude), and hostile `-c` flags (Codex) that turn telemetry off, divert the endpoint, and forge `ai.run.id` and `ai.agent`, and the agent kills every process it can signal before the CLI starts. Assertions read only the stored evidence through `runtelemetry.Summarize` and the raw `otel.jsonl`. Host-only scenarios cover receiver restarts, concurrent pruning and acknowledged writes, storage failures, busy locks, and refused requests without Podman.
 
@@ -63,7 +63,7 @@ Settings precedence observed: `/etc/codex/managed_config.toml` overrides `CODEX_
 - Request-level linkage is available without adding an AI Crew identifier. Claude's response `Request-Id` appears as the native record attribute `request_id`. Codex sends a W3C `traceparent` whose trace and span IDs match its native OTLP records; its session, thread, and client-request IDs remain the same across successive generation requests and do not establish request-level linkage. `TestPinnedCLIsExposeRequestHeadersThatMatchTheirTelemetry` proves these mappings against the pinned genuine CLIs and scripted responses.
 - With default intervals both CLIs exported one batch per signal at process exit in short runs, so a killed Claude container lost everything. The pinned intervals bound the loss to the last export interval.
 - Static OTLP headers (`OTEL_EXPORTER_OTLP_HEADERS`, Codex `headers = { ... }`) arrived on every export, but like resource attributes they are claims from a process the agent controls.
-- Codex posted `POST /v1/analytics/codex/turn-costs` (body: `turn_ids`) to the model provider base URL. Whether the PR #120 proxy allows that path is a model-proxy decision outside this change.
+- Codex posted `POST /v1/analytics/codex/turn-costs` (body: `turn_ids`) to the model provider base URL. Whether the model proxy allows that path is a model-proxy decision outside this change.
 - Local runs passed while CI failed with `Permission denied` on the sockets and `EACCES` on agent settings because the host UID happened to equal the image's agent UID. The explicit user namespace mapping removes that dependence.
 
 ## Collection implementation
