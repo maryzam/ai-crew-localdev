@@ -20,19 +20,18 @@ Every path is under `${XDG_DATA_HOME:-~/.local/share}/ai-crew/evidence`, and eve
 ai logs [run-id]
 ```
 
-Shows the latest run or the one you name: stored records, receiver losses, capture counts and losses, and one usage row per agent, session, and model with tokens, cache reads and writes, cache hit share, and estimated cost. A value a CLI did not report shows as `-` rather than zero. Claude Code reports an estimated cost; Codex reports none.
+Shows the latest run or the one you name:
 
-It also compares the model requests the broker forwarded, per agent and against the run's request budget, with the request count the agents' telemetry reports, and totals cached against uncached prompt tokens. A gap between the two request counts points at lost or disabled agent telemetry.
-
-It also counts human input per agent from the agents' native telemetry: user prompts (`user_prompt`) and permission decisions a person made (`tool_decision` with a `user` source). Idle time is the sum, per session, of the gaps between the agent's last recorded activity and each human input, so it measures time the run spent waiting for a person. Prompts from non-interactive Codex sessions (`codex exec`, including reviews one agent starts through another) are not counted. When the run records a usage-limit wait and its automatic resume, the report excludes the portion of each same-agent session gap that overlaps that wait. Input without a session ID contributes to the counts only. Claude Code telemetry does not mark non-interactive sessions, so prompts sent with `claude -p`, including the one a resumed `claude -p` repeats, count as human input. These figures are reported by the agents, not enforced by the broker, and are only as complete as the stored telemetry.
+- Stored records and anything lost, for telemetry and for capture.
+- Usage per agent, session and model: tokens, cache reads and writes, cache hit share and, for Claude Code, estimated cost. A value a CLI did not report shows as `-`, never zero.
+- Model requests the broker forwarded against the requests the agents' telemetry reports, and against the run's request budget. A gap points at lost or disabled agent telemetry.
+- Human input per agent (prompts and permission decisions a person made) and the idle time the run spent waiting for it. These come from the agents' own telemetry, so they are only as complete as it is; prompts sent with `claude -p` count as human input.
 
 ## Model request budget
 
-A per-run budget on model generation requests (Claude `/messages`, Codex `/responses`) is off unless you set one. To set it, write a private (0600) `budget.json` in the AI Crew configuration directory with `{"model_requests_per_run": N}`; `0` turns it off. The budget covers every agent and sub-agent in the run's container, because all of them reach the model through the same run socket. Other model calls, such as token counting, are not counted.
+A per-run budget on model generation requests (Claude `/messages`, Codex `/responses`) is off unless you set one. Write a private (0600) `budget.json` in the AI Crew configuration directory with `{"model_requests_per_run": N}`; `0` turns it off. The budget covers every agent and sub-agent in the run's container, and the count comes from the run's audit, so it survives broker restarts.
 
-The count is the number of generation requests the model proxy forwarded, as recorded in the run's audit, so it survives a broker restart and includes requests sent while the budget was off. At or above 80% of the budget, the audit records a warning when the proxy next handles a generation request. A broker restart with the same limit preserves the warning and exhaustion state. At the budget the proxy refuses further generation with a non-retryable `429` and audits each refusal; telemetry, capture, `ai logs` and GitHub access keep working, and all evidence stays readable.
-
-The broker reads `budget.json` when it opens or rebinds a run and refuses the run if the file is invalid, so a changed budget applies to a running task after the broker restarts.
+At 80% of the budget the audit records a warning. At the budget, further generation is refused with a non-retryable `429`; telemetry, capture, `ai logs` and GitHub access keep working. The broker reads `budget.json` when it opens or rebinds a run and refuses the run if the file is invalid, so a changed budget reaches a running task after the broker restarts.
 
 ## `ai capture`
 
@@ -55,16 +54,9 @@ Authentication headers, cookies, and URL query strings are never stored. Capture
 
 ## Limits and failures
 
-| Situation | Limit | What happens |
-|-----------|-------|--------------|
-| All telemetry and capture | 50 GiB | Before each run, `ai up` deletes and records the oldest finished runs' `otel.jsonl` and `wire/`, and refuses to start if active runs alone exceed the budget |
-| Free space on the evidence volume | 1 GiB | Telemetry and capture stop and are counted as failed; the agent keeps working |
-| One request or response body | 64 MiB | The traffic passes untouched; only the first 64 MiB is kept and the exchange is marked incomplete |
-| Bodies held in memory | About 256 MiB across running requests | The traffic passes untouched; further bytes are not kept and those exchanges are marked incomplete |
-| Evidence directory busy | 2 seconds per write | The exchange or telemetry batch is counted as failed; model traffic never waits for storage |
-| Exchanges waiting to be stored | 256 | One writer stores exchanges in order; when 256 are waiting, each further exchange is counted as failed straight away |
-| Shutdown | 10 seconds | Exchanges still waiting are counted as failed and never written later; every exchange ends up counted once, as stored or failed |
-| Stream aborted midway | None | What reached the agent is kept and the exchange is marked incomplete |
-| Model generation requests per run | Off unless `budget.json` sets one | Warning recorded at 80%; further generation is refused with a non-retryable `429`; evidence stays readable |
+Telemetry and capture never slow or stop the agent. When storage is slow, busy, full or over budget, the data is dropped and counted, and `ai logs` shows the count. A very large or aborted body is kept in part and marked incomplete.
 
-These bounded losses apply to telemetry and capture. Audit and required lifecycle evidence fail closed: a credential or host action is withheld if its audit cannot be stored, and a usage-limit or request-budget evidence failure stops further model forwarding or automatic resume. Phoenix delivery is separate; its failure warns without blocking work, and raw local evidence remains readable.
+- **Evidence budget, 50 GiB.** Before each run, `ai up` prunes the oldest finished runs' `otel.jsonl` and `wire/` and records each deletion. It refuses to start when active runs alone exceed the budget.
+- **Free space, 1 GiB.** Below it, telemetry and capture stop and are counted as failed; the agent keeps working.
+
+Audit and lifecycle evidence fail closed instead: a credential or host action is withheld if its audit cannot be stored, and a failure to record a usage-limit or request-budget decision stops further model forwarding or automatic resume. Phoenix is only a view; when it fails, work continues and the stored evidence stays readable.

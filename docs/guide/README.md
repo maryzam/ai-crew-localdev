@@ -8,4 +8,4 @@ For people running Claude Code or Codex with `ai`.
 | [Agent Login](login.md) | `ai login claude` and `ai login codex`: broker-held subscription logins, generations, and their evidence |
 | [Telemetry and Wire Capture](telemetry.md) | `ai logs` and `ai capture`: run evidence, usage, cache, and full request and response capture |
 
-The design, its accepted risks, and the proofs it must pass are in the [pivot proposal](../../pivot_proposal.md).
+Why it works the way it does: the [pivot proposal](../../pivot_proposal.md) for the overall design and its accepted risks, and the design notes on [check containers](../check-containers.md), [telemetry collection](../telemetry-collection.md) and [raw body capture](../spikes/raw-body-capture.md).

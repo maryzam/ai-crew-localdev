@@ -34,15 +34,15 @@ make install
 
 ## Accept the agents on this host
 
-`ai up` launches an agent only after its live check passed on this host with the pinned CLI version. Stop any running broker first (`pkill -f 'ai broker'`; live runs reconnect on their next `ai up`) so the check certifies the build you just made, then run:
+`ai up` launches an agent only after it has passed a live check on this host with the pinned CLI version. Stop any running broker first so the check covers the build you just made (`pkill -f 'ai broker'`; live runs reconnect on their next `ai up`), then run:
 
 ```text
 make v0-acceptance
 ```
 
-It runs each agent you logged in through the real provider and prints one line per proof: `passed`, `FAILED`, or `not run`. A proof is never reported as passed when it did not run. Support for the candidate version is removed before testing and restored in `${XDG_CONFIG_HOME:-~/.config}/ai-crew/supported-agents` only after its model, copied-placeholder, exact request-to-telemetry correlation, and applicable host-refresh proofs pass. Refresh must occur during this candidate run and be followed by a successful model request. An unexpired login that never refreshes leaves that proof not run; historical refresh records cannot certify the candidate.
+It runs each logged-in agent against the real provider and prints one line per proof: `passed`, `FAILED`, or `not run`. An agent is added to `${XDG_CONFIG_HOME:-~/.config}/ai-crew/supported-agents` only when its required proofs pass in this run; a proof that did not run never counts as passed. Login refresh is proved only if a refresh happens during the run, so an unexpired login shows that proof as `not run`. The command exits 0 when every proof passed, 1 when any failed, and 3 when some did not run.
 
-The command exits 0 when every proof passed, 1 when any failed, and 3 when none failed but some did not run. GitHub or AWS failures do not grant model support or erase independently completed model proofs. The GitHub and AWS proofs run when you name a sandbox:
+GitHub and AWS proofs run when you name a sandbox; their failures never affect model support:
 
 | Variable | Meaning |
 |---|---|
@@ -61,11 +61,10 @@ From the project's checkout:
 ai init --repository owner/name --aws-role arn:aws:iam::123456789012:role/agents --aws-region eu-west-1
 ```
 
-Every flag is optional; plain `ai init` creates a profile with project and model access only and refuses an existing profile. Re-run with explicit update flags to preserve unspecified settings. Repeated `--cache /path/in/container` flags replace the previous cache list; paths must be clean absolute container paths outside reserved home, checkout, system, and broker locations. Declared caches survive container replacement alongside the checkout, native home volumes, and host evidence; the container's writable layer is discarded. Cache initialization has a 10-second budget and must finish before any task command starts; a failed or interrupted setup is refused and a later `ai up` retries with a fresh container.
-
-`ai init --containerfile` creates `.ai-crew/Containerfile`, layered on the task image, for project tools; after you edit it, run the command again to approve the new content. It prints the SHA-256 it approved so you can compare, and `ai up` refuses content you have not approved.
-
-The profile is stored on the host, not in the checkout, so an agent cannot change it. `ai init` refuses a checkout that contains your home directory, overlaps host login or AI Crew state, or sits inside another profiled checkout.
+- Every flag is optional. Plain `ai init` creates a profile with project and model access only and refuses an existing profile; re-run it with explicit flags to change settings, and the ones you do not name are kept.
+- Repeat `--cache /path/in/container` to declare the cache directories that survive container replacement; the flags you pass replace the whole earlier list.
+- `ai init --containerfile` creates `.ai-crew/Containerfile`, layered on the task image, for project tools. After you edit it, run the command again to approve the new content; it prints the SHA-256 it approved, and `ai up` refuses content you have not approved.
+- The profile is stored on the host, not in the checkout, so an agent cannot change it. `ai init` refuses a checkout that contains your home directory, overlaps host login or AI Crew state, or sits inside another profiled checkout.
 
 ## Working
 

@@ -37,7 +37,7 @@ ai capture status|on|off|export      control and read full request and response 
 
 - [User guide](docs/guide/README.md): running agents, logins, and evidence.
 - [Pivot proposal](pivot_proposal.md): the design, its accepted risks, and the proofs it must pass.
-- [Native telemetry spike](docs/spikes/native-telemetry.md) and [raw body capture spike](docs/spikes/raw-body-capture.md): what the pinned CLIs emit and why evidence is collected the way it is.
+- Design notes: [check containers](docs/check-containers.md), [telemetry collection](docs/telemetry-collection.md) and [raw body capture](docs/spikes/raw-body-capture.md): why checks and evidence work the way they do.
 
 ## Development
 

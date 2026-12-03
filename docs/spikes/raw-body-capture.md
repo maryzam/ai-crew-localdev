@@ -28,13 +28,11 @@ Estimated from local usage counts over three weeks at 4 bytes per token, whole C
 
 ## Mechanism
 
-[`internal/product/wirecapture`](../../internal/product/wirecapture) is an HTTP handler wrapper placed outside the model proxy. The proxy, the credential, and the response redactor stay inside it, so it sees only the placeholder and redacted responses, and it stores an allowlist of headers rather than filtering a denylist.
+[`internal/product/wirecapture`](../../internal/product/wirecapture) wraps the model proxy from the outside. It therefore sees only the placeholder credential and responses the proxy has already redacted, and it stores an allowlist of headers rather than filtering a denylist.
 
-Bodies are split by content into chunks averaging about 6 KiB, at most 32 KiB, and each distinct chunk is stored once while one recorder is running; a recorder restarted within the same run stores repeated history once more. Across 40 seeds of a simulated 120-turn conversation, this stored a median of 4.0% of the wire bytes and at worst 9.4%; a run with little repeated history stores far more. This needs no knowledge of either provider's format, reproduces each body byte for byte, and tolerates insertions in the middle of a request, which is where each new message lands. Storing the exact bytes rules out splitting on parsed JSON, which would change key order and whitespace.
-
-Writes happen after the response on a background goroutine, under a memory budget, so slow or failing storage cannot delay model traffic. Any failure is counted and recorded.
+Bodies are stored as exact bytes, deduplicated by content-defined chunks. That needs no knowledge of either provider's format and tolerates new messages landing mid-request; in simulated long conversations it stored under a tenth of the wire bytes, though a run with little repeated history stores far more. Writes happen after the response, under a memory budget, so slow or failing storage never delays model traffic, and every failure is counted.
 
 ## Not verified
 
-- Live subscription traffic. The scenarios use the genuine CLIs against scripted models, so the rate-limit header names, the `Request-Id` join, request compression on the real backends, and real deduplication ratios are unconfirmed until `ai up` runs.
-- `cleanupPeriodDays` in managed settings. It is set, but a short print-mode run did not delete old transcripts even without it, so no automated check proves it takes effect.
+- Live subscription traffic beyond what `make v0-acceptance` proves. The hermetic scenarios use the genuine CLIs against scripted models, so real rate-limit header names, request compression on the real backends and real deduplication ratios are confirmed only by live runs.
+- `cleanupPeriodDays` in managed settings. It is set, but no automated check proves it takes effect.

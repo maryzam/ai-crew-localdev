@@ -25,7 +25,7 @@ claude login published for the broker as generation 3f9c0a6e1b2d4c58
 
 Superseded generations are removed after the new one is recorded. If anything fails before the record is written, including an abandoned sign-in, a rejected token, or a full disk, the previous login stays in force and the failure reason is recorded.
 
-Publishing a login does not grant agent support. `make v0-acceptance` must prove the current candidate's model request, copied-placeholder rejection, exact request-to-telemetry correlation, and applicable host refresh followed by a successful request. Required proofs that fail or do not run leave the candidate unsupported. Older refresh evidence cannot certify a new candidate.
+Publishing a login does not make an agent supported; [accept it](ai.md#accept-the-agents-on-this-host) with `make v0-acceptance` first.
 
 ## Files
 
@@ -41,12 +41,4 @@ A credential file edited or replaced by hand no longer matches its recorded dige
 
 ## Limits
 
-| Step | Budget |
-|------|--------|
-| Podman health check | 10 seconds |
-| Login image build | 10 minutes |
-| Native sign-in | 15 minutes, after which the container is stopped |
-| Claude token verification | 2 minutes |
-| Captured Claude output | 64 KiB |
-
-Only one login runs at a time; a second `ai login` refuses while one is in progress.
+Finish the sign-in within 15 minutes; after that the login container is stopped and nothing is stored. Only one login runs at a time; a second `ai login` refuses while one is in progress.
