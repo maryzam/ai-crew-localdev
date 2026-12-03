@@ -9,6 +9,7 @@
 - Model requests carry a placeholder; the broker swaps in your subscription login, which never enters the container.
 - GitHub reads use a short-lived read-only token for the project's repository. `git push`, `gh pr create`, `gh pr edit`, and `gh pr comment` are performed by the host, only for branches under `ai/<task>/` and the draft pull request of such a branch.
 - AWS access is a 15-minute read-only session for the project's role.
+- Task containers and image builds ignore Podman's `containers.conf`, its overrides, `CONTAINER_HOST`, and `mounts.conf`, so host settings cannot add environment variables, volumes, or a remote engine. The container starts with no host proxy variables.
 - Every credential release and host action is written to the run's audit before it happens. Native telemetry is stored locally, with counters for refused or lost data.
 
 ## Before you start
@@ -78,25 +79,6 @@ One task container runs per checkout. `ai up` with the same task label attaches 
 
 Inside the container, agents publish with ordinary commands: `git push origin HEAD:ai/<task>/<name>`, then `gh pr create`, `gh pr edit`, and `gh pr comment`. Published history is append-only: a rewritten branch, a push outside the prefix, or a pull request aimed at anything but the default branch or the run's own branches is refused with the supported alternative. Other `gh` commands run with the read-only token.
 
-### Checks
-
-Agents can run your project's gates against pushed commits without running them on the host. List the checks in `.ai-crew/checks.json` and approve them with `ai init --checks`, which pins each image reference to its local image ID:
-
-```json
-{"checks": {"verify": {"image": "localhost/myproject-check:1", "command": ["scripts/check", "verify"], "timeout_seconds": 1800}}}
-```
-
-Optional fields are `network` (default false), `memory_mib` (4096), `pids` (4096), `cpus` (2) and `caches` (container paths kept in volumes shared by the repository's checks). Like the Containerfile, an edited `checks.json` makes `ai up` refuse until you approve it again, and a running task keeps the checks it started with.
-
-```text
-ai check run verify [head] [--base <sha>]          request a check of a pushed commit (default HEAD)
-ai check status verify [head] [--base <sha>]       read its state without starting it
-ai check excerpt verify log|<output> [head]        the last 4 KiB of the log or of a file the check wrote to $AI_CREW_CHECK_OUT
-ai check rerun verify <commit> [--base <commit>]   on the host: set the stored result aside so the next request runs again
-```
-
-The broker starts a check only for a head on a pushed branch under the run's prefix and a base that is an ancestor of it, and builds the source tree from its own mirror. Any run of the repository can read a stored result, since every run can already read the whole repository. The check runs `command` from `/src` in a rootless Podman container with no network unless enabled, no credentials, no AI Crew or login state, and every capability dropped. One check runs per repository at a time and up to eight more wait. A result is stored once per repository, definition, head and base under `evidence/checks/`; replies to the task container stay under 4 KiB and the full log stays on the host. Each reply names the check's `execution`, which a pull request can cite; a rerun gets a new one. [The design note](../check-containers.md) has the details.
-
 If a subscription usage limit stops a command started as `ai up -- <agent command>`, `ai up` waits for a readable provider reset time and resumes the same session, at most five times and never for a reset more than eight days away. An unreadable reset is recorded without automatic continuation. For Codex automatic continuation, put the prompt last, after all options. Interrupt `ai up` to cancel the wait. Claude Code waits by itself inside a running session.
 
 ## Evidence
@@ -118,6 +100,9 @@ Traces also appear in a local Phoenix at <http://127.0.0.1:6006>, which the brok
 |---|---|
 | `no supported agent` or `is not a supported agent here` | Run `ai login <agent>`, then `make v0-acceptance`; the agent is launched only once its line is in `supported-agents`. |
 | `already runs for this checkout` | One task container runs per checkout. Attach with the same `--task` label, or use another clone or worktree. |
+| `was started without AI Crew's isolation` | The running task container predates `ai up` ignoring host Podman settings. Run the `podman stop` command shown; the next `ai up` replaces it. |
+| `refusing to build: the host proxy variable` | Image builds pass your proxy variables to build steps, which could copy them into the image, so a proxy URL with a user name or password is refused. Point the named variable at a proxy without credentials, or unset it, for `ai up`. |
+| `start task container with Podman's containers.conf ignored` | Podman settings that the container needs to start, such as a runtime or network setting made only in `containers.conf`, are not applied to task containers. |
 | `refusing to start` | Evidence storage is over its 50 GiB budget with active runs alone, or the evidence volume has less than 1 GiB free. Free space or end other runs. |
 | The agent reports that its host login is unavailable | The broker cannot read a published login. Run `ai login <agent>` again and start a new run. |
 | `GitHub access failed on the host` or `AWS access failed on the host` | The reason is in the run's `audit.jsonl`, which the container cannot read. Typical causes are a missing `github-app.json`, an App that is not installed on the repository, or a role whose trust policy lacks `sts:SetSourceIdentity`. |
@@ -126,4 +111,4 @@ Traces also appear in a local Phoenix at <http://127.0.0.1:6006>, which the brok
 
 ## What is not protected
 
-Network egress from the container is open, so project content can leave it. A compromised agent can spend subscription quota while its run is live and can use its read-only GitHub token and AWS session until they expire. CI triggered by `ai/**` pushes runs agent-written code with whatever your workflows grant, so keep deployment secrets and self-hosted runners away from workflows that such branches trigger.
+Network egress from the container is open, so project content can leave it. The container connects directly: your host's proxy variables are not passed into it. Image builds use credential-free host proxy variables. A compromised agent can spend subscription quota while its run is live and can use its read-only GitHub token and AWS session until they expire. CI triggered by `ai/**` pushes runs agent-written code with whatever your workflows grant, so keep deployment secrets and self-hosted runners away from workflows that such branches trigger.

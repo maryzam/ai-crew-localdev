@@ -18,7 +18,7 @@ import (
 
 const (
 	DefaultTelemetryBudget int64  = 50 << 30
-	MinFreeBytes           uint64 = 1 << 30
+	MinFreeBytes           uint64 = securefile.MinEvidenceFreeBytes
 	TelemetryFile                 = "otel.jsonl"
 	RunFile                       = "run.jsonl"
 	RunLimitWaitEvent             = "run.limit_wait"
@@ -125,15 +125,7 @@ func latestActivity(dir string) (time.Time, error) {
 }
 
 func (r *Root) RequireFreeSpace(minimum uint64) error {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(r.path, &stat); err != nil {
-		return fmt.Errorf("inspect evidence volume: %w", err)
-	}
-	free := stat.Bavail * uint64(stat.Bsize)
-	if free < minimum {
-		return fmt.Errorf("evidence volume has %d bytes free, below the %d byte floor", free, minimum)
-	}
-	return nil
+	return securefile.RequireFreeSpace(r.path, minimum)
 }
 
 type RunEvent struct {

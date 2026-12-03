@@ -20,7 +20,7 @@ func TestGreenfieldRootExposesOnlyLandedOperatorCommands(t *testing.T) {
 			names[command.Name()] = true
 		}
 	}
-	if len(names) != 6 || !names["init"] || !names["up"] || !names["login"] || !names["logs"] || !names["capture"] || !names["check"] {
+	if len(names) != 5 || !names["init"] || !names["up"] || !names["login"] || !names["logs"] || !names["capture"] {
 		t.Fatalf("commands = %v", names)
 	}
 }

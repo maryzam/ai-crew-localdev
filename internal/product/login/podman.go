@@ -32,16 +32,26 @@ type container struct {
 }
 
 func (s *Service) podman(ctx context.Context, budget time.Duration, streams stdio, env []string, args ...string) error {
+	return s.bounded(ctx, budget, streams, func(commandCtx context.Context) (*exec.Cmd, error) {
+		command := exec.CommandContext(commandCtx, "podman", args...)
+		command.Env = env
+		return command, nil
+	})
+}
+
+func (s *Service) bounded(ctx context.Context, budget time.Duration, streams stdio, prepare func(context.Context) (*exec.Cmd, error)) error {
 	commandCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	command := exec.CommandContext(commandCtx, "podman", args...)
+	command, err := prepare(commandCtx)
+	if err != nil {
+		return err
+	}
 	command.Stdin = streams.in
 	command.Stdout = streams.out
 	command.Stderr = streams.err
-	command.Env = env
 	command.Cancel = func() error { return command.Process.Signal(syscall.SIGTERM) }
 	command.WaitDelay = terminationGrace
-	err := command.Run()
+	err = command.Run()
 	if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("deadline exceeded after %s", budget)
 	}
