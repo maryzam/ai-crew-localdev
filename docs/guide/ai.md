@@ -81,6 +81,27 @@ Inside the container, agents publish with ordinary commands: `git push origin HE
 
 If a subscription usage limit stops a command started as `ai up -- <agent command>`, `ai up` waits for a readable provider reset time and resumes the same session, at most five times and never for a reset more than eight days away. An unreadable reset is recorded without automatic continuation. For Codex automatic continuation, put the prompt last, after all options. Interrupt `ai up` to cancel the wait. Claude Code waits by itself inside a running session.
 
+## Checks
+
+Agents can run your project's gates on commits they pushed, in a sandbox on the host, and cite the result in a pull request. List the checks in `.ai-crew/checks.json` and approve them with `ai init --checks`, which pins each image to its local image ID:
+
+```json
+{"checks": {"verify": {"image": "localhost/myproject-check:1", "command": ["scripts/check"], "network": false, "timeout_seconds": 1800}}}
+```
+
+`image` and `command` are required; `network` defaults to false and `timeout_seconds` to 1800. An edited `checks.json` makes `ai up` refuse until you approve it again, and a running task keeps the checks it started with.
+
+Every check runs `command` from `/src`, a copy of the commit, in a rootless Podman container with 4 GiB of memory, two CPUs, 4,096 processes, a read-only root, a 256 MiB `/tmp`, no credentials and no AI Crew state. A check may write up to 1 KiB to the file named by `$AI_CREW_CHECK_SUMMARY`; it is returned in the reply. A check with `network: true` connects directly, without the host proxy.
+
+```text
+ai check run <name> [head]       in the task container: start a check of a pushed commit (default HEAD), or read its result
+ai check rerun <execution>       on the host: set a stored result aside so the next request runs the check again
+```
+
+`ai check run` does not wait. It prints one JSON line of at most 4 KiB with the check, head, state, execution, exit code, reason, duration, summary and, for a failed check, the end of its log, and exits 0 when the check passed, 75 while it is running or busy, and 1 when it failed, timed out, hit a host error or was refused. Running the same command again polls: it joins the running execution or returns the stored result.
+
+Only a commit pushed through the host to a branch under the run's prefix is eligible. One check runs at a time on the host, so a request for another check gets `busy` and should be retried later. A pass, a failure and a timeout are final for the repository, check, definition and head; `ai check rerun` with the execution from the reply sets one aside and is recorded in the audit of the run that produced it. Full logs stay on the host under `evidence/checks/`. [The design note](../check-containers.md) has the details.
+
 ## Evidence
 
 ```text
