@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	DefaultQueue  = 8
 	LogLimit      = 32 << 20
 	TailLimit     = 64 << 10
 	OutputLimit   = 16 << 20
@@ -34,7 +33,6 @@ type Recorder func(run, event string, data any) error
 type Options struct {
 	Store     Store
 	Namespace string
-	Queue     int
 	Charge    Recorder
 	Record    Recorder
 	Replay    func(run, event, execution string, data any) error
@@ -46,21 +44,13 @@ type Runner struct {
 	lock      *os.File
 	ctx       context.Context
 	stop      context.CancelFunc
-	sweep     chan struct{}
 	closeOnce sync.Once
 	closeErr  error
 	working   sync.WaitGroup
 	mu        sync.Mutex
 	blocked   error
 	pruneErr  error
-	lanes     map[string]*lane
-}
-
-type lane struct {
-	preparing []*job
-	queue     []*job
-	running   *job
-	stuck     error
+	current   *job
 }
 
 type job struct {
@@ -68,6 +58,7 @@ type job struct {
 	execution   string
 	work        string
 	sourceBytes int64
+	admitted    bool
 }
 
 type event struct {
@@ -91,9 +82,6 @@ func NewRunner(options Options) (*Runner, error) {
 	if options.Namespace == "" || options.Charge == nil || options.Record == nil || options.Replay == nil {
 		return nil, errors.New("check runner requires a namespace and audit recorders")
 	}
-	if options.Queue <= 0 {
-		options.Queue = DefaultQueue
-	}
 	for _, dir := range []string{options.Store.Dir, filepath.Join(options.Store.Dir, workDir), filepath.Join(options.Store.Dir, unfinished), filepath.Join(options.Store.Dir, hooksDir), filepath.Join(options.Store.Dir, trashDir)} {
 		if err := securefile.EnsureOwnerOnlyDir(dir); err != nil {
 			return nil, err
@@ -107,12 +95,15 @@ func NewRunner(options Options) (*Runner, error) {
 		return nil, err
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	r := &Runner{options: options, lock: lock, ctx: ctx, stop: stop, sweep: make(chan struct{}, 1), lanes: map[string]*lane{}}
-	if err := errors.Join(securefile.SyncDirectory(options.Store.Dir), securefile.SyncDirectory(filepath.Dir(options.Store.Dir)), r.recover()); err != nil {
+	r := &Runner{options: options, lock: lock, ctx: ctx, stop: stop}
+	if err := errors.Join(securefile.SyncDirectory(options.Store.Dir), securefile.SyncDirectory(filepath.Dir(options.Store.Dir)), r.recover(), r.emptyTrash()); err != nil {
 		r.blocked = fmt.Errorf("startup recovery failed: %w", err)
 	}
 	r.working.Add(1)
-	go r.janitor()
+	go func() {
+		defer r.working.Done()
+		r.prune()
+	}()
 	return r, nil
 }
 
@@ -142,46 +133,47 @@ func (r *Runner) Request(ctx context.Context, request Request, materialize func(
 	}
 	current := &job{attempt: attempt{Request: request}, execution: execution}
 	current.work = filepath.Join(r.options.Store.Dir, workDir, current.execution)
-	queue := r.lanes[strings.ToLower(request.Repository)]
-	if queue == nil {
-		queue = &lane{}
-		r.lanes[strings.ToLower(request.Repository)] = queue
-	}
-	queue.preparing = append(queue.preparing, current)
+	r.current = current
 	r.working.Add(1)
 	r.mu.Unlock()
 	defer r.working.Done()
-	err = r.prepare(ctx, current, materialize)
+
+	if err := r.prepare(ctx, current, materialize); err != nil {
+		return Status{}, r.rejectPreparation(current, err)
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	queue.preparing = slices.DeleteFunc(queue.preparing, func(waiting *job) bool { return waiting == current })
-	if err == nil && r.ctx.Err() != nil {
-		err = Refusal{Reason: "the broker is stopping"}
+	if err := errors.Join(ctx.Err(), r.ctx.Err()); err != nil {
+		r.mu.Unlock()
+		return Status{}, r.rejectPreparation(current, err)
 	}
-	if err == nil {
-		err = r.options.Charge(request.Run, "check.queued", current.event())
+	if err := r.options.Charge(request.Run, "check.queued", current.event()); err != nil {
 		var refused Refusal
-		if err != nil && !errors.As(err, &refused) {
-			queue.stuck = errors.Join(queue.stuck, err)
-			return Status{}, err
+		if errors.As(err, &refused) {
+			r.mu.Unlock()
+			return Status{}, r.rejectPreparation(current, err)
 		}
-	}
-	if err != nil {
-		return Status{}, errors.Join(err, r.discard(current.work))
+		r.blocked, r.current = err, nil
+		r.mu.Unlock()
+		return Status{}, err
 	}
 	if status.Result != nil {
 		if _, err := r.options.Store.supersede(request.Repository, request.Key(), "retry"); err != nil {
-			queue.stuck = errors.Join(queue.stuck, err)
+			r.blocked, r.current = err, nil
+			r.mu.Unlock()
 			return Status{}, err
 		}
 	}
-	queue.queue = append(queue.queue, current)
-	if queue.running == nil {
-		queue.advance()
-		r.working.Add(1)
-		go r.serve(queue)
-	}
-	return r.statusLocked(request.Repository, request.Key())
+	current.admitted = true
+	r.working.Add(1)
+	go r.serve(current)
+	r.mu.Unlock()
+	return Status{State: StateRunning, Execution: execution}, nil
+}
+
+func (r *Runner) rejectPreparation(current *job, cause error) error {
+	cleanup := r.discard(current.work)
+	r.release(cleanup)
+	return errors.Join(cause, cleanup)
 }
 
 func (r *Runner) prepare(ctx context.Context, current *job, materialize func(context.Context, string) error) error {
@@ -244,25 +236,17 @@ func (r *Runner) Close() error {
 	r.closeOnce.Do(func() {
 		r.Stop()
 		r.working.Wait()
-		r.closeErr = errors.Join(r.blocked, r.pruneErr, r.emptyTrash(context.Background()))
-		for _, queue := range r.lanes {
-			r.closeErr = errors.Join(r.closeErr, queue.stuck)
-		}
-		r.closeErr = errors.Join(r.closeErr, r.lock.Close())
+		r.closeErr = errors.Join(r.blocked, r.pruneErr, r.lock.Close())
 	})
 	return r.closeErr
 }
 
 func (r *Runner) statusLocked(repository, key string) (Status, error) {
-	if queue := r.lanes[strings.ToLower(repository)]; queue != nil {
-		if queue.running != nil && queue.running.Request.Key() == key {
-			return Status{State: StateRunning, Execution: queue.running.execution}, nil
+	if current := r.current; current != nil && current.Request.Key() == key {
+		if current.admitted {
+			return Status{State: StateRunning, Execution: current.execution}, nil
 		}
-		for position, waiting := range append(slices.Clone(queue.queue), queue.preparing...) {
-			if waiting.Request.Key() == key {
-				return Status{State: StateQueued, Position: position + 1, Execution: waiting.execution}, nil
-			}
-		}
+		return Status{State: StatePreparing}, nil
 	}
 	result, found, err := r.options.Store.Result(repository, key)
 	if !found {
@@ -279,55 +263,34 @@ func (r *Runner) admissionLocked(request Request) (Status, error) {
 	if err != nil || (status.State != StateAbsent && (status.Result == nil || !status.Result.retryable())) {
 		return status, err
 	}
-	queue := r.lanes[strings.ToLower(request.Repository)]
 	switch {
 	case r.blocked != nil:
 		return Status{}, Refusal{Reason: "checks need recovery: " + r.blocked.Error() + "; restart the broker to recover them"}
-	case queue == nil:
-	case queue.stuck != nil:
-		return Status{}, Refusal{Reason: "checks of " + request.Repository + " need recovery: " + queue.stuck.Error() + "; restart the broker to recover them"}
-	case len(queue.queue)+len(queue.preparing) >= r.options.Queue:
-		return Status{}, Refusal{Reason: fmt.Sprintf("%d checks already wait for %s; ask again after one finishes", len(queue.queue)+len(queue.preparing), request.Repository)}
+	case r.current != nil:
+		return Status{State: StateBusy}, nil
 	}
 	return status, nil
 }
 
-func (q *lane) advance() {
-	q.running = nil
-	if len(q.queue) != 0 {
-		q.running, q.queue[0], q.queue = q.queue[0], nil, q.queue[1:]
+func (r *Runner) serve(current *job) {
+	defer r.working.Done()
+	var err error
+	if r.ctx.Err() != nil {
+		err = r.abandon(current, "the broker stopped before the check started")
+	} else {
+		err = r.run(current)
+	}
+	r.release(err)
+	if err == nil {
+		r.prune()
 	}
 }
 
-func (r *Runner) serve(queue *lane) {
-	defer r.working.Done()
-	for {
-		r.mu.Lock()
-		current, blocked := queue.running, queue.stuck != nil
-		r.mu.Unlock()
-		var err error
-		switch {
-		case r.ctx.Err() != nil:
-			err = r.abandon(current, "the broker stopped before the check started")
-		case blocked:
-			err = r.abandon(current, "the preceding check needs recovery")
-		default:
-			err = r.run(current)
-		}
-		if err == nil {
-			r.prune()
-		}
-		r.mu.Lock()
-		if err != nil {
-			queue.stuck = errors.Join(queue.stuck, err)
-		}
-		queue.advance()
-		more := queue.running != nil
-		r.mu.Unlock()
-		if !more {
-			return
-		}
-	}
+func (r *Runner) release(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.blocked = errors.Join(r.blocked, err)
+	r.current = nil
 }
 
 func (r *Runner) prune() {
@@ -341,56 +304,35 @@ func (r *Runner) prune() {
 }
 
 func (r *Runner) discard(paths ...string) error {
-	var err error
+	var existing []string
 	for _, path := range paths {
-		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 			continue
+		} else if err != nil {
+			return err
 		}
-		name, randErr := randomHex()
-		if randErr != nil {
-			return randErr
-		}
-		err = errors.Join(err, os.Rename(path, filepath.Join(r.options.Store.Dir, trashDir, name)))
+		existing = append(existing, path)
 	}
-	select {
-	case r.sweep <- struct{}{}:
-	default:
+	if len(existing) == 0 {
+		return nil
 	}
+	bounded, cancel := context.WithTimeout(context.Background(), podmanBudget)
+	defer cancel()
+	_, err := podmanOutput(bounded, append([]string{"unshare", "rm", "-rf", "--"}, existing...)...)
 	return err
 }
 
-func (r *Runner) janitor() {
-	defer r.working.Done()
-	r.prune()
-	retry := time.NewTimer(0)
-	defer retry.Stop()
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case <-r.sweep:
-		case <-retry.C:
-		}
-		if r.emptyTrash(r.ctx) != nil {
-			retry.Reset(podmanBudget)
-		}
-	}
-}
-
-func (r *Runner) emptyTrash(ctx context.Context) error {
+func (r *Runner) emptyTrash() error {
 	trash := filepath.Join(r.options.Store.Dir, trashDir)
 	entries, err := os.ReadDir(trash)
-	if err != nil || len(entries) == 0 {
+	if err != nil {
 		return err
 	}
 	paths := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		paths = append(paths, filepath.Join(trash, entry.Name()))
 	}
-	bounded, cancel := context.WithTimeout(ctx, podmanBudget)
-	defer cancel()
-	_, err = podmanOutput(bounded, append([]string{"unshare", "rm", "-rf", "--"}, paths...)...)
-	return err
+	return r.discard(paths...)
 }
 
 func randomHex() (string, error) {

@@ -16,7 +16,7 @@ An agent needs evidence that a commit passes the owner's gate, and that evidence
 - A check starts only for a commit on a branch the requesting run pushed through the host, and its source comes from the host's mirror, never from the agent's checkout.
 - A result is final for its repository, check, definition, head and base. Repeating a request or reading status never starts a second run.
 - Every check that starts is recorded in the requesting run's audit, and every recorded start ends in exactly one terminal record, including across a broker crash.
-- One check per repository runs at a time, and it never delays checks of other repositories.
+- One check occupies the broker-wide slot from source preparation through container and workspace cleanup. A different check receives a retryable `busy` response, and each check may use up to 4 GiB of memory and two CPUs.
 - A failing check cannot stop the broker from serving runs.
 
 The black-box suites under `test/product` prove each invariant.
@@ -24,14 +24,16 @@ The black-box suites under `test/product` prove each invariant.
 ## How a request flows
 
 ```text
-request ──► stored result, or the same job already queued or running? ──yes──► reply
+request ──► stored result, or the same job already preparing or running? ──yes──► reply
    │ no
    ▼
 gate: pushed under this run's prefix? ──no──► refuse
    │ yes
    ▼
-copy source from the mirror ──► queue per repository ──► run ──► record terminal event ──► publish result
+copy source from the mirror ──► audit admission ──► run ──► clean up ──► audit and publish result
 ```
+
+The broker assigns the slot before gating and copying. A second caller asking about the same check sees `preparing` with no execution ID until its admission is durable.
 
 ## Decisions and accepted risks
 
@@ -39,5 +41,5 @@ copy source from the mirror ──► queue per repository ──► run ──�
 - Caches are shared within a repository so checks stay fast. A check can poison them for later checks of the same repository; this is accepted on a single-user workstation, and each result names the last writer of each cache.
 - Disk use is not capped while a check runs. The time limit bounds it, and retention bounds what is kept afterwards.
 - A pass, a failure and a timeout are final. A fault on the host's side can be retried, and the earlier attempt is archived, not deleted.
-- Failure policy follows what is at stake. If evidence cannot be recorded, checks of that repository stop until the broker restarts. If housekeeping fails (cleanup, pruning, recovery after a crash), checks wait or are refused, but the broker keeps serving runs.
+- Failure policy follows what is at stake. If evidence cannot be recorded or a container or workspace cannot be removed, the broker refuses new checks until it restarts. If housekeeping fails (cleanup, pruning, recovery after a crash), checks wait or are refused, but the broker keeps serving runs.
 - Only the owner can force a rerun of a final result, and only from the host.

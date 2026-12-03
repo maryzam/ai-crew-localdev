@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -270,17 +269,26 @@ func TestStatusReadsStartNoChecksAndResultsAreFinal(t *testing.T) {
 	}
 }
 
-func TestChecksQueuePerRepositoryAndStopAtTheirTimeout(t *testing.T) {
+func TestChecksUseOneHostSlotAndStopAtTheirTimeout(t *testing.T) {
 	h := startCheckHost(t)
-	slow := checks.Definition{Command: []string{"sh", "-c", "sleep 3"}}
-	firstA, secondA, firstB := h.request("example/alpha", "slow", slow), h.request("example/alpha", "slow", slow), h.request("example/beta", "slow", slow)
-	states := []checks.Status{h.start(firstA), h.start(secondA), h.start(firstB)}
-	if states[0].State != checks.StateRunning || states[1].State != checks.StateQueued || states[1].Position != 1 || states[2].State != checks.StateRunning {
-		t.Fatalf("checks did not queue per repository: %+v", states)
+	first := h.request("example/alpha", "slow", checks.Definition{Command: []string{"sh", "-c", "sleep 3"}})
+	second := h.request("example/beta", "next", checks.Definition{Command: []string{"true"}})
+	if status := h.start(first); status.State != checks.StateRunning {
+		t.Fatalf("the first check did not start: %+v", status)
 	}
-	a1, a2, b1 := h.await(firstA), h.await(secondA), h.await(firstB)
-	if a2.Started.Before(a1.Finished) || !b1.Started.Before(a1.Finished) {
-		t.Fatalf("two checks of one repository overlapped or another repository waited: a1 %s-%s, a2 %s, b1 %s", a1.Started, a1.Finished, a2.Started, b1.Started)
+	noCopy := func(context.Context, string) error { return errors.New("the busy request tried to copy a source") }
+	if status, err := h.runner.Request(context.Background(), second, noCopy); err != nil || status.State != checks.StateBusy || status.Execution != "" {
+		t.Fatalf("a different repository did not get busy: %+v, %v", status, err)
+	}
+	if status, err := h.runner.Status(second); err != nil || status.State != checks.StateAbsent {
+		t.Fatalf("the busy request was queued: %+v, %v", status, err)
+	}
+	if result := h.await(first); result.State != checks.StatePassed || checkContainers(t) != 0 {
+		t.Fatalf("the first check was not complete before the slot reopened: %+v", result)
+	}
+	h.start(second)
+	if result := h.await(second); result.State != checks.StatePassed {
+		t.Fatalf("the next repository could not use the released slot: %+v", result)
 	}
 	hung := h.request("example/alpha", "hung", checks.Definition{Command: []string{"sh", "-c", "sleep 60"}, TimeoutSeconds: 2})
 	h.start(hung)
@@ -299,44 +307,70 @@ func TestChecksWithTheSameDefinitionKeepTheirOwnResults(t *testing.T) {
 	lint, test := h.request("example/demo", "lint", dispatch), h.request("example/demo", "test", dispatch)
 	test.Head = lint.Head
 	h.start(lint)
+	passed := h.await(lint)
 	h.start(test)
-	if passed, failed := h.await(lint), h.await(test); passed.State != checks.StatePassed || failed.State != checks.StateFailed {
+	if failed := h.await(test); passed.State != checks.StatePassed || failed.State != checks.StateFailed {
 		t.Fatalf("two checks dispatching to different work shared a result: lint %s, test %s", passed.State, failed.State)
 	}
 }
 
-func TestRequestsReserveQueueRoomBeforeCopyingSources(t *testing.T) {
+func TestPreparingChecksDoNotAcknowledgeAnExecution(t *testing.T) {
 	h := startCheckHost(t)
-	h.start(h.request("example/demo", "busy", checks.Definition{Command: []string{"sh", "-c", "sleep 30"}}))
-	var copies atomic.Int32
-	slowCopy := func(_ context.Context, dest string) error {
-		copies.Add(1)
-		return writeProbe(dest)
+	request := h.request("example/alpha", "verify", checks.Definition{Command: []string{"true"}})
+	other := request
+	other.Repository = "example/beta"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started, checked := make(chan struct{}), make(chan error, 1)
+	go func() {
+		_, err := h.runner.Request(ctx, request, func(ctx context.Context, _ string) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		checked <- err
+	}()
+	<-started
+	noCopy := func(context.Context, string) error { return errors.New("a second source copy started") }
+	if status, err := h.runner.Request(ctx, request, noCopy); err != nil || status.State != checks.StatePreparing || status.Execution != "" {
+		t.Fatalf("the duplicate acknowledged an execution before admission: %+v, %v", status, err)
 	}
-	same := h.request("example/demo", "same", checks.Definition{Command: []string{"true"}})
-	var accepted, refused atomic.Int32
-	var requests sync.WaitGroup
-	for serial := range 20 {
-		requests.Add(1)
-		go func() {
-			defer requests.Done()
-			request := same
-			if serial%2 == 1 {
-				request = h.request("example/demo", "other", checks.Definition{Command: []string{"true"}})
-			}
-			if _, err := h.runner.Request(context.Background(), request, slowCopy); err != nil {
-				refused.Add(1)
-			} else {
-				accepted.Add(1)
-			}
-		}()
+	if status, err := h.runner.Status(request); err != nil || status.State != checks.StatePreparing || status.Execution != "" {
+		t.Fatalf("status exposed an execution before admission: %+v, %v", status, err)
 	}
-	requests.Wait()
-	if copies.Load() != checks.DefaultQueue || refused.Load() < 20-checks.DefaultQueue-9 {
-		t.Fatalf("concurrent requests copied %d sources and were refused %d times; the queue holds %d", copies.Load(), refused.Load(), checks.DefaultQueue)
+	if status, err := h.runner.Request(ctx, other, noCopy); err != nil || status.State != checks.StateBusy {
+		t.Fatalf("a second repository could prepare concurrently: %+v, %v", status, err)
 	}
-	if status, err := h.runner.Status(same); err != nil || status.State != checks.StateQueued {
-		t.Fatalf("the duplicate requests did not share one queued job: %+v %v", status, err)
+	cancel()
+	if err := <-checked; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the original request returned %v after cancellation", err)
+	}
+	if status, err := h.runner.Status(request); err != nil || status.State != checks.StateAbsent || h.count("check.queued") != 0 {
+		t.Fatalf("the canceled preparation was admitted: %+v, %v", status, err)
+	}
+	if status := h.start(request); status.State != checks.StateRunning || status.Execution == "" {
+		t.Fatalf("retry could not start an execution: %+v", status)
+	}
+	h.await(request)
+}
+
+func TestChecksRejectCPUAndMemoryAboveHostCeilings(t *testing.T) {
+	h := startCheckHost(t)
+	for _, definition := range []checks.Definition{
+		{Command: []string{"true"}, CPUs: checks.MaxCPUs + 1},
+		{Command: []string{"true"}, MemoryMiB: checks.MaxMemoryMiB + 1},
+	} {
+		request := h.request("example/alpha", "verify", definition)
+		_, err := h.runner.Request(context.Background(), request, func(context.Context, string) error {
+			return errors.New("the oversized request tried to copy its source")
+		})
+		var refusal checks.Refusal
+		if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "4096 MiB of memory and 2 CPUs") {
+			t.Fatalf("the check did not enforce its host ceiling: %v", err)
+		}
+		if err := (checks.Set{request.Check: request.Definition}).Validate(); err == nil {
+			t.Fatal("approval allowed resource limits above the host ceiling")
+		}
 	}
 }
 

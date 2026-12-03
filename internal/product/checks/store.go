@@ -19,23 +19,24 @@ import (
 )
 
 const (
-	StateAbsent  = "absent"
-	StateQueued  = "queued"
-	StateRunning = "running"
-	StatePassed  = "passed"
-	StateFailed  = "failed"
-	StateError   = "error"
-	LogFile      = "log"
-	resultFile   = "result.json"
-	cachesFile   = "caches.json"
-	tailFile     = "log.tail"
-	outDir       = "out"
-	srcDir       = "src"
-	sourceTree   = "src/tree"
-	workDir      = ".work"
-	unfinished   = ".unfinished"
-	requestFile  = "request.json"
-	recordLimit  = 1 << 20
+	StateAbsent    = "absent"
+	StatePreparing = "preparing"
+	StateBusy      = "busy"
+	StateRunning   = "running"
+	StatePassed    = "passed"
+	StateFailed    = "failed"
+	StateError     = "error"
+	LogFile        = "log"
+	resultFile     = "result.json"
+	cachesFile     = "caches.json"
+	tailFile       = "log.tail"
+	outDir         = "out"
+	srcDir         = "src"
+	sourceTree     = "src/tree"
+	workDir        = ".work"
+	unfinished     = ".unfinished"
+	requestFile    = "request.json"
+	recordLimit    = 1 << 20
 )
 
 var (

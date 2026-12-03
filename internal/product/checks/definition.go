@@ -17,9 +17,11 @@ import (
 )
 
 const (
-	DefaultMemoryMiB      = 4096
+	MaxMemoryMiB          = 4096
+	DefaultMemoryMiB      = MaxMemoryMiB
 	DefaultPids           = 4096
-	DefaultCPUs           = 2
+	MaxCPUs               = 2
+	DefaultCPUs           = MaxCPUs
 	DefaultTimeoutSeconds = 1800
 	commandLimit          = 64
 	SetLimit              = 16 << 10
@@ -123,6 +125,9 @@ func (d Definition) validate() error {
 	}
 	if d.MemoryMiB <= 0 || d.Pids <= 0 || d.CPUs <= 0 || d.TimeoutSeconds <= 0 || int64(d.TimeoutSeconds) > int64((1<<63-1)/time.Second)-1 {
 		return errors.New("memory_mib, pids, cpus, and timeout_seconds must be positive and timeout_seconds must fit a duration")
+	}
+	if d.MemoryMiB > MaxMemoryMiB || d.CPUs > MaxCPUs {
+		return fmt.Errorf("checks are limited to %d MiB of memory and %d CPUs", MaxMemoryMiB, MaxCPUs)
 	}
 	for _, cache := range d.Caches {
 		if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || strings.ContainsAny(cache, ":,") || cache == "/" || slices.ContainsFunc(reservedRoot, func(root string) bool { return cache == root || strings.HasPrefix(cache, root+"/") }) {
