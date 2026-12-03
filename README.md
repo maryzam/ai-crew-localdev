@@ -21,7 +21,7 @@ ai init
 ai up -- claude
 ```
 
-The full path, including GitHub and AWS setup, is in [Running Agents with `ai`](docs/guide/ai.md).
+The full path, including GitHub and AWS setup, is in [host setup](docs/guide/setup.md); daily use is in [running agents](docs/guide/ai.md).
 
 ## Commands
 

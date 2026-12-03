@@ -1,6 +1,6 @@
 # Agent Login
 
-Create the broker-held subscription login for Claude Code and Codex with `ai login`. Start with [Running Agents with `ai`](ai.md) for host setup and acceptance.
+Create the broker-held subscription login for Claude Code and Codex with `ai login`. It is step 2 of [host setup](setup.md).
 
 ## `ai login`
 
@@ -25,7 +25,7 @@ claude login published for the broker as generation 3f9c0a6e1b2d4c58
 
 Superseded generations are removed after the new one is recorded. If anything fails before the record is written, including an abandoned sign-in, a rejected token, or a full disk, the previous login stays in force and the failure reason is recorded.
 
-Publishing a login does not make an agent supported; [accept it](ai.md#accept-the-agents-on-this-host) with `make v0-acceptance` first.
+Publishing a login does not make an agent supported; [accept it](setup.md#accept-the-agents) with `make v0-acceptance` first.
 
 ## Files
 

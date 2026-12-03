@@ -1,6 +1,6 @@
 # Telemetry and Wire Capture
 
-Read a run's evidence with `ai logs` and `ai capture`. [Running Agents with `ai`](ai.md) covers starting a run and the local Phoenix view.
+Read a run's evidence with `ai logs` and `ai capture`. Traces also appear in a local Phoenix at <http://127.0.0.1:6006>, which the broker starts the first time a run registers. Phoenix is only a view: when it is down, work continues, `ai logs` still reads the run, and unsent traces follow once it is back.
 
 ## What is stored
 
@@ -8,7 +8,7 @@ Every path is under `${XDG_DATA_HOME:-~/.local/share}/ai-crew/evidence`, and eve
 
 | Path | Contents | Pruned |
 |------|----------|--------|
-| `runs/<run>/otel.jsonl` | Everything the native CLIs emit over OpenTelemetry, with host-stamped `ai.*` context | Yes |
+| `runs/<run>/otel.jsonl` | Everything the native CLIs emit over OpenTelemetry, and their hook payloads, with host-stamped `ai.*` context | Yes |
 | `runs/<run>/wire/` | Exact model requests and responses, when wire capture is on | Yes |
 | `runs/<run>/audit.jsonl` | Credential releases and host action decisions | No |
 | `runs/<run>/run.jsonl` | Lifecycle, egress mode, usage-limit decisions, telemetry and capture counters | No |
@@ -35,22 +35,18 @@ At 80% of the budget the audit records a warning. At the budget, further generat
 
 ## `ai capture`
 
-```text
-ai capture status
-ai capture on
-ai capture off
-ai capture export [run-id]
-```
+Wire capture stores each model request and response exactly as sent and received. Native telemetry cannot: Claude Code cuts its bodies at about 60 KB, and Codex exports none.
 
-Wire capture stores each model request and response exactly as the container sent and received them. Native telemetry alone cannot do this: Claude Code cuts its inline bodies at about 60 KB and loses the system prompt, the tools, the cache markers, and the latest messages, and Codex exports no bodies at all.
+| Command | What it does |
+|---|---|
+| `ai capture status` | Shows whether capture is on |
+| `ai capture on` / `off` | Turns it on or off for runs started afterwards; capture is **on by default** |
+| `ai capture export [run-id]` | Prints one JSON line per exchange: bodies, status, timings, and request, correlation and rate-limit headers |
 
-Capture is **on by default**. `ai capture off` stops it for runs started afterwards; a running run keeps the state it started with. While off, nothing is written to `wire/`, and the run records that capture was off.
-
-`ai capture export` prints one JSON line per exchange. Text bodies appear under `text`, and any other bytes under `base64`. Each exchange also keeps its status, timings, the request and correlation headers, and any rate-limit headers the provider sent. Claude's response `Request-Id` matches native record attribute `request_id`; Codex's request `traceparent` matches the native record's exact trace ID and span ID. Session IDs or trace IDs alone do not identify an exchange. Missing correlation is reported as an incomplete proof rather than inferred. Export stops at damaged chunks rather than returning them. It prints every readable exchange but exits with an error when any record was unreadable, and it says how many were omitted.
-
-Captured traffic contains whatever passed between the agent and the model, including file contents, command output, and any secrets in them. It stays on your disk. Filter it yourself before sending it anywhere.
-
-Authentication headers, cookies, and URL query strings are never stored. Capture wraps the model proxy from the outside, so it only ever sees the run placeholder and responses that have already had the host credential removed.
+- **It holds secrets.** Captured traffic includes file contents, command output and any secrets in them. It stays on your disk; filter it before sending it anywhere.
+- **It never holds credentials.** Capture sits outside the model proxy, so it sees only the placeholder; authentication headers, cookies and query strings are never stored.
+- **Joining with telemetry.** Claude's `Request-Id` matches the telemetry attribute `request_id`; Codex's `traceparent` matches the telemetry trace and span IDs. Session IDs alone do not identify an exchange.
+- **Damaged records.** Export prints every readable exchange, then exits with an error saying how many it omitted.
 
 ## Limits and failures
 
