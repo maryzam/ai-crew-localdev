@@ -111,7 +111,7 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
-	if existing != nil && existing.State.Running && !podman.IsIsolated(existing.Config.Labels) {
+	if existing != nil && existing.State.Running && existing.Config.Labels[podman.IsolationLabel] != "1" {
 		return fmt.Errorf("task container %s was started without AI Crew's isolation from host Podman settings; run 'podman stop %s' so the next 'ai up' replaces it", name, name)
 	}
 	attached := false

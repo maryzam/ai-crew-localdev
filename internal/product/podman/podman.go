@@ -14,7 +14,7 @@ const IsolationLabel = "ai-crew.isolation"
 var hostConfiguration = []string{"CONTAINERS_CONF", "CONTAINERS_CONF_OVERRIDE", "CONTAINER_HOST", "CONTAINER_CONNECTION", "PODMAN_USERNS"}
 
 func Container(ctx context.Context, args ...string) *exec.Cmd {
-	return locked(ctx, isProxy, args)
+	return locked(ctx, true, args)
 }
 
 func Build(ctx context.Context, args ...string) (*exec.Cmd, error) {
@@ -24,22 +24,18 @@ func Build(ctx context.Context, args ...string) (*exec.Cmd, error) {
 			return nil, fmt.Errorf("refusing to build: the host proxy variable %s carries credentials, which build steps could copy into the image; set a proxy without credentials for builds", name)
 		}
 	}
-	return locked(ctx, func(string) bool { return false }, args), nil
+	return locked(ctx, false, args), nil
 }
 
 func Isolated(verb string, args ...string) []string {
 	return append([]string{verb, "--http-proxy=false", "--env-host=false", "--label", IsolationLabel + "=1"}, args...)
 }
 
-func IsIsolated(labels map[string]string) bool {
-	return labels[IsolationLabel] == "1"
-}
-
-func locked(ctx context.Context, strip func(string) bool, args []string) *exec.Cmd {
+func locked(ctx context.Context, stripProxies bool, args []string) *exec.Cmd {
 	command := exec.CommandContext(ctx, "podman", append([]string{"--remote=false", "--default-mounts-file=/dev/null"}, args...)...)
 	command.Env = append(slices.DeleteFunc(os.Environ(), func(variable string) bool {
 		name, _, _ := strings.Cut(variable, "=")
-		return slices.Contains(hostConfiguration, name) || strip(name)
+		return slices.Contains(hostConfiguration, name) || stripProxies && isProxy(name)
 	}), "CONTAINERS_CONF=/dev/null")
 	return command
 }
