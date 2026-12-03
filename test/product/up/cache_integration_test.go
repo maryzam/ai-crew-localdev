@@ -29,11 +29,11 @@ func TestCacheSetupCancellationNeverStartsTheTaskCommand(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			intercept := `if [ "$1" = exec ] && [ "$5" = chown ]; then
+			intercept := `if [ "$3" = exec ] && [ "$7" = chown ]; then
 : > "$AI_CREW_TEST_CACHE_STARTED"
 exec sleep 60
 fi
-if [ "$1" = rm ]; then
+if [ "$3" = rm ]; then
 : > "$AI_CREW_TEST_CACHE_CLEANED"
 [ "$AI_CREW_TEST_CACHE_CLEANUP_FAILS" = true ] && exit 125
 fi
