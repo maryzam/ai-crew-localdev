@@ -17,10 +17,16 @@ import (
 )
 
 const (
-	DefaultTimeoutSeconds = 1800
-	commandLimit          = 64
-	SetLimit              = 16 << 10
-	inspectBudget         = 30 * time.Second
+	MaxMemoryMiB             = 4096
+	DefaultMemoryMiB         = MaxMemoryMiB
+	DefaultPids              = 4096
+	MaxCPUs                  = 2
+	DefaultCPUs              = MaxCPUs
+	DefaultTimeoutSeconds    = 1800
+	commandLimit             = 64
+	SetLimit                 = 16 << 10
+	inspectBudget            = 30 * time.Second
+	persistentCachesDisabled = "persistent check caches are disabled; remove caches from the check definition"
 )
 
 var (
@@ -32,7 +38,11 @@ type Definition struct {
 	Image          string   `json:"image"`
 	Command        []string `json:"command"`
 	Network        bool     `json:"network,omitempty"`
+	MemoryMiB      int      `json:"memory_mib,omitempty"`
+	Pids           int      `json:"pids,omitempty"`
+	CPUs           int      `json:"cpus,omitempty"`
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
+	Caches         []string `json:"caches,omitempty"`
 }
 
 type Set map[string]Definition
@@ -50,6 +60,9 @@ func Approve(ctx context.Context, data []byte, resolve ImageResolver) (Set, erro
 	}
 	approved := Set{}
 	for name, definition := range proposed.Checks {
+		if len(definition.Caches) != 0 {
+			return nil, fmt.Errorf("check %q: %s", name, persistentCachesDisabled)
+		}
 		if definition.Image == "" || strings.HasPrefix(definition.Image, "-") {
 			return nil, fmt.Errorf("check %q needs an image reference", name)
 		}
@@ -95,21 +108,30 @@ func (d Definition) Digest() string {
 }
 
 func (d Definition) withDefaults() Definition {
-	if d.TimeoutSeconds == 0 {
-		d.TimeoutSeconds = DefaultTimeoutSeconds
+	for _, value := range []struct {
+		field    *int
+		fallback int
+	}{{&d.MemoryMiB, DefaultMemoryMiB}, {&d.Pids, DefaultPids}, {&d.CPUs, DefaultCPUs}, {&d.TimeoutSeconds, DefaultTimeoutSeconds}} {
+		if *value.field == 0 {
+			*value.field = value.fallback
+		}
 	}
 	return d
 }
 
 func (d Definition) validate() error {
+	d = d.withDefaults()
 	if !imageIDShape.MatchString(d.Image) {
 		return fmt.Errorf("image %q is not an approved image ID", d.Image)
 	}
 	if len(d.Command) == 0 || len(d.Command) > commandLimit || d.Command[0] == "" || slices.ContainsFunc(d.Command, func(arg string) bool { return strings.ContainsRune(arg, 0) }) {
 		return fmt.Errorf("command must be 1 to %d arguments with a non-empty entrypoint", commandLimit)
 	}
-	if d.TimeoutSeconds <= 0 || int64(d.TimeoutSeconds) > int64((1<<63-1)/time.Second)-1 {
-		return errors.New("timeout_seconds must be positive and fit a duration")
+	if d.MemoryMiB <= 0 || d.Pids <= 0 || d.CPUs <= 0 || d.TimeoutSeconds <= 0 || int64(d.TimeoutSeconds) > int64((1<<63-1)/time.Second)-1 {
+		return errors.New("memory_mib, pids, cpus, and timeout_seconds must be positive and timeout_seconds must fit a duration")
+	}
+	if d.MemoryMiB > MaxMemoryMiB || d.CPUs > MaxCPUs || d.Pids > DefaultPids {
+		return fmt.Errorf("checks are limited to %d MiB of memory, %d CPUs, and %d processes", MaxMemoryMiB, MaxCPUs, DefaultPids)
 	}
 	return nil
 }

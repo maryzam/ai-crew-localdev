@@ -81,6 +81,29 @@ Inside the container, agents publish with ordinary commands: `git push origin HE
 
 If a subscription usage limit stops a command started as `ai up -- <agent command>`, `ai up` waits for a readable provider reset time and resumes the same session, at most five times and never for a reset more than eight days away. An unreadable reset is recorded without automatic continuation. For Codex automatic continuation, put the prompt last, after all options. Interrupt `ai up` to cancel the wait. Claude Code waits by itself inside a running session.
 
+## Checks
+
+Agents can run your project's gates on commits they pushed, in a sandbox on the host, and cite the result in a pull request. List the checks in `.ai-crew/checks.json` and approve them with `ai init --checks`, which pins each image to its local image ID:
+
+```json
+{"checks": {"verify": {"image": "localhost/myproject-check:1", "command": ["scripts/check"], "network": false, "timeout_seconds": 1800}}}
+```
+
+`image` and `command` are required. `network` defaults to false and `timeout_seconds` to 1800. The optional `memory_mib`, `cpus` and `pids` settings can lower the default limits. An edited `checks.json` makes `ai up` refuse until you approve it again, and a running task keeps the checks it started with.
+
+Before starting checks, provision a directory owned by the broker user with mode `0700` at `<evidence>/checks/.scratch`, or set `AI_CREW_CHECK_SCRATCH` in the host broker environment before starting it. Use a writable filesystem separate from evidence, capped at 16 GiB and 4,194,304 inodes. Keep the directory and limits stable through execution and crash recovery. Check fetches, source copies and writable outputs use scratch, so exhausting it leaves audit storage available.
+
+Every check runs `command` from `/src`, a copy of the commit, in a rootless Podman container with up to 4 GiB of memory, two CPUs and 4,096 processes. It has a read-only root, a 256 MiB `/tmp`, no credentials and no AI Crew state. A check may write up to 1 KiB to `$AI_CREW_CHECK_SUMMARY` for the reply and other bounded outputs in `$AI_CREW_CHECK_OUT` for the host. A check with `network: true` connects directly, without the host proxy.
+
+```text
+ai check run <name> [head]       in the task container: start a check of a pushed commit (default HEAD), or read its result
+ai check rerun <execution>       on the host: set a stored result aside so the next request runs the check again
+```
+
+`ai check run` waits for source preparation and admission, which have an 18-minute preparation budget, then returns while the check runs. It prints one JSON line of at most 4 KiB with the check, head, state, execution and available result details, including the end of the log on failure. Exit codes are 0 for a pass, 75 while preparing, running or busy, and 1 for a failure, timeout, host error or refusal. Repeat the command to poll. Retryable host errors and work interrupted by a broker restart are kept as evidence, and a subsequent request can start a new attempt.
+
+Only a commit on a pushed branch under the run's prefix is eligible. One check at a time occupies the host slot, including source preparation and cleanup, so a request for another check gets `busy` and should be retried later. A pass, a failure and a timeout are final for the repository, check, definition and head. Run `ai check rerun` with the execution from the reply to set a final result aside and record that action in the producing run's audit. Full logs stay on the host under `evidence/checks/`. [The design note](../check-containers.md) has the details.
+
 ## Evidence
 
 ```text

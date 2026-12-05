@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/modelproxy"
 )
@@ -42,6 +43,18 @@ func (a *audit) write(append func() error) error {
 
 func (a *audit) run(run, event string, data any) error {
 	return a.write(func() error { return a.root.AppendAudit(run, event, data) })
+}
+
+func (a *audit) chargeCheck(run, event string, data any) error {
+	err := a.charged(run, event, data)
+	if errors.Is(err, ErrRunAuditBudget) {
+		return checks.Refusal{Reason: err.Error()}
+	}
+	return err
+}
+
+func (a *audit) replayCheck(run, event, execution string, data any) error {
+	return a.write(func() error { return a.root.ReplayCheckAudit(run, event, execution, data) })
 }
 
 func (a *audit) charged(run, event string, data any) error {
