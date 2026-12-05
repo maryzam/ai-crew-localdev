@@ -7,11 +7,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,23 +22,22 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 )
 
-const probeScript = `out="$AI_CREW_CHECK_OUT"
-{ echo "== env"; env; echo "== mounts"; cat /proc/self/mountinfo; echo "== net"; ls /sys/class/net
-  echo "== memory $(cat /sys/fs/cgroup/memory.max)"; echo "== pids $(cat /sys/fs/cgroup/pids.max)"; grep CapEff /proc/self/status; } > "$out/report"
-for path in "$@"; do [ -e "$path" ] && echo "reachable $path" >> "$out/report"; done
-echo probe finished
+const probeScript = `echo "== env"; env; echo "== mounts"; cat /proc/self/mountinfo; echo "== net"; ls /sys/class/net
+echo "== memory $(cat /sys/fs/cgroup/memory.max)"; echo "== pids $(cat /sys/fs/cgroup/pids.max)"; grep CapEff /proc/self/status
+for path in "$@"; do [ -e "$path" ] && echo "reachable $path"; done
+echo "probe finished" > "$AI_CREW_CHECK_SUMMARY"
 `
 
 type checkHost struct {
-	t       *testing.T
-	runner  *checks.Runner
-	store   string
-	scratch string
-	refuse  string
-	image   string
-	mu      sync.Mutex
-	events  []string
-	sources map[string]string
+	t          *testing.T
+	runner     *checks.Runner
+	store      string
+	refuse     string
+	image      string
+	mu         sync.Mutex
+	events     []string
+	ineligible map[string]bool
+	copyFails  bool
 }
 
 func baseImage(t *testing.T) string {
@@ -66,54 +65,55 @@ func startCheckHost(t *testing.T) *checkHost {
 	if _, err := exec.LookPath("podman"); err != nil {
 		t.Skip("podman not available")
 	}
-	h := &checkHost{t: t, image: baseImage(t), sources: map[string]string{}, store: filepath.Join(t.TempDir(), "checks"), scratch: checkScratch(t)}
-	namespace := "ai-crew-proof-" + randomCommit(t)[:8]
-	h.open(namespace)
+	h := &checkHost{t: t, image: baseImage(t), store: filepath.Join(t.TempDir(), "checks"), ineligible: map[string]bool{}}
+	h.open("ai-crew-proof-" + randomCommit(t)[:8])
 	t.Cleanup(func() {
 		if err := h.runner.Close(); err != nil {
 			t.Error(err)
-		}
-		volumes, _ := exec.Command("podman", "volume", "ls", "--quiet", "--filter", "name="+namespace).Output()
-		for _, volume := range strings.Fields(string(volumes)) {
-			_ = exec.Command("podman", "volume", "rm", "--force", volume).Run()
 		}
 	})
 	return h
 }
 
-func checkScratch(t *testing.T) string {
-	t.Helper()
-	parent := os.Getenv("AI_CREW_TEST_CHECK_SCRATCH")
-	if parent == "" {
-		parent = "/dev/shm"
+func (h *checkHost) record(run, event string, _ any) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if event == h.refuse {
+		return errors.New("the audit is full")
 	}
-	dir, err := os.MkdirTemp(parent, "ai-crew-check-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := os.Remove(dir); err != nil {
-			t.Error(err)
-		}
-	})
-	return dir
+	h.events = append(h.events, run+" "+event)
+	return nil
 }
 
 func (h *checkHost) open(namespace string) {
 	h.t.Helper()
-	record := func(run, event string, _ any) error {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if event == h.refuse {
-			return errors.New("the audit is full")
-		}
-		h.events = append(h.events, run+" "+event)
-		return nil
-	}
 	var err error
-	if h.runner, err = checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Scratch: h.scratch, Namespace: namespace, Charge: record, Record: record, Replay: func(run, event, _ string, data any) error { return record(run, event, data) }}); err != nil {
+	replay := func(run, event, _ string, data any) error { return h.record(run, event, data) }
+	if h.runner, err = checks.NewRunner(checks.Options{Dir: h.store, Namespace: namespace, Source: h, Charge: h.record, Record: h.record, Replay: replay}); err != nil {
 		h.t.Fatal(err)
 	}
+}
+
+func (h *checkHost) Eligible(_ context.Context, _, _, head string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ineligible[head] {
+		return checks.Refusal{Reason: head + " is not pushed through the host"}
+	}
+	return nil
+}
+
+func (h *checkHost) CopySource(_ context.Context, _, _, dest string) error {
+	h.mu.Lock()
+	fails := h.copyFails
+	h.mu.Unlock()
+	if fails {
+		return errors.New("the mirror is unreadable")
+	}
+	if err := os.MkdirAll(dest, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dest, "probe.sh"), []byte(probeScript), 0o755)
 }
 
 func randomCommit(t *testing.T) string {
@@ -127,49 +127,64 @@ func randomCommit(t *testing.T) string {
 
 func (h *checkHost) request(repository, name string, definition checks.Definition) checks.Request {
 	definition.Image = h.image
-	for _, value := range []struct {
-		field    *int
-		fallback int
-	}{{&definition.MemoryMiB, checks.DefaultMemoryMiB}, {&definition.Pids, checks.DefaultPids}, {&definition.CPUs, checks.DefaultCPUs}, {&definition.TimeoutSeconds, checks.DefaultTimeoutSeconds}} {
-		if *value.field == 0 {
-			*value.field = value.fallback
-		}
+	if definition.TimeoutSeconds == 0 {
+		definition.TimeoutSeconds = checks.DefaultTimeoutSeconds
 	}
-	return checks.Request{Repository: repository, Check: name, Definition: definition, Head: randomCommit(h.t), Run: "run-a"}
-}
-
-func writeProbe(dest string) error {
-	if err := os.MkdirAll(dest, 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dest, "probe.sh"), []byte(probeScript), 0o755)
+	return checks.Request{Repository: repository, Check: name, Definition: definition, Head: randomCommit(h.t), Run: "run-a", Prefix: "ai/run-a/"}
 }
 
 func (h *checkHost) start(request checks.Request) checks.Status {
 	h.t.Helper()
-	status, err := h.runner.Request(context.Background(), request, func(_ context.Context, dest string) error { return writeProbe(dest) })
+	status, err := h.runner.Request(context.Background(), request)
 	if err != nil {
 		h.t.Fatalf("request %s: %v", request.Check, err)
 	}
 	return status
 }
 
-func (h *checkHost) await(request checks.Request) checks.Result {
+func (h *checkHost) await(execution string) checks.Result {
 	h.t.Helper()
+	path := filepath.Join(h.store, "executions", execution, "result.json")
 	deadline := time.Now().Add(40 * time.Second)
 	for {
-		status, err := h.runner.Status(request)
-		if err != nil {
-			h.t.Fatal(err)
-		}
-		if status.Result != nil {
-			return *status.Result
+		if data, err := os.ReadFile(path); err == nil {
+			var result checks.Result
+			if err := json.Unmarshal(data, &result); err != nil {
+				h.t.Fatal(err)
+			}
+			return result
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatalf("check %s is still %s; events %v", request.Check, status.State, h.events)
+			h.t.Fatalf("execution %s never published a result; events %v", execution, h.events)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+func (h *checkHost) run(request checks.Request) checks.Result {
+	h.t.Helper()
+	status := h.start(request)
+	if status.State != checks.StateRunning || status.Execution == "" {
+		h.t.Fatalf("request %s did not start an execution: %+v", request.Check, status)
+	}
+	result := h.await(status.Execution)
+	deadline := time.Now().Add(10 * time.Second)
+	for status, _ := h.runner.Status(request); status.State == checks.StateRunning; status, _ = h.runner.Status(request) {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("the slot stayed busy after execution %s published", status.Execution)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return result
+}
+
+func (h *checkHost) tail(execution string) string {
+	h.t.Helper()
+	text, _, err := h.runner.Tail(execution, checks.TailLimit)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return text
 }
 
 func (h *checkHost) count(event string) int {
@@ -209,19 +224,16 @@ func TestAnAgentWrittenCheckReachesNoHostStateOrNetwork(t *testing.T) {
 	t.Setenv("http_proxy", "http://operator:"+hostSecret+"@proxy.invalid:3128")
 	h := startCheckHost(t)
 	override := filepath.Join(home, "podman.conf")
-	if err := os.WriteFile(override, []byte("[containers]\nenv = [\"HOST_DEFAULT="+hostSecret+"\"]\n"), 0o600); err != nil {
+	if err := os.WriteFile(override, []byte("[containers]\nenv = [\"HOST_DEFAULT="+hostSecret+"\"]\nvolumes = [\""+home+":/host-home\"]\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CONTAINERS_CONF_OVERRIDE", override)
 	t.Setenv("CONTAINER_HOST", "unix://"+filepath.Join(home, "absent-podman.sock"))
-	probe := append([]string{"sh", "probe.sh", "/run/ai-crew", "/run/podman/podman.sock", os.Getenv("XDG_RUNTIME_DIR") + "/podman/podman.sock"}, hostState...)
-	request := h.request("example/demo", "probe", checks.Definition{Command: probe, MemoryMiB: 512, Pids: 256, CPUs: 1, TimeoutSeconds: 120})
-	h.start(request)
-	result := h.await(request)
-	text, _, err := h.runner.Excerpt(request, "report", 1<<20)
-	if result.State != checks.StatePassed || err != nil {
-		log, _, _ := h.runner.Excerpt(request, checks.LogFile, 4096)
-		t.Fatalf("the probe check did not pass with a report: %+v %v, log %q", result, err, log)
+	probe := append([]string{"sh", "probe.sh", "/host-home", "/run/ai-crew", "/run/podman/podman.sock", os.Getenv("XDG_RUNTIME_DIR") + "/podman/podman.sock"}, hostState...)
+	result := h.run(h.request("example/demo", "probe", checks.Definition{Command: probe, TimeoutSeconds: 120}))
+	text := h.tail(result.Execution)
+	if result.State != checks.StatePassed || result.Summary != "probe finished\n" {
+		t.Fatalf("the probe check did not pass with its summary: %+v, log %q", result, text)
 	}
 	for _, leaked := range append([]string{hostSecret, "reachable ", "GH_TOKEN", "AWS_", "SSH_AUTH_SOCK", "XDG_", "proxy.invalid"}, hostState...) {
 		if strings.Contains(text, leaked) {
@@ -229,59 +241,29 @@ func TestAnAgentWrittenCheckReachesNoHostStateOrNetwork(t *testing.T) {
 		}
 	}
 	network := text[strings.Index(text, "== net\n")+len("== net\n"):]
-	for _, want := range []string{"lo\n== memory " + strconv.Itoa(512<<20), "== pids 256", "CapEff:\t0000000000000000"} {
+	for _, want := range []string{"lo\n== memory 4294967296", "== pids 4096", "CapEff:\t0000000000000000"} {
 		if !strings.Contains(network, want) {
-			t.Fatalf("the check ran with network, limits or capabilities beyond its definition (want %q):\n%s", want, text)
+			t.Fatalf("the check ran with network, limits or capabilities beyond its sandbox (want %q):\n%s", want, text)
 		}
 	}
-	if len(result.Outputs) != 1 || result.Outputs[0] != "report" || result.Disk == nil || result.LogBytes == 0 || result.SourceBytes == 0 {
-		t.Fatalf("the result does not record outputs, sizes and the disk budget: %+v", result)
-	}
-	if excerpt, _, err := h.runner.Excerpt(request, checks.LogFile, 4096); err != nil || !strings.Contains(excerpt, "probe finished") {
-		t.Fatalf("the log tail is not readable through the store: %q %v", excerpt, err)
-	}
 }
 
-func TestCheckRefusesSharedScratchAndPersistentCaches(t *testing.T) {
-	h := startCheckHost(t)
-	request := h.request("example/repo", "verify", checks.Definition{Command: []string{"true"}, Caches: []string{"/cache/build"}})
-	noCopy := func(context.Context, string) error { return errors.New("refused check started a source copy") }
-	_, err := h.runner.Request(context.Background(), request, noCopy)
-	if err == nil || !strings.Contains(err.Error(), "persistent check caches are disabled") {
-		t.Fatalf("persistent caches were accepted: %v", err)
-	}
-	store := filepath.Join(t.TempDir(), "checks")
-	scratch := filepath.Join(t.TempDir(), "scratch")
-	if err := os.Mkdir(scratch, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	quiet := func(string, string, any) error { return nil }
-	runner, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: store}, Scratch: scratch, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Charge: quiet, Record: quiet, Replay: func(string, string, string, any) error { return nil }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = runner.Close() }()
-	request.Definition.Caches = nil
-	_, err = runner.Request(context.Background(), request, noCopy)
-	if err == nil || !strings.Contains(err.Error(), "must be on a separate filesystem") {
-		t.Fatalf("scratch on the evidence filesystem was accepted: %v", err)
-	}
-}
-
-func TestCheckHasReadOnlyRootAndBoundedTempWithRecordedResult(t *testing.T) {
+func TestCheckHasReadOnlyRootBoundedTempAndABoundedSummary(t *testing.T) {
 	h := startCheckHost(t)
 	command := `if (echo writable >/etc/check-write) 2>/dev/null; then exit 90; fi
 if dd if=/dev/zero of=/tmp/full bs=1M count=257 2>/out/write-error; then exit 91; fi
 grep -q 'No space left on device' /out/write-error || exit 92
-echo 'temporary write refused' && exit 23`
-	request := h.request("example/repo", "verify", checks.Definition{Command: []string{"sh", "-c", command}, MemoryMiB: 512})
-	h.start(request)
-	result := h.await(request)
-	if result.State != checks.StateFailed || result.ExitCode != 23 || result.Disk == nil || h.count("check.finished") != 1 {
+{ echo 'temporary write refused'; head -c 4096 /dev/zero | tr '\0' x; } > "$AI_CREW_CHECK_SUMMARY"; exit 23`
+	result := h.run(h.request("example/repo", "verify", checks.Definition{Command: []string{"sh", "-c", command}}))
+	if result.State != checks.StateFailed || result.ExitCode != 23 || h.count("check.finished") != 1 {
 		t.Fatalf("the bounded check failed to record its outcome: %+v, %v", result, h.events)
 	}
-	if output, _, err := h.runner.Excerpt(request, "write-error", 4096); err != nil || !strings.Contains(output, "No space left on device") {
-		t.Fatalf("the failed write was not in the stored evidence: %q, %v", output, err)
+	if len(result.Summary) != checks.SummaryLimit || !strings.HasPrefix(result.Summary, "temporary write refused\n") {
+		t.Fatalf("the summary is not the first %d bytes the check wrote: %d bytes %.40q", checks.SummaryLimit, len(result.Summary), result.Summary)
+	}
+	linked := h.run(h.request("example/repo", "linked", checks.Definition{Command: []string{"sh", "-c", `ln -s /etc/passwd "$AI_CREW_CHECK_SUMMARY"`}}))
+	if linked.State != checks.StatePassed || linked.Summary != "" {
+		t.Fatalf("a symlinked summary was followed: %+v", linked)
 	}
 }
 
@@ -290,14 +272,9 @@ func TestNetworkEnabledChecksUsePasta(t *testing.T) {
 		t.Skip("pasta not available")
 	}
 	h := startCheckHost(t)
-	request := h.request("example/network", "network", checks.Definition{
-		Network: true, Command: []string{"sh", "-c", "ls /sys/class/net >/out/interfaces"},
-	})
-	h.start(request)
-	result := h.await(request)
-	interfaces, _, err := h.runner.Excerpt(request, "interfaces", 4096)
-	if result.State != checks.StatePassed || err != nil || strings.TrimSpace(interfaces) == "lo" {
-		t.Fatalf("the approved network did not start: %+v, interfaces %q, err %v", result, interfaces, err)
+	result := h.run(h.request("example/network", "network", checks.Definition{Network: true, Command: []string{"sh", "-c", `ls /sys/class/net > "$AI_CREW_CHECK_SUMMARY"`}}))
+	if result.State != checks.StatePassed || strings.TrimSpace(result.Summary) == "lo" {
+		t.Fatalf("the approved network did not start: %+v", result)
 	}
 }
 
@@ -312,17 +289,22 @@ func TestStatusReadsStartNoChecksAndResultsAreFinal(t *testing.T) {
 	if checkContainers(t) != 0 || h.count("check.queued")+h.count("check.started") != 0 {
 		t.Fatalf("status reads started a check: %d containers, events %v", checkContainers(t), h.events)
 	}
-	if status := h.start(request); status.State != checks.StateRunning {
-		t.Fatalf("the first request did not start the check: %+v", status)
-	}
+	started := h.start(request)
 	for range 20 {
-		if status := h.start(request); status.State != checks.StateRunning {
+		if status := h.start(request); status.State != checks.StateRunning || status.Execution != started.Execution {
 			t.Fatalf("a repeated request did not join the running check: %+v", status)
 		}
 	}
-	first := h.await(request)
+	first := h.await(started.Execution)
+	deadline := time.Now().Add(10 * time.Second)
+	for status := h.start(request); status.Result == nil; status = h.start(request) {
+		if status.State != checks.StateRunning || time.Now().After(deadline) {
+			t.Fatalf("a request after the result started another run: %+v", status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	for range 20 {
-		if status := h.start(request); status.Result == nil || status.Result.Finished != first.Finished {
+		if status := h.start(request); status.Result == nil || status.Execution != first.Execution {
 			t.Fatalf("a request after the result started another run: %+v", status)
 		}
 	}
@@ -331,35 +313,73 @@ func TestStatusReadsStartNoChecksAndResultsAreFinal(t *testing.T) {
 	}
 }
 
+func TestAnIneligibleHeadIsRefusedBeforeAnythingIsAdmitted(t *testing.T) {
+	h := startCheckHost(t)
+	request := h.request("example/demo", "verify", checks.Definition{Command: []string{"true"}})
+	h.ineligible[request.Head] = true
+	_, err := h.runner.Request(context.Background(), request)
+	var refusal checks.Refusal
+	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "not pushed") {
+		t.Fatalf("an ineligible head was not refused: %v", err)
+	}
+	executions, _ := os.ReadDir(filepath.Join(h.store, "executions"))
+	if status, _ := h.runner.Status(request); status.State != checks.StateAbsent || len(executions) != 0 || len(h.events) != 0 {
+		t.Fatalf("a refused request left work behind: %+v, %d executions, events %v", status, len(executions), h.events)
+	}
+	if _, err := h.runner.Request(context.Background(), h.request("example/demo", "verify", checks.Definition{Command: []string{"true"}, TimeoutSeconds: -1})); !errors.As(err, &refusal) {
+		t.Fatalf("a definition that cannot run was not refused: %v", err)
+	}
+}
+
 func TestChecksUseOneHostSlotAndStopAtTheirTimeout(t *testing.T) {
 	h := startCheckHost(t)
 	first := h.request("example/alpha", "slow", checks.Definition{Command: []string{"sh", "-c", "sleep 3"}})
 	second := h.request("example/beta", "next", checks.Definition{Command: []string{"true"}})
-	if status := h.start(first); status.State != checks.StateRunning {
-		t.Fatalf("the first check did not start: %+v", status)
+	started := h.start(first)
+	if started.State != checks.StateRunning {
+		t.Fatalf("the first check did not start: %+v", started)
 	}
-	noCopy := func(context.Context, string) error { return errors.New("the busy request tried to copy a source") }
-	if status, err := h.runner.Request(context.Background(), second, noCopy); err != nil || status.State != checks.StateBusy || status.Execution != "" {
-		t.Fatalf("a different repository did not get busy: %+v, %v", status, err)
+	if status := h.start(second); status.State != checks.StateBusy || status.Execution != "" {
+		t.Fatalf("a different repository did not get busy: %+v", status)
 	}
 	if status, err := h.runner.Status(second); err != nil || status.State != checks.StateAbsent {
 		t.Fatalf("the busy request was queued: %+v, %v", status, err)
 	}
-	if result := h.await(first); result.State != checks.StatePassed || checkContainers(t) != 0 {
-		t.Fatalf("the first check was not complete before the slot reopened: %+v", result)
+	if result := h.await(started.Execution); result.State != checks.StatePassed {
+		t.Fatalf("the first check did not pass: %+v", result)
 	}
-	h.start(second)
-	if result := h.await(second); result.State != checks.StatePassed {
-		t.Fatalf("the next repository could not use the released slot: %+v", result)
+	deadline := time.Now().Add(10 * time.Second)
+	for status := h.start(second); status.State == checks.StateBusy; status = h.start(second) {
+		if time.Now().After(deadline) {
+			t.Fatal("the slot never reopened")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if checkContainers(t) > 1 {
+		t.Fatal("the first check's container outlived its result")
 	}
 	hung := h.request("example/alpha", "hung", checks.Definition{Command: []string{"sh", "-c", "sleep 60"}, TimeoutSeconds: 2})
-	h.start(hung)
-	result := h.await(hung)
-	if result.State != checks.StateError || !strings.Contains(result.Reason, "longer than its 2s budget") || checkContainers(t) != 0 {
-		t.Fatalf("a check past its timeout was not stopped and removed: %+v, %d containers", result, checkContainers(t))
+	deadline = time.Now().Add(20 * time.Second)
+	for status := h.start(hung); status.State == checks.StateBusy; status = h.start(hung) {
+		if time.Now().After(deadline) {
+			t.Fatal("the slot never reopened for the hung check")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	if retry := h.start(hung); retry.Result == nil || retry.Execution != result.Execution {
-		t.Fatalf("a check timeout was treated as a host fault: %+v", retry)
+	status, _ := h.runner.Status(hung)
+	result := h.await(status.Execution)
+	if result.State != checks.StateTimeout || !strings.Contains(result.Reason, "longer than its 2s budget") {
+		t.Fatalf("a check past its timeout was not stopped: %+v", result)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for again := h.start(hung); again.Execution != result.Execution || again.Result == nil; again = h.start(hung) {
+		if again.State != checks.StateRunning || time.Now().After(deadline) {
+			t.Fatalf("a timeout was not final: %+v", again)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if checkContainers(t) != 0 {
+		t.Fatal("the timed-out container was not removed")
 	}
 }
 
@@ -368,103 +388,95 @@ func TestChecksWithTheSameDefinitionKeepTheirOwnResults(t *testing.T) {
 	dispatch := checks.Definition{Command: []string{"sh", "-c", `[ "$AI_CREW_CHECK" = lint ]`}}
 	lint, test := h.request("example/demo", "lint", dispatch), h.request("example/demo", "test", dispatch)
 	test.Head = lint.Head
-	h.start(lint)
-	passed := h.await(lint)
-	h.start(test)
-	if failed := h.await(test); passed.State != checks.StatePassed || failed.State != checks.StateFailed {
-		t.Fatalf("two checks dispatching to different work shared a result: lint %s, test %s", passed.State, failed.State)
+	passed := h.run(lint)
+	if failed := h.run(test); passed.State != checks.StatePassed || failed.State != checks.StateFailed {
+		t.Fatalf("two checks dispatching to different work shared a result:\nlint %+v\ntest %+v", passed, failed)
 	}
 }
 
-func TestPreparingChecksDoNotAcknowledgeAnExecution(t *testing.T) {
-	h := startCheckHost(t)
-	request := h.request("example/alpha", "verify", checks.Definition{Command: []string{"true"}})
-	other := request
-	other.Repository = "example/beta"
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	started, checked := make(chan struct{}), make(chan error, 1)
-	go func() {
-		_, err := h.runner.Request(ctx, request, func(ctx context.Context, _ string) error {
-			close(started)
-			<-ctx.Done()
-			return ctx.Err()
-		})
-		checked <- err
-	}()
-	<-started
-	noCopy := func(context.Context, string) error { return errors.New("a second source copy started") }
-	if status, err := h.runner.Request(ctx, request, noCopy); err != nil || status.State != checks.StatePreparing || status.Execution != "" {
-		t.Fatalf("the duplicate acknowledged an execution before admission: %+v, %v", status, err)
-	}
-	if status, err := h.runner.Status(request); err != nil || status.State != checks.StatePreparing || status.Execution != "" {
-		t.Fatalf("status exposed an execution before admission: %+v, %v", status, err)
-	}
-	if status, err := h.runner.Request(ctx, other, noCopy); err != nil || status.State != checks.StateBusy {
-		t.Fatalf("a second repository could prepare concurrently: %+v, %v", status, err)
-	}
-	cancel()
-	if err := <-checked; !errors.Is(err, context.Canceled) {
-		t.Fatalf("the original request returned %v after cancellation", err)
-	}
-	if status, err := h.runner.Status(request); err != nil || status.State != checks.StateAbsent || h.count("check.queued") != 0 {
-		t.Fatalf("the canceled preparation was admitted: %+v, %v", status, err)
-	}
-	if status := h.start(request); status.State != checks.StateRunning || status.Execution == "" {
-		t.Fatalf("retry could not start an execution: %+v", status)
-	}
-	h.await(request)
-}
-
-func TestChecksRejectCPUAndMemoryAboveHostCeilings(t *testing.T) {
-	h := startCheckHost(t)
-	for _, definition := range []checks.Definition{
-		{Command: []string{"true"}, CPUs: checks.MaxCPUs + 1},
-		{Command: []string{"true"}, MemoryMiB: checks.MaxMemoryMiB + 1},
-	} {
-		request := h.request("example/alpha", "verify", definition)
-		_, err := h.runner.Request(context.Background(), request, func(context.Context, string) error {
-			return errors.New("the oversized request tried to copy its source")
-		})
-		var refusal checks.Refusal
-		if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "4096 MiB of memory and 2 CPUs") {
-			t.Fatalf("the check did not enforce its host ceiling: %v", err)
-		}
-		if err := (checks.Set{request.Check: request.Definition}).Validate(); err == nil {
-			t.Fatal("approval allowed resource limits above the host ceiling")
-		}
+func (h *checkHost) reportedOnce(request checks.Request, fault checks.Result) {
+	h.t.Helper()
+	if told := h.start(request); told.State != fault.State || told.Execution != fault.Execution || told.Result == nil || told.Result.Reason != fault.Reason {
+		h.t.Fatalf("the next request was not told about %s %s: %+v", fault.State, fault.Execution, told)
 	}
 }
 
-func TestAStartTheAuditCannotRecordNeverRunsAndCanBeRetried(t *testing.T) {
+func TestHostFaultsAreReportedOnceAndRunAgainOnTheFollowingRequest(t *testing.T) {
 	h := startCheckHost(t)
-	h.refuse = "check.started"
 	request := h.request("example/demo", "unrecorded", checks.Definition{Command: []string{"sh", "-c", "echo ran"}})
-	h.start(request)
-	refused := h.await(request)
-	if refused.State != checks.StateError || !strings.Contains(refused.Reason, "did not run") || refused.LogBytes != 0 {
+	h.refuse = "check.started"
+	refused := h.run(request)
+	if _, err := os.Stat(filepath.Join(h.store, "executions", refused.Execution, "log")); refused.State != checks.StateError || !strings.Contains(refused.Reason, "did not run") || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a check ran although its start was not recorded: %+v", refused)
 	}
+	h.reportedOnce(request, refused)
 	h.mu.Lock()
-	h.refuse = ""
+	h.refuse, h.copyFails = "", true
 	h.mu.Unlock()
-	h.start(request)
-	passed := h.await(request)
-	if passed.State != checks.StatePassed || passed.Execution == refused.Execution || passed.LogBytes == 0 {
-		t.Fatalf("the attempt did not run after the audit became available: %+v", passed)
+	uncopied := h.run(request)
+	if uncopied.State != checks.StateError || !strings.Contains(uncopied.Reason, "copy the source") || uncopied.Execution == refused.Execution {
+		t.Fatalf("a failed source copy was not a fresh host fault: %+v", uncopied)
 	}
-	retained, err := filepath.Glob(filepath.Join(h.store, "example", "demo", request.Key()+".superseded-*", "result.json"))
-	if err != nil || len(retained) != 1 {
-		t.Fatalf("retry lost the original attempt: %v %v", retained, err)
+	h.reportedOnce(request, uncopied)
+	h.mu.Lock()
+	h.copyFails = false
+	h.mu.Unlock()
+	passed := h.run(request)
+	if passed.State != checks.StatePassed || passed.Execution == uncopied.Execution || !strings.Contains(h.tail(passed.Execution), "ran") {
+		t.Fatalf("the check did not run once the host recovered: %+v", passed)
+	}
+	for _, kept := range []string{refused.Execution, uncopied.Execution} {
+		if _, err := os.Stat(filepath.Join(h.store, "executions", kept, "result.json")); err != nil {
+			t.Fatalf("the host fault %s was not kept as evidence: %v", kept, err)
+		}
 	}
 }
 
 func TestCheckExit125IsAFailedCheck(t *testing.T) {
 	h := startCheckHost(t)
-	request := h.request("example/exit-code", "exit", checks.Definition{Command: []string{"sh", "-c", "exit 125"}})
-	h.start(request)
-	if result := h.await(request); result.State != checks.StateFailed || result.ExitCode != 125 {
+	if result := h.run(h.request("example/exit-code", "exit", checks.Definition{Command: []string{"sh", "-c", "exit 125"}})); result.State != checks.StateFailed || result.ExitCode != 125 {
 		t.Fatalf("exit 125 was not treated as a check failure: %+v", result)
+	}
+}
+
+func TestOwnerRerunSetsAsideOnlyAFinalResultAndSurvivesARestart(t *testing.T) {
+	h := startCheckHost(t)
+	request := h.request("example/demo", "verify", checks.Definition{Command: []string{"true"}})
+	first := h.run(request)
+	other := h.run(h.request("example/demo", "kept", checks.Definition{Command: []string{"true"}}))
+	h.refuse = "check.superseded"
+	if _, err := h.runner.Supersede(first.Execution); err == nil {
+		t.Fatal("a rerun the audit could not record was accepted")
+	}
+	h.mu.Lock()
+	h.refuse = ""
+	h.mu.Unlock()
+	if status, _ := h.runner.Status(request); status.Execution != first.Execution {
+		t.Fatalf("an unrecorded rerun set the result aside: %+v", status)
+	}
+	if moved, err := h.runner.Supersede(first.Execution); err != nil || moved.Execution != first.Execution || h.count("check.superseded") != 1 {
+		t.Fatalf("the owner could not set the result aside: %+v, %v, events %v", moved, err, h.events)
+	}
+	if _, err := h.runner.Supersede(first.Execution); err == nil {
+		t.Fatal("a result was set aside twice")
+	}
+	if _, err := h.runner.Supersede("0123456789abcdef"); err == nil {
+		t.Fatal("an unknown execution was set aside")
+	}
+	if err := h.runner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.open("ai-crew-proof-" + randomCommit(t)[:8])
+	if status, _ := h.runner.Status(request); status.State != checks.StateAbsent {
+		t.Fatalf("a restarted broker reused a result the owner set aside: %+v", status)
+	}
+	kept := request
+	kept.Check, kept.Head = other.Check, other.Head
+	if status, _ := h.runner.Status(kept); status.Execution != other.Execution || status.State != checks.StatePassed {
+		t.Fatalf("a restarted broker lost a final result: %+v", status)
+	}
+	if again := h.run(request); again.Execution == first.Execution || again.State != checks.StatePassed {
+		t.Fatalf("the next request after a rerun did not run again: %+v", again)
 	}
 }
 
@@ -472,10 +484,10 @@ func TestUnfinishedCheckWorkIsKeptAcrossABrokerStop(t *testing.T) {
 	h := startCheckHost(t)
 	request := h.request("example/demo", "interrupted", checks.Definition{Command: []string{"sh", "-c", "echo before the stop; sleep 30"}})
 	started := h.start(request)
-	logPath := filepath.Join(h.store, ".work", started.Execution, "log")
+	execution := filepath.Join(h.store, "executions", started.Execution)
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		log, _ := os.ReadFile(logPath)
+		log, _ := os.ReadFile(filepath.Join(execution, "log"))
 		if strings.Contains(string(log), "before the stop") {
 			break
 		}
@@ -487,31 +499,44 @@ func TestUnfinishedCheckWorkIsKeptAcrossABrokerStop(t *testing.T) {
 	if err := h.runner.Close(); err != nil {
 		t.Fatal(err)
 	}
-	kept, _ := filepath.Glob(filepath.Join(h.store, ".unfinished", "*", "log"))
-	if len(kept) != 1 || h.count("check.abandoned") != 1 || checkContainers(t) != 0 {
-		t.Fatalf("stopping the broker did not keep the running check's log: %v, events %v", kept, h.events)
+	if abandoned := h.await(started.Execution); abandoned.State != checks.StateAbandoned || h.count("check.abandoned") != 1 || checkContainers(t) != 0 {
+		t.Fatalf("stopping the broker did not abandon the running check: %+v, events %v", abandoned, h.events)
 	}
-	if log, _ := os.ReadFile(kept[0]); !strings.Contains(string(log), "before the stop") {
+	if log, _ := os.ReadFile(filepath.Join(execution, "log")); !strings.Contains(string(log), "before the stop") {
 		t.Fatalf("the kept log lost the check's output: %q", log)
 	}
-	crashed := filepath.Join(h.store, ".work", "crashed-1")
-	if err := os.MkdirAll(filepath.Join(crashed, "src"), 0o700); err != nil || os.WriteFile(filepath.Join(crashed, "log"), []byte("written before a crash\n"), 0o600) != nil {
+	crashed := filepath.Join(h.store, "executions", "00000000000000c1")
+	crashedRequest := h.request("example/demo", "crashed", checks.Definition{Command: []string{"true"}})
+	attempt, _ := json.Marshal(map[string]any{"request": crashedRequest})
+	if err := os.MkdirAll(filepath.Join(crashed, "src"), 0o700); err != nil || os.WriteFile(filepath.Join(crashed, "attempt.json"), attempt, 0o600) != nil || os.WriteFile(filepath.Join(crashed, "log"), []byte("written before a crash\n"), 0o600) != nil {
 		t.Fatal(err)
 	}
 	h.open("ai-crew-proof-" + randomCommit(t)[:8])
-	if log, err := os.ReadFile(filepath.Join(h.store, ".unfinished", "crashed-1", "log")); err != nil || string(log) != "written before a crash\n" {
+	crashedResult := h.await("00000000000000c1")
+	if crashedResult.State != checks.StateAbandoned || h.count("check.abandoned") != 2 {
+		t.Fatalf("a restarted broker did not abandon a crashed check: %+v, events %v", crashedResult, h.events)
+	}
+	h.reportedOnce(crashedRequest, crashedResult)
+	if rerun := h.run(crashedRequest); rerun.State != checks.StatePassed {
+		t.Fatalf("the crashed check did not run again after it was reported: %+v", rerun)
+	}
+	if log, err := os.ReadFile(filepath.Join(crashed, "log")); err != nil || string(log) != "written before a crash\n" {
 		t.Fatalf("a restarted broker did not keep a crashed check's log: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(h.store, ".unfinished", "crashed-1", "src")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(crashed, "src")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the crashed check's source tree was kept: %v", err)
 	}
+	if status := h.start(request); status.State != checks.StateRunning || status.Execution == started.Execution {
+		t.Fatalf("an abandoned check was not run again: %+v", status)
+	}
+	h.await(h.start(request).Execution)
 }
 
 func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
 	const child = "AI_CREW_CHECK_CRASH_TEST_STORE"
 	namespace := os.Getenv("AI_CREW_CHECK_CRASH_TEST_NAMESPACE")
 	if store := os.Getenv(child); store != "" {
-		h := &checkHost{t: t, store: store, scratch: os.Getenv("AI_CREW_CHECK_CRASH_TEST_SCRATCH"), image: os.Getenv("AI_CREW_CHECK_CRASH_TEST_IMAGE")}
+		h := &checkHost{t: t, store: store, image: os.Getenv("AI_CREW_CHECK_CRASH_TEST_IMAGE"), ineligible: map[string]bool{}}
 		h.open(namespace)
 		h.start(h.request("example/crash", "running", checks.Definition{Command: []string{"sh", "-c", "echo ready >/out/ready && echo ready; exec sleep 120"}}))
 		time.Sleep(3 * time.Minute)
@@ -520,10 +545,10 @@ func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
 	if _, err := exec.LookPath("podman"); err != nil {
 		t.Skip("podman not available")
 	}
-	h := &checkHost{t: t, image: baseImage(t), store: filepath.Join(t.TempDir(), "checks"), scratch: checkScratch(t)}
+	h := &checkHost{t: t, image: baseImage(t), store: filepath.Join(t.TempDir(), "checks"), ineligible: map[string]bool{}}
 	namespace = "ai-crew-crash-" + randomCommit(t)[:12]
 	worker := exec.Command(os.Args[0], "-test.run=^TestCheckRecoveryAfterBrokerCrash$")
-	worker.Env = append(os.Environ(), child+"="+h.store, "AI_CREW_CHECK_CRASH_TEST_NAMESPACE="+namespace, "AI_CREW_CHECK_CRASH_TEST_IMAGE="+h.image, "AI_CREW_CHECK_CRASH_TEST_SCRATCH="+h.scratch)
+	worker.Env = append(os.Environ(), child+"="+h.store, "AI_CREW_CHECK_CRASH_TEST_NAMESPACE="+namespace, "AI_CREW_CHECK_CRASH_TEST_IMAGE="+h.image)
 	var output bytes.Buffer
 	worker.Stdout, worker.Stderr = &output, &output
 	if err := worker.Start(); err != nil {
@@ -544,30 +569,19 @@ func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
 			_ = exec.Command("podman", "rm", "--force", "--time", "0", "--ignore", id).Run()
 		}
 	}()
+	var execution string
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		ready, err := filepath.Glob(filepath.Join(h.store, ".work", "*", "log"))
+		ready, err := filepath.Glob(filepath.Join(h.store, "executions", "*", "log"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(ready) == 1 {
-			log, _ := os.ReadFile(ready[0])
-			if strings.TrimSpace(string(log)) != "ready" {
-				time.Sleep(50 * time.Millisecond)
-				if time.Now().Before(deadline) {
-					continue
-				}
-				t.Fatalf("the container did not write its ready marker: %q", log)
+		if log := []byte(nil); len(ready) == 1 {
+			log, _ = os.ReadFile(ready[0])
+			if strings.TrimSpace(string(log)) == "ready" {
+				execution = filepath.Dir(ready[0])
+				break
 			}
-			info, err := os.Stat(filepath.Join(h.scratch, filepath.Base(filepath.Dir(ready[0])), "raw", "out"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			owner, ok := info.Sys().(*syscall.Stat_t)
-			if !ok || owner.Uid == uint32(os.Geteuid()) || owner.Uid == 0 {
-				t.Fatalf("check wrote to the host as the broker or host root: %+v", owner)
-			}
-			break
 		}
 		if time.Now().After(deadline) {
 			_ = worker.Process.Kill()
@@ -576,49 +590,46 @@ func TestCheckRecoveryAfterBrokerCrash(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	info, err := os.Stat(filepath.Join(execution, "raw", "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner, ok := info.Sys().(*syscall.Stat_t); !ok || owner.Uid == uint32(os.Geteuid()) || owner.Uid == 0 {
+		t.Fatalf("check wrote to the host as the broker or host root: %+v", owner)
+	}
 	if err := worker.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	_ = worker.Wait()
-	containers, err := list()
-	if err != nil || len(strings.Fields(string(containers))) != 1 {
+	if containers, err := list(); err != nil || len(strings.Fields(string(containers))) != 1 {
 		t.Fatalf("expected an orphaned check container after the crash: %q %v", containers, err)
 	}
 	h.open(namespace)
 	defer func() { _ = h.runner.Close() }()
-	containers, err = list()
-	preserved, globErr := filepath.Glob(filepath.Join(h.store, ".unfinished", "*", "attempt.json"))
-	if err != nil || globErr != nil || len(containers) != 0 || len(preserved) != 1 || h.count("check.abandoned") != 1 {
-		t.Fatalf("recovery left containers %q, attempts %v, events %v, errors %v %v", containers, preserved, h.events, err, globErr)
+	containers, err := list()
+	if result := h.await(filepath.Base(execution)); err != nil || len(containers) != 0 || result.State != checks.StateAbandoned || h.count("check.abandoned") != 1 {
+		t.Fatalf("recovery left containers %q, result %+v, events %v, error %v", containers, result, h.events, err)
 	}
-	if _, err := os.Stat(filepath.Join(h.scratch, filepath.Base(filepath.Dir(preserved[0])))); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("recovery kept the interrupted scratch workspace: %v", err)
+	for _, transient := range []string{"src", "raw"} {
+		if _, err := os.Stat(filepath.Join(execution, transient)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("recovery kept the interrupted %s: %v", transient, err)
+		}
 	}
-	next := h.request("example/crash", "next", checks.Definition{Command: []string{"true"}})
-	h.start(next)
-	if result := h.await(next); result.State != checks.StatePassed {
-		t.Fatalf("a new check could not use scratch after recovery: %+v", result)
+	if result := h.run(h.request("example/crash", "next", checks.Definition{Command: []string{"true"}})); result.State != checks.StatePassed {
+		t.Fatalf("a new check could not run after recovery: %+v", result)
 	}
-
 }
 
 func TestASecondRunnerCannotRecoverAnActiveRunnersWork(t *testing.T) {
 	h := startCheckHost(t)
 	request := h.request("example/demo", "active", checks.Definition{Command: []string{"sh", "-c", "sleep 3; echo finished"}})
-	h.start(request)
-	deadline := time.Now().Add(20 * time.Second)
-	for status, _ := h.runner.Status(request); status.State != checks.StateRunning; status, _ = h.runner.Status(request) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the check never started: %s", status.State)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	started := h.start(request)
 	quiet := func(string, string, any) error { return nil }
-	if second, err := checks.NewRunner(checks.Options{Store: checks.Store{Dir: h.store}, Scratch: h.scratch, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Charge: quiet, Record: quiet, Replay: func(run, event, _ string, data any) error { return quiet(run, event, data) }}); err == nil {
+	if second, err := checks.NewRunner(checks.Options{Dir: h.store, Namespace: "ai-crew-proof-" + randomCommit(t)[:8], Source: h, Charge: quiet, Record: quiet, Replay: func(run, event, _ string, data any) error { return quiet(run, event, data) }}); err == nil {
 		_ = second.Close()
 		t.Fatal("a second runner opened the check store of an active one")
 	}
-	if result := h.await(request); result.State != checks.StatePassed {
+	if result := h.await(started.Execution); result.State != checks.StatePassed {
 		t.Fatalf("the active check did not survive a second runner's startup: %+v", result)
 	}
 }

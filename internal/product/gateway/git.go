@@ -50,7 +50,6 @@ type git struct {
 	limits      limits
 	transport   string
 	token       string
-	tempDir     string
 	outputLimit int
 }
 
@@ -125,15 +124,10 @@ func (g git) environment() []string {
 		"LANG=C",
 		"LC_ALL=C",
 	}
-	for _, name := range []string{"PATH", "SSL_CERT_FILE"} {
+	for _, name := range []string{"PATH", "TMPDIR", "SSL_CERT_FILE"} {
 		if value := os.Getenv(name); value != "" {
 			values = append(values, name+"="+value)
 		}
-	}
-	if temp := g.tempDir; temp != "" {
-		values = append(values, "TMPDIR="+temp)
-	} else if temp := os.Getenv("TMPDIR"); temp != "" {
-		values = append(values, "TMPDIR="+temp)
 	}
 	if g.token != "" && g.transport == "https" {
 		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + g.token))

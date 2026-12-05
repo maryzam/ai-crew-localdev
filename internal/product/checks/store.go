@@ -20,40 +20,44 @@ import (
 
 const (
 	StateAbsent    = "absent"
-	StatePreparing = "preparing"
 	StateBusy      = "busy"
 	StateRunning   = "running"
 	StatePassed    = "passed"
 	StateFailed    = "failed"
+	StateTimeout   = "timeout"
 	StateError     = "error"
-	LogFile        = "log"
+	StateAbandoned = "abandoned"
+	SummaryLimit   = 1 << 10
+	executionsDir  = "executions"
+	attemptFile    = "attempt.json"
 	resultFile     = "result.json"
+	supersededFile = "superseded.json"
+	logFile        = "log"
 	tailFile       = "log.tail"
-	outDir         = "out"
 	srcDir         = "src"
 	sourceTree     = "src/tree"
-	workDir        = ".work"
-	unfinished     = ".unfinished"
-	requestFile    = "request.json"
+	rawDir         = "raw"
+	rawOutDir      = "raw/out"
+	summaryFile    = "summary"
 	recordLimit    = 1 << 20
 )
 
 var (
-	commitShape = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	outputShape = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$`)
+	commitShape    = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	executionShape = regexp.MustCompile(`^[0-9a-f]{16}$`)
 )
 
 type Request struct {
-	Repository string
-	Check      string
-	Definition Definition
-	Head       string
-	Base       string
-	Run        string
+	Repository string     `json:"repository"`
+	Check      string     `json:"check"`
+	Definition Definition `json:"definition"`
+	Head       string     `json:"head"`
+	Run        string     `json:"run"`
+	Prefix     string     `json:"prefix"`
 }
 
 func (r Request) Key() string {
-	digest := sha256.Sum256([]byte(r.Repository + "\n" + r.Check + "\n" + r.Definition.Digest() + "\n" + r.Head + "\n" + r.Base))
+	digest := sha256.Sum256([]byte(r.Repository + "\n" + r.Check + "\n" + r.Definition.Digest() + "\n" + r.Head))
 	return hex.EncodeToString(digest[:])
 }
 
@@ -61,8 +65,8 @@ func (r Request) validate() error {
 	err := github.ValidateRepository(r.Repository)
 	switch {
 	case err != nil:
-	case !commitShape.MatchString(r.Head) || (r.Base != "" && !commitShape.MatchString(r.Base)):
-		err = errors.New("head and base must be full 40-character commit SHAs")
+	case !commitShape.MatchString(r.Head):
+		err = errors.New("the head must be a full 40-character commit SHA")
 	case r.Run == "":
 		err = errors.New("a check request needs the requesting run")
 	default:
@@ -74,40 +78,26 @@ func (r Request) validate() error {
 	return nil
 }
 
-type CacheUse struct {
-	Path          string `json:"path"`
-	Volume        string `json:"volume"`
-	LastWriter    string `json:"last_writer,omitempty"`
-	UnknownWriter string `json:"unknown_writer,omitempty"`
-}
-
 type Result struct {
-	Execution        string         `json:"execution"`
-	Key              string         `json:"key"`
-	Repository       string         `json:"repository"`
-	Check            string         `json:"check"`
-	DefinitionSHA256 string         `json:"definition_sha256"`
-	Definition       Definition     `json:"definition"`
-	Head             string         `json:"head"`
-	Base             string         `json:"base,omitempty"`
-	Run              string         `json:"run"`
-	State            string         `json:"state"`
-	ExitCode         int            `json:"exit_code"`
-	Reason           string         `json:"reason,omitempty"`
-	Retryable        bool           `json:"retryable,omitempty"`
-	Started          time.Time      `json:"started"`
-	Finished         time.Time      `json:"finished"`
-	Caches           []CacheUse     `json:"caches,omitempty"`
-	Disk             *scratchBudget `json:"disk,omitempty"`
-	SourceBytes      int64          `json:"source_bytes"`
-	OutputBytes      int64          `json:"output_bytes"`
-	LogBytes         int64          `json:"log_bytes"`
-	LogTruncated     bool           `json:"log_truncated,omitempty"`
-	Outputs          []string       `json:"outputs,omitempty"`
+	Execution        string     `json:"execution"`
+	Key              string     `json:"key"`
+	Repository       string     `json:"repository"`
+	Check            string     `json:"check"`
+	DefinitionSHA256 string     `json:"definition_sha256"`
+	Definition       Definition `json:"definition"`
+	Head             string     `json:"head"`
+	Run              string     `json:"run"`
+	State            string     `json:"state"`
+	ExitCode         int        `json:"exit_code"`
+	Reason           string     `json:"reason,omitempty"`
+	Started          time.Time  `json:"started"`
+	Finished         time.Time  `json:"finished"`
+	LogTruncated     bool       `json:"log_truncated,omitempty"`
+	Summary          string     `json:"summary,omitempty"`
 }
 
-func (r Result) retryable() bool {
-	return r.State == StateError && r.Retryable
+func (r Result) Final() bool {
+	return r.State == StatePassed || r.State == StateFailed || r.State == StateTimeout
 }
 
 type checkTimeout struct{ budget time.Duration }
@@ -118,67 +108,33 @@ func (t checkTimeout) Error() string {
 
 type Status struct {
 	State     string
-	Position  int
 	Execution string
 	Result    *Result
 }
 
-type Store struct{ Dir string }
-
-func (s Store) resultDir(repository, key string) string {
-	return filepath.Join(s.Dir, repository, key)
+func (r *Runner) executionDir(execution string) string {
+	return filepath.Join(r.options.Dir, executionsDir, execution)
 }
 
-func (s Store) Result(repository, key string) (Result, bool, error) {
-	var result Result
-	err := readJSON(filepath.Join(s.resultDir(repository, key), resultFile), &result)
-	if errors.Is(err, os.ErrNotExist) {
-		return result, false, nil
+func (r *Runner) Tail(execution string, limit int64) (string, bool, error) {
+	if !executionShape.MatchString(execution) {
+		return "", false, Refusal{Reason: "an execution ID is 16 lowercase hexadecimal characters"}
 	}
-	return result, err == nil, err
-}
-
-func (s Store) excerpt(repository, key, name string, limit int64) (string, bool, error) {
-	if limit <= 0 {
-		return "", false, errors.New("excerpt limit must be positive")
-	}
-	limit = min(limit, TailLimit)
-	path := filepath.Join(s.resultDir(repository, key), tailFile)
-	if name != LogFile {
-		path = filepath.Join(s.resultDir(repository, key), outDir, name)
-	}
+	path := filepath.Join(r.executionDir(execution), tailFile)
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return "", false, &os.PathError{Op: "open", Path: name, Err: err}
+		return "", false, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return "", false, fmt.Errorf("output %q is not a regular file", name)
+		return "", false, fmt.Errorf("the log tail of %s is not a regular file", execution)
 	}
+	limit = min(limit, TailLimit)
 	start := max(info.Size()-limit, 0)
 	data, err := io.ReadAll(io.NewSectionReader(file, start, limit))
 	return strings.ToValidUTF8(string(data), "�"), start > 0, err
-}
-
-func (s Store) supersede(repository, key, by string) (string, error) {
-	current, now := s.resultDir(repository, key), time.Now().UTC()
-	moved := current + ".superseded-" + now.Format("20060102T150405.000000000Z")
-	if err := os.Rename(current, moved); err != nil {
-		return "", err
-	}
-	err := writeJSON(filepath.Join(moved, "superseded.json"), map[string]any{"superseded_at": now, "by": by})
-	return moved, errors.Join(err, securefile.SyncDirectory(filepath.Dir(current)))
-}
-
-func (s Store) ensureRepository(repository string) error {
-	owner, _, _ := strings.Cut(repository, "/")
-	ownerDir := filepath.Join(s.Dir, owner)
-	if err := securefile.EnsureOwnerOnlyDir(ownerDir); err != nil {
-		return err
-	}
-	return errors.Join(securefile.EnsureOwnerOnlyDir(filepath.Join(s.Dir, repository)), securefile.SyncDirectory(s.Dir), securefile.SyncDirectory(ownerDir))
 }
 
 func readJSON(path string, target any) error {

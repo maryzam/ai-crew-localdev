@@ -6,33 +6,54 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
 )
 
-const attemptFile = "attempt.json"
-
 type attempt struct {
-	Request   Request        `json:"request"`
-	Result    *Result        `json:"result,omitempty"`
-	Disk      *scratchBudget `json:"disk,omitempty"`
-	Abandoned string         `json:"abandoned,omitempty"`
+	Request Request `json:"request"`
+	Result  *Result `json:"result,omitempty"`
+}
+
+type job struct {
+	attempt
+	execution string
+	dir       string
+}
+
+func (r *Runner) create(request Request) (*job, error) {
+	execution, err := randomHex()
+	if err != nil {
+		return nil, err
+	}
+	j := &job{attempt: attempt{Request: request}, execution: execution, dir: r.executionDir(execution)}
+	if err := os.Mkdir(j.dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := errors.Join(j.save(), securefile.SyncDirectory(filepath.Dir(j.dir))); err != nil {
+		return nil, errors.Join(err, os.RemoveAll(j.dir))
+	}
+	return j, nil
 }
 
 func (j *job) save() error {
-	return writeJSON(filepath.Join(j.work, attemptFile), j.attempt)
+	return writeJSON(filepath.Join(j.dir, attemptFile), j.attempt)
 }
 
 func (j *job) event() event {
-	return event{Execution: j.execution, Key: j.Request.Key(), Check: j.Request.Check, Head: j.Request.Head, Base: j.Request.Base, Disk: j.Disk}
+	return event{Execution: j.execution, Key: j.Request.Key(), Check: j.Request.Check, Head: j.Request.Head}
+}
+
+func (j *job) result(state, reason string) *Result {
+	request := j.Request
+	return &Result{Execution: j.execution, Key: request.Key(), Repository: request.Repository, Check: request.Check, DefinitionSHA256: request.Definition.Digest(), Definition: request.Definition,
+		Head: request.Head, Run: request.Run, State: state, Reason: reason}
 }
 
 func (r *Runner) run(j *job) error {
-	request := j.Request
-	result := &Result{Execution: j.execution, Key: request.Key(), Repository: request.Repository, Check: request.Check, DefinitionSHA256: request.Definition.Digest(), Definition: request.Definition,
-		Head: request.Head, Base: request.Base, Run: request.Run, Started: time.Now().UTC(), SourceBytes: j.sourceBytes, Disk: j.Disk}
+	result := j.result("", "")
+	result.Started = time.Now().UTC()
 	exit, outcome, pending := r.execute(j, result)
 	if pending != nil {
 		return pending
@@ -44,30 +65,37 @@ func (r *Runner) run(j *job) error {
 }
 
 func (r *Runner) execute(j *job, result *Result) (int, error, error) {
+	if err := os.Mkdir(filepath.Join(j.dir, srcDir), 0o700); err != nil {
+		return 0, err, nil
+	}
+	if err := r.options.Source.CopySource(r.ctx, j.Request.Repository, j.Request.Head, filepath.Join(j.dir, sourceTree)); err != nil {
+		return 0, fmt.Errorf("copy the source of %s: %w", j.Request.Head, err), nil
+	}
 	if err := r.options.Record(j.Request.Run, "check.started", j.event()); err != nil {
 		return 0, fmt.Errorf("the host could not record the check's start, so it did not run: %w", err), nil
 	}
-	captured, err := openLog(filepath.Join(j.work, LogFile))
+	captured, err := openLog(filepath.Join(j.dir, logFile))
 	if err != nil {
 		return 0, err, nil
 	}
 	exit, outcome, pending := r.container(j, captured)
-	result.LogBytes, result.LogTruncated = captured.written, captured.truncated
-	return exit, errors.Join(outcome, captured.close(filepath.Join(j.work, tailFile))), pending
+	result.LogTruncated = captured.truncated
+	return exit, errors.Join(outcome, captured.close(filepath.Join(j.dir, tailFile))), pending
 }
 
 func (r *Runner) finish(j *job, result *Result, exit int, outcome error) error {
-	var err error
-	result.Outputs, result.OutputBytes, err = collectOutputs(r.scratchPath(j), j.work)
+	summary, err := r.readSummary(j)
 	outcome = errors.Join(outcome, err)
 	if err := r.cleanWorkspace(j); err != nil {
 		return err
 	}
-	result.ExitCode, result.Finished = exit, time.Now().UTC()
+	result.Summary, result.ExitCode, result.Finished = summary, exit, time.Now().UTC()
+	var timedOut checkTimeout
 	switch {
+	case errors.As(outcome, &timedOut):
+		result.State, result.Reason = StateTimeout, outcome.Error()
 	case outcome != nil:
-		var timedOut checkTimeout
-		result.State, result.Reason, result.Retryable = StateError, outcome.Error(), !errors.As(outcome, &timedOut)
+		result.State, result.Reason = StateError, outcome.Error()
 	case exit != 0:
 		result.State = StateFailed
 	default:
@@ -84,7 +112,8 @@ func (r *Runner) abandon(j *job, reason string) error {
 	if err := r.cleanWorkspace(j); err != nil {
 		return err
 	}
-	j.Abandoned = reason
+	j.Result = j.result(StateAbandoned, reason)
+	j.Result.Finished = time.Now().UTC()
 	if err := j.save(); err != nil {
 		return err
 	}
@@ -92,123 +121,89 @@ func (r *Runner) abandon(j *job, reason string) error {
 }
 
 func (r *Runner) finalize(j *job) error {
-	name, data := "check.abandoned", j.event()
-	data.Reason = j.Abandoned
-	if result := j.Result; result != nil {
-		name, data.State, data.ExitCode, data.Reason = "check.finished", result.State, result.ExitCode, result.Reason
-		if err := writeJSON(filepath.Join(j.work, resultFile), result); err != nil {
-			return err
-		}
+	result := j.Result
+	name := "check.finished"
+	if result.State == StateAbandoned {
+		name = "check.abandoned"
 	}
+	data := j.event()
+	data.State, data.ExitCode, data.Reason = result.State, result.ExitCode, result.Reason
 	if err := r.options.Replay(j.Request.Run, name, j.execution, data); err != nil {
 		return fmt.Errorf("record %s for check %s: %w", name, j.execution, err)
 	}
-	destination := filepath.Join(r.options.Store.Dir, unfinished, j.execution)
-	if result := j.Result; result != nil {
-		if err := r.options.Store.ensureRepository(result.Repository); err != nil {
-			return err
-		}
-		destination = r.options.Store.resultDir(result.Repository, result.Key)
-	}
-	if err := os.Rename(j.work, destination); err != nil {
-		return err
-	}
-	return errors.Join(securefile.SyncDirectory(filepath.Dir(destination)), securefile.SyncDirectory(filepath.Dir(j.work)))
+	return errors.Join(writeJSON(filepath.Join(j.dir, resultFile), result), securefile.SyncDirectory(j.dir))
 }
 
 func (r *Runner) cleanWorkspace(j *job) error {
-	if j.Disk == nil {
-		return r.discard(filepath.Join(j.work, srcDir), filepath.Join(j.work, rawDir))
-	}
-	if _, err := r.scratchCapacity(); err != nil {
-		return err
-	}
-	return r.discard(r.scratchPath(j))
+	return r.discard(filepath.Join(j.dir, srcDir), filepath.Join(j.dir, rawDir))
 }
 
 func (r *Runner) recover() error {
 	ctx, cancel := context.WithTimeout(r.ctx, podmanBudget)
 	defer cancel()
-	entries, err := os.ReadDir(filepath.Join(r.options.Store.Dir, workDir))
-	if err != nil {
+	if err := r.removeLeftovers(ctx); err != nil {
 		return err
 	}
-	if err := r.removeLeftovers(ctx, entries); err != nil {
+	entries, err := os.ReadDir(filepath.Join(r.options.Dir, executionsDir))
+	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
 		if err := r.ctx.Err(); err != nil {
 			return err
 		}
-		execution := entry.Name()
-		if !entry.IsDir() || strings.HasPrefix(execution, ".") {
-			return fmt.Errorf("unexpected entry in the check work directory: %s", execution)
+		if !entry.IsDir() || !executionShape.MatchString(entry.Name()) {
+			return fmt.Errorf("unexpected entry in the check executions directory: %s", entry.Name())
 		}
-		j := &job{execution: execution, work: filepath.Join(r.options.Store.Dir, workDir, execution)}
-		if err := j.load(); err != nil {
-			return err
-		}
-		switch {
-		case j.Request.Run == "":
-			if err = r.cleanWorkspace(j); err == nil {
-				err = os.Rename(j.work, filepath.Join(r.options.Store.Dir, unfinished, execution))
-			}
-		case j.Result != nil || j.Abandoned != "":
-			err = r.finalize(j)
-		default:
-			err = r.abandon(j, "the broker stopped before the check finished")
-		}
-		if err != nil {
+		if err := r.recoverExecution(&job{execution: entry.Name(), dir: r.executionDir(entry.Name())}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Runner) removeLeftovers(ctx context.Context, entries []os.DirEntry) error {
-	listed, err := r.leftovers(ctx)
-	if err != nil {
+func (r *Runner) recoverExecution(j *job) error {
+	var published Result
+	switch err := readJSON(filepath.Join(j.dir, resultFile), &published); {
+	case err == nil:
+		return r.index(j, published)
+	case !errors.Is(err, os.ErrNotExist):
 		return err
 	}
-	work := make(map[string]bool, len(entries))
-	for _, entry := range entries {
-		work[entry.Name()] = true
-	}
-	for _, line := range strings.Split(listed, "\n") {
-		if line == "" {
-			continue
-		}
-		fields := strings.SplitN(line, " ", 6)
-		if len(fields) != 6 || !containerID.MatchString(fields[0]) {
-			return fmt.Errorf("podman returned invalid check container identity: %q", line)
-		}
-		id, execution, run := fields[0], fields[1], fields[2]
-		if !work[execution] {
-			data := event{Execution: execution, Key: fields[3], Check: fields[4], Head: fields[5], Reason: "the broker restarted while the check ran"}
-			if err := r.options.Replay(run, "check.abandoned", execution, data); err != nil {
-				return err
-			}
-		}
-		if err := removeContainer(ctx, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (j *job) load() error {
-	err := readJSON(filepath.Join(j.work, attemptFile), &j.attempt)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	switch err := readJSON(filepath.Join(j.dir, attemptFile), &j.attempt); {
+	case errors.Is(err, os.ErrNotExist):
+		return errors.Join(r.cleanWorkspace(j), os.RemoveAll(j.dir))
+	case err != nil:
 		return err
 	}
 	if err := j.Request.validate(); err != nil {
 		return err
 	}
-	if result := j.Result; result != nil && (result.Repository != j.Request.Repository || result.Key != j.Request.Key() || result.Execution != j.execution) {
-		return fmt.Errorf("result does not match check attempt %s", j.execution)
+	if j.Result == nil {
+		if err := r.abandon(j, "the broker stopped before the check finished"); err != nil {
+			return err
+		}
+	} else if err := r.finalize(j); err != nil {
+		return err
 	}
+	if !j.Result.Final() {
+		r.faults[j.Result.Key] = *j.Result
+	}
+	return r.index(j, *j.Result)
+}
+
+func (r *Runner) index(j *job, result Result) error {
+	if result.Execution != j.execution || !executionShape.MatchString(result.Execution) {
+		return fmt.Errorf("result does not match check execution %s", j.execution)
+	}
+	if _, err := os.Lstat(filepath.Join(j.dir, supersededFile)); err == nil || !result.Final() {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if indexed, ok := r.final[result.Key]; ok && indexed.Finished.After(result.Finished) {
+		return nil
+	}
+	r.final[result.Key] = result
 	return nil
 }

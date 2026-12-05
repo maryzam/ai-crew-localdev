@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestCheckRetentionPrunesOldArtifactsAndKeepsEvidence(t *testing.T) {
+func TestCheckRetentionPrunesOldLogsOfFinishedChecksAndKeepsEvidence(t *testing.T) {
 	r, err := Open(filepath.Join(t.TempDir(), "evidence"))
 	if err != nil {
 		t.Fatal(err)
@@ -30,23 +30,24 @@ func TestCheckRetentionPrunesOldArtifactsAndKeepsEvidence(t *testing.T) {
 		}
 		return path
 	}
-	interrupted := write(".unfinished/abandoned/log", "old", now.Add(-3*time.Hour))
-	old := write("example/demo/key.superseded-1/log", "old", now.Add(-2*time.Hour))
-	retained := write("example/demo/key/out/report", "fresh", now)
-	active := write(".work/execution/src/log", "working", now.Add(-4*time.Hour))
-	metadata := write("example/demo/key.superseded-1/result.json", "historical result", now)
+	oldest := write("executions/0000000000000001/log", "old", now.Add(-3*time.Hour))
+	older := write("executions/0000000000000001/log.tail", "old", now.Add(-2*time.Hour))
+	retained := write("executions/0000000000000002/log", "fresh", now)
+	running := write("executions/0000000000000003/log", "working", now.Add(-4*time.Hour))
+	result := write("executions/0000000000000001/result.json", "historical result", now)
+	write("executions/0000000000000002/result.json", "{}", now)
 	if err := r.AppendAudit("run-a", "check.finished", "the check finished"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.PruneCheckArtifacts(checks, 5); err != nil {
 		t.Fatal(err)
 	}
-	for _, removed := range []string{old, interrupted} {
+	for _, removed := range []string{oldest, older} {
 		if _, err := os.Lstat(removed); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("old artifact survived: %s, %v", removed, err)
 		}
 	}
-	for _, kept := range []string{retained, active, metadata} {
+	for _, kept := range []string{retained, running, result} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("retention removed %s: %v", kept, err)
 		}
@@ -55,10 +56,8 @@ func TestCheckRetentionPrunesOldArtifactsAndKeepsEvidence(t *testing.T) {
 		t.Fatalf("retention affected the run audit: %d, %v", auditBytes, err)
 	}
 	records, err := r.Records(checkPruningJournal, 1<<20)
-	if err != nil || len(records) != 3 ||
-		!strings.Contains(string(records[0]), `"artifact_bytes":11`) ||
-		!strings.Contains(string(records[1]), ".unfinished/abandoned/log") ||
-		!strings.Contains(string(records[2]), "example/demo/key.superseded-1/log") {
+	if err != nil || len(records) != 1 || !strings.Contains(string(records[0]), `"artifact_bytes":11`) ||
+		!strings.Contains(string(records[0]), "executions/0000000000000001/log\"") || !strings.Contains(string(records[0]), "executions/0000000000000001/log.tail") {
 		t.Fatalf("retention evidence = %s, %v", records, err)
 	}
 	if err := r.PruneCheckArtifacts(checks, 5); err != nil {
@@ -75,11 +74,14 @@ func TestCheckRetentionKeepsArtifactsWhenAuditCannotBeWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	checks := filepath.Join(r.path, "checks")
-	path := filepath.Join(checks, "example", "demo", "key", "log")
+	path := filepath.Join(checks, "executions", "0000000000000001", "log")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte("audit first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "result.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(r.path, "missing"), filepath.Join(r.path, checkPruningJournal)); err != nil {
