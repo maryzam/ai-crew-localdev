@@ -15,11 +15,6 @@ const (
 	checkPruningJournal = "checks-pruning.jsonl"
 )
 
-type plannedRemoval struct {
-	Name  string `json:"name"`
-	Bytes int64  `json:"bytes"`
-}
-
 func (r *Root) PruneCheckArtifacts(directory string, budget int64) error {
 	r.checkPruning.Lock()
 	defer r.checkPruning.Unlock()
@@ -30,49 +25,52 @@ func (r *Root) PruneCheckArtifacts(directory string, budget int64) error {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	finished, err := fs.Glob(root.FS(), "executions/*/result.json")
-	if err != nil {
-		return err
-	}
 	var items []prunable
 	var total int64
-	for _, result := range finished {
-		for _, name := range []string{"log", "log.tail"} {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			artifact := filepath.Join(filepath.Dir(result), name)
-			path := filepath.Join(directory, artifact)
-			size, modified, err := measure(path)
-			if os.IsNotExist(err) {
-				continue
-			}
+	for _, parent := range []string{"[A-Za-z0-9]*/*/*", ".unfinished/*"} {
+		for _, name := range []string{"log", "log.tail", "out"} {
+			matches, err := fs.Glob(root.FS(), parent+"/"+name)
 			if err != nil {
 				return err
 			}
-			items = append(items, prunable{name: artifact, path: path, size: size, modified: modified})
-			total += size
+			for _, artifact := range matches {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				path := filepath.Join(directory, artifact)
+				size, modified, err := measure(path)
+				if err != nil {
+					return err
+				}
+				items = append(items, prunable{name: artifact, path: path, size: size, modified: modified})
+				total += size
+			}
 		}
 	}
 	if total <= budget {
 		return nil
 	}
 	sortPrunables(items)
-	var planned []plannedRemoval
-	for excess := total - budget; excess > 0 && len(planned) < len(items); {
-		item := items[len(planned)]
-		planned, excess = append(planned, plannedRemoval{Name: item.name, Bytes: item.size}), excess-item.size
-	}
-	if err := r.Append(checkPruningJournal, map[string]any{"time": time.Now().UTC(), "artifact_bytes": total, "budget_bytes": budget, "removals": planned}); err != nil {
+	if err := r.Append(checkPruningJournal, map[string]any{"time": time.Now().UTC(), "artifact_bytes": total, "budget_bytes": budget}); err != nil {
 		return err
 	}
-	for _, removal := range planned {
-		if err := root.RemoveAll(removal.Name); err != nil {
+	for _, item := range items {
+		if total <= budget {
+			break
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := securefile.SyncDirectory(filepath.Join(directory, filepath.Dir(removal.Name))); err != nil {
+		if err := r.Append(checkPruningJournal, map[string]any{"time": time.Now().UTC(), "planned_removal": item.name, "bytes": item.size}); err != nil {
 			return err
 		}
+		if err := root.RemoveAll(item.name); err != nil {
+			return err
+		}
+		if err := securefile.SyncDirectory(filepath.Dir(item.path)); err != nil {
+			return err
+		}
+		total -= item.size
 	}
 	return nil
 }

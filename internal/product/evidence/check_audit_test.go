@@ -34,4 +34,11 @@ func TestCheckAuditReplayIsIdempotentAndRejectsConflictingEvidence(t *testing.T)
 	if err := root.ReplayCheckAudit("run-a", "check.finished", data["execution"], data); err == nil {
 		t.Fatal("recovery accepted a conflicting outcome")
 	}
+	if err := root.AppendAudit("run-a", "check.finished", data["execution"]); err != nil {
+		t.Fatal(err)
+	}
+	data["state"] = "passed"
+	if err := root.ReplayCheckAudit("run-a", "check.finished", data["execution"], data); err == nil {
+		t.Fatal("recovery accepted malformed evidence for the execution")
+	}
 }

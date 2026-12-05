@@ -17,17 +17,37 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
 	"github.com/maryzam/ai-crew-localdev/internal/product/shim"
+	"golang.org/x/sys/unix"
 )
 
 type checking struct {
 	*publishing
-	socket string
+	socket     string
+	scratch    string
+	definition checks.Definition
+}
+
+func approvedCheck() checks.Definition {
+	return checks.Definition{
+		Image: "sha256:" + strings.Repeat("a", 64), Command: []string{"sh", "check"}, TimeoutSeconds: 60,
+		MemoryMiB: checks.DefaultMemoryMiB, Pids: checks.DefaultPids, CPUs: checks.DefaultCPUs,
+	}
 }
 
 func startChecking(t *testing.T) *checking {
 	t.Helper()
+	parent := os.Getenv("AI_CREW_TEST_CHECK_SCRATCH")
+	if parent == "" {
+		parent = "/dev/shm"
+	}
+	scratch, err := os.MkdirTemp(parent, "ai-crew-check-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(scratch) })
+	t.Setenv("AI_CREW_CHECK_SCRATCH", scratch)
 	p := startPublishing(t)
-	definition := checks.Definition{Image: "sha256:" + strings.Repeat("a", 64), Command: []string{"sh", "check"}, TimeoutSeconds: 60}
+	definition := approvedCheck()
 	runSpec := spec("run-c")
 	runSpec.Checks = checks.Set{"verify": definition, "lint": definition}
 	registration, err := p.host.client.Create(context.Background(), runSpec)
@@ -37,7 +57,7 @@ func startChecking(t *testing.T) *checking {
 	p.client = runClient(registration)
 	git(t, p.checkout, "switch", "--quiet", "--create", "ai/check/work")
 	t.Chdir(p.checkout)
-	return &checking{publishing: p, socket: filepath.Join(registration.SocketDir, broker.RunSocketName)}
+	return &checking{publishing: p, socket: filepath.Join(registration.SocketDir, broker.RunSocketName), scratch: scratch, definition: definition}
 }
 
 func (c *checking) commitCheck(script string) string {
@@ -116,11 +136,37 @@ func TestAnAgentRunsACheckOfAPushedCommitAndPollsItsFinalResult(t *testing.T) {
 	if code, again, _ := c.agent("verify"); code != 0 || again["execution"] != started["execution"] {
 		t.Fatalf("repeating the command did not return the stored result: exit %d %v", code, again)
 	}
+	execution := started["execution"].(string)
+	request := checks.Request{Repository: "example/demo", Check: "verify", Definition: c.definition, Head: head}
+	store := checks.Store{Dir: filepath.Join(c.host.evidence, "checks")}
+	stored, found, err := store.Result(request.Repository, request.Key())
+	var scratch unix.Statfs_t
+	if err != nil || !found || stored.Execution != execution || unix.Statfs(c.scratch, &scratch) != nil ||
+		stored.Disk == nil || stored.Disk.Bytes != uint64(scratch.Frsize)*scratch.Blocks || stored.Disk.Inodes != scratch.Files {
+		t.Fatalf("the result did not retain the enforced scratch budget: %+v, found %t, error %v", stored, found, err)
+	}
+	paths, err := os.ReadFile(filepath.Join(filepath.Dir(c.host.podman), "ai-crew-check-"+execution))
+	wantScratch := filepath.Join(c.scratch, execution)
+	if err != nil || string(paths) != filepath.Join(wantScratch, "src", "tree")+"\n"+filepath.Join(wantScratch, "raw", "out")+"\n" {
+		t.Fatalf("the check mounted files outside bounded scratch: %q, %v", paths, err)
+	}
+	if _, err := os.Stat(wantScratch); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the finished check retained its scratch workspace: %v", err)
+	}
+	for _, e := range events(t, filepath.Join(c.host.evidence, "runs", "run-c", evidence.AuditFile)) {
+		if e.Event != "check.queued" && e.Event != "check.finished" {
+			continue
+		}
+		var recorded checks.Result
+		if err := json.Unmarshal(e.Data, &recorded); err != nil || recorded.Execution != execution || recorded.Disk == nil ||
+			recorded.Disk.Bytes != stored.Disk.Bytes || recorded.Disk.Inodes != stored.Disk.Inodes {
+			t.Fatalf("%s did not record the enforced budget for the execution: %s, %v", e.Event, e.Data, err)
+		}
+	}
 	if names := c.checkEvents(); names != "check.queued,check.started,check.finished" {
 		t.Fatalf("joins and stored results were audited, or the check was admitted twice: %s", names)
 	}
 
-	execution := started["execution"].(string)
 	out, err := exec.Command(aiBinary, "check", "rerun", execution).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "check verify of "+head+", which ended passed") {
 		t.Fatalf("the owner could not set the result aside: %v %s", err, out)
@@ -134,7 +180,7 @@ func TestAnAgentRunsACheckOfAPushedCommitAndPollsItsFinalResult(t *testing.T) {
 	if code, passed := c.await("verify"); code != 0 || passed["execution"] == started["execution"] {
 		t.Fatalf("the rerun did not produce a new result: exit %d %v", code, passed)
 	}
-	if out, err := exec.Command(aiBinary, "check", "rerun", "0123456789abcdef").CombinedOutput(); err == nil || !strings.Contains(string(out), "no stored result") {
+	if out, err := exec.Command(aiBinary, "check", "rerun", "0123456789abcdef").CombinedOutput(); err == nil || !strings.Contains(string(out), "no current stored result") {
 		t.Fatalf("an unknown execution was not refused: %v %s", err, out)
 	}
 }
@@ -165,8 +211,11 @@ func TestChecksOfUnapprovedNamesAndHeadsNotPushedThroughTheHostAreRefused(t *tes
 	if code, refused, _ := c.agent("verify"); code != 1 || refused["head"] != local || !strings.Contains(refused["reason"].(string), "push it through the host") {
 		t.Fatalf("a head not pushed through the host was not refused: exit %d %v", code, refused)
 	}
-	if executions, _ := os.ReadDir(filepath.Join(c.host.evidence, "checks", "executions")); len(executions) != 0 {
-		t.Fatalf("a refused request admitted a check: %v", executions)
+	if work, err := os.ReadDir(filepath.Join(c.host.evidence, "checks", ".work")); err != nil || len(work) != 0 {
+		t.Fatalf("a refused request retained check work: %v, %v", work, err)
+	}
+	if scratch, err := os.ReadDir(c.scratch); err != nil || len(scratch) != 0 {
+		t.Fatalf("a refused request retained scratch files: %v, %v", scratch, err)
 	}
 	if names := c.checkEvents(); names != "" {
 		t.Fatalf("a refused request wrote audit records: %s", names)
@@ -182,7 +231,7 @@ func TestABrokerWhoseCheckStoreCannotOpenStillServesRuns(t *testing.T) {
 	}
 	h.start()
 	runSpec := spec("run-c")
-	runSpec.Checks = checks.Set{"verify": {Image: "sha256:" + strings.Repeat("a", 64), Command: []string{"sh", "check"}, TimeoutSeconds: 60}}
+	runSpec.Checks = checks.Set{"verify": approvedCheck()}
 	registration, err := h.client.Create(context.Background(), runSpec)
 	if err != nil {
 		t.Fatal(err)

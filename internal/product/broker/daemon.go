@@ -186,7 +186,7 @@ func (d *Daemon) serveControl(ctx context.Context) (err error) {
 	mux.HandleFunc("POST /runs", d.handleRegister(true))
 	mux.HandleFunc("POST /runs/{run}/attach", d.handleRegister(false))
 	mux.HandleFunc("POST /runs/{run}/container", d.handleContainer)
-	mux.HandleFunc("POST /checks/rerun", d.handleCheckRerun)
+	mux.HandleFunc("POST /checks/rerun/{execution}", d.handleCheckRerun)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()

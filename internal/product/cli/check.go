@@ -36,7 +36,7 @@ func newCheckCommand(out io.Writer) *cobra.Command {
 			if err == nil {
 				err = client.Ensure(command.Context())
 			}
-			var rerun broker.CheckRerun
+			var rerun broker.CheckReply
 			if err == nil {
 				rerun, err = client.RerunCheck(command.Context(), args[0])
 			}

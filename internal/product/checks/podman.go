@@ -16,18 +16,16 @@ import (
 	"time"
 
 	"github.com/maryzam/ai-crew-localdev/internal/product/podman"
-	"golang.org/x/sys/unix"
 )
 
 const (
 	labelNamespace  = "ai-crew.check"
+	labelRun        = "ai-crew.check-run"
+	labelExecution  = "ai-crew.check-execution"
 	hooksDir        = ".hooks"
 	podmanBudget    = time.Minute
 	reapBudget      = 10 * time.Second
 	containerPrefix = "ai-crew-check-"
-	memory          = "4096m"
-	cpus            = "2"
-	pids            = "4096"
 )
 
 var containerID = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
@@ -53,8 +51,12 @@ func podmanOutput(ctx context.Context, args ...string) (string, error) {
 }
 
 func (r *Runner) container(j *job, log io.Writer) (int, error, error) {
-	source, output := filepath.Join(j.dir, sourceTree), filepath.Join(j.dir, rawOutDir)
-	if err := errors.Join(os.Mkdir(filepath.Join(j.dir, rawDir), 0o700), os.Mkdir(output, 0o700)); err != nil {
+	if err := r.requireScratch(j); err != nil {
+		return 0, err, nil
+	}
+	scratch := r.scratchPath(j)
+	source, output := filepath.Join(scratch, sourceTree), filepath.Join(scratch, rawOutDir)
+	if err := errors.Join(os.Mkdir(filepath.Join(scratch, rawDir), 0o700), os.Mkdir(output, 0o700)); err != nil {
 		return 0, err, nil
 	}
 	name := containerPrefix + j.execution
@@ -74,24 +76,27 @@ func (r *Runner) container(j *job, log io.Writer) (int, error, error) {
 }
 
 func (r *Runner) createArgs(j *job, name, source, output string) []string {
-	definition, network := j.Request.Definition, "none"
+	definition, network := j.Request.Definition.withDefaults(), "none"
 	if definition.Network {
 		network = "pasta:--no-map-gw"
 	}
 	entrypoint, _ := json.Marshal(definition.Command)
+	memory := strconv.Itoa(definition.MemoryMiB) + "m"
 	return podman.Isolated("create", "--pull=never", "--log-driver=none", "--name", name,
-		"--label", labelNamespace+"="+r.options.Namespace,
+		"--label", labelNamespace+"="+r.options.Namespace, "--label", labelRun+"="+j.Request.Run, "--label", labelExecution+"="+j.execution,
+		"--label", "ai-crew.check-key="+j.Request.Key(), "--label", "ai-crew.check-name="+j.Request.Check, "--label", "ai-crew.check-head="+j.Request.Head,
 		"--network", network, "--user", "0:0", "--userns=nomap", "--pid=private", "--ipc=private", "--uts=private",
-		"--cap-drop", "all", "--security-opt", "no-new-privileges", "--hooks-dir", filepath.Join(r.options.Dir, hooksDir), "--image-volume=ignore", "--no-healthcheck",
-		"--memory", memory, "--memory-swap", memory, "--pids-limit", pids, "--cpus", cpus, "--timeout", strconv.Itoa(definition.TimeoutSeconds+1),
+		"--cap-drop", "all", "--security-opt", "no-new-privileges", "--hooks-dir", filepath.Join(r.options.Store.Dir, hooksDir), "--image-volume=ignore", "--no-healthcheck",
+		"--memory", memory, "--memory-swap", memory, "--pids-limit", strconv.Itoa(definition.Pids), "--cpus", strconv.Itoa(definition.CPUs), "--timeout", strconv.Itoa(definition.TimeoutSeconds+1),
 		"--read-only", "--read-only-tmpfs=false", "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
-		"--env", "AI_CREW_CHECK="+j.Request.Check, "--env", "AI_CREW_CHECK_HEAD="+j.Request.Head, "--env", "AI_CREW_CHECK_SUMMARY=/out/"+summaryFile,
+		"--env", "AI_CREW_CHECK="+j.Request.Check, "--env", "AI_CREW_CHECK_HEAD="+j.Request.Head, "--env", "AI_CREW_CHECK_BASE="+j.Request.Base, "--env", "AI_CREW_CHECK_OUT=/out",
+		"--env", "AI_CREW_CHECK_SUMMARY=/out/"+summaryFile,
 		"--volume", source+":/src:Z", "--volume", output+":/out:Z",
 		"--workdir", "/src", "--entrypoint", string(entrypoint), strings.TrimPrefix(definition.Image, "sha256:"))
 }
 
 func (r *Runner) start(j *job, name string, log io.Writer) (int, error) {
-	timeout := time.Duration(j.Request.Definition.TimeoutSeconds) * time.Second
+	timeout := time.Duration(j.Request.Definition.withDefaults().TimeoutSeconds) * time.Second
 	ctx, cancel := context.WithTimeout(r.ctx, timeout)
 	defer cancel()
 	command := podmanCommand(ctx, "start", "--attach", "--sig-proxy=false", name)
@@ -118,29 +123,6 @@ func (r *Runner) start(j *job, name string, log io.Writer) (int, error) {
 	return exit, nil
 }
 
-func (r *Runner) readSummary(j *job) (string, error) {
-	output := filepath.Join(j.dir, rawOutDir)
-	if _, err := os.Lstat(output); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), podmanBudget)
-	defer cancel()
-	if _, err := podmanOutput(ctx, "unshare", "chown", "-hR", "0:0", "--", output); err != nil {
-		return "", err
-	}
-	fd, err := unix.Open(filepath.Join(output, summaryFile), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return "", nil
-	}
-	file := os.NewFile(uintptr(fd), summaryFile)
-	defer func() { _ = file.Close() }()
-	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
-		return "", err
-	}
-	data, err := io.ReadAll(io.LimitReader(file, SummaryLimit))
-	return strings.ToValidUTF8(string(data), "�"), err
-}
-
 func removeContainer(ctx context.Context, name string) error {
 	if _, err := podmanOutput(ctx, "rm", "--force", "--time", "0", "--ignore", name); err != nil {
 		return fmt.Errorf("remove check container %s: %w", name, err)
@@ -148,18 +130,6 @@ func removeContainer(ctx context.Context, name string) error {
 	return nil
 }
 
-func (r *Runner) removeLeftovers(ctx context.Context) error {
-	listed, err := podmanOutput(ctx, "ps", "--all", "--filter", "label="+labelNamespace+"="+r.options.Namespace, "--format", "{{.ID}}")
-	if err != nil {
-		return err
-	}
-	for _, id := range strings.Fields(listed) {
-		if !containerID.MatchString(id) {
-			return fmt.Errorf("podman returned an invalid check container ID: %q", id)
-		}
-		if err := removeContainer(ctx, id); err != nil {
-			return err
-		}
-	}
-	return nil
+func (r *Runner) leftovers(ctx context.Context) (string, error) {
+	return podmanOutput(ctx, "ps", "--all", "--filter", "label="+labelNamespace+"="+r.options.Namespace, "--format", "{{.ID}} {{index .Labels \""+labelExecution+"\"}} {{index .Labels \""+labelRun+"\"}} {{index .Labels \"ai-crew.check-key\"}} {{index .Labels \"ai-crew.check-name\"}} {{index .Labels \"ai-crew.check-head\"}}")
 }

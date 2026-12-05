@@ -71,7 +71,6 @@ type Decision struct {
 	Branch     string `json:"branch"`
 	Old        string `json:"old,omitempty"`
 	New        string `json:"new"`
-	Unmirrored bool   `json:"unmirrored,omitempty"`
 }
 
 func New(options Options) (*Gateway, error) {
@@ -179,31 +178,11 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 	}
 	target := g.remote.JoinPath(push.Repository + ".git").String()
 	publish := git{limits: limits{memoryMiB: g.budget.memoryMiB, cpuSeconds: g.budget.cpuSeconds, wall: networkBudget}, transport: g.remote.Scheme, token: writeToken}
-	if _, err := publish.run(ctx, quarantine, "push", "--no-verify", "--atomic", target, decision.New+":refs/heads/"+push.Branch); err != nil {
-		return decision, err
-	}
-	decision.Unmirrored = g.withMirror(ctx, push.Repository, func(mirror string) error {
-		_, err := g.trusted("file", "", localBudget).run(ctx, mirror, "fetch", "--quiet", "--no-tags", quarantine, "+"+incomingRef+":refs/heads/"+push.Branch)
-		return err
-	}) != nil
-	return decision, nil
-}
-
-func (g *Gateway) mirrorPath(repository string) string {
-	return filepath.Join(g.dir, "mirrors", repository+".git")
+	_, err = publish.run(ctx, quarantine, "push", "--no-verify", "--atomic", target, decision.New+":refs/heads/"+push.Branch)
+	return decision, err
 }
 
 func (g *Gateway) withFreshMirror(ctx context.Context, repository, readToken string, use func(mirror string) error) error {
-	return g.withMirror(ctx, repository, func(mirror string) error {
-		source := g.remote.JoinPath(repository + ".git").String()
-		if _, err := g.trusted(g.remote.Scheme, readToken, networkBudget).run(ctx, mirror, "fetch", "--quiet", "--prune", "--no-tags", source, mirrorHeads); err != nil {
-			return fmt.Errorf("refresh the host mirror of %s: %w", repository, err)
-		}
-		return use(mirror)
-	})
-}
-
-func (g *Gateway) withMirror(ctx context.Context, repository string, use func(mirror string) error) error {
 	if err := errors.Join(g.usable(), github.ValidateRepository(repository)); err != nil {
 		return err
 	}
@@ -216,7 +195,7 @@ func (g *Gateway) withMirror(ctx context.Context, repository string, use func(mi
 	g.mu.Unlock()
 	lock.Lock()
 	defer lock.Unlock()
-	mirror := g.mirrorPath(repository)
+	mirror := filepath.Join(g.dir, "mirrors", repository+".git")
 	if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(filepath.Dir(mirror), 0o700); err != nil {
 			return err
@@ -224,6 +203,10 @@ func (g *Gateway) withMirror(ctx context.Context, repository string, use func(mi
 		if _, err := g.trusted("", "", localBudget).run(ctx, g.dir, "init", "--quiet", "--bare", mirror); err != nil {
 			return err
 		}
+	}
+	source := g.remote.JoinPath(repository + ".git").String()
+	if _, err := g.trusted(g.remote.Scheme, readToken, networkBudget).run(ctx, mirror, "fetch", "--quiet", "--prune", "--no-tags", source, mirrorHeads); err != nil {
+		return fmt.Errorf("refresh the host mirror of %s: %w", repository, err)
 	}
 	return use(mirror)
 }
