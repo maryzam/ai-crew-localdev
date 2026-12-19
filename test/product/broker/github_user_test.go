@@ -18,7 +18,7 @@ import (
 func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	const token = "fake-personal-github-credential"
 	base := t.TempDir()
-	remote := filepath.Join(base, "example", "demo.git")
+	remote := filepath.Join(base, "org", "repo.git")
 	checkout := filepath.Join(base, "checkout")
 	if err := os.MkdirAll(filepath.Dir(remote), 0o700); err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	execPath := git(t, checkout, "--exec-path")
 	backend := &cgi.Handler{Path: filepath.Join(execPath, "git-http-backend"), Env: []string{"GIT_PROJECT_ROOT=" + base, "GIT_HTTP_EXPORT_ALL=1"}}
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/example/demo.git/") {
+		if strings.HasPrefix(r.URL.Path, "/org/repo.git/") {
 			if _, password, ok := r.BasicAuth(); !ok || password != token {
 				w.Header().Set("WWW-Authenticate", "Basic")
 				w.WriteHeader(http.StatusUnauthorized)
@@ -51,13 +51,13 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /user":
 			_, _ = io.WriteString(w, `{"login":"owner-login"}`)
-		case "GET /repos/example/demo":
+		case "GET /repos/org/repo":
 			_, _ = io.WriteString(w, `{"default_branch":"main"}`)
-		case "GET /repos/example/demo/pulls":
+		case "GET /repos/org/repo/pulls":
 			_, _ = io.WriteString(w, `[]`)
-		case "POST /repos/example/demo/pulls":
+		case "POST /repos/org/repo/pulls":
 			w.WriteHeader(http.StatusCreated)
-			_, _ = io.WriteString(w, `{"number":3,"html_url":"https://github.com/example/demo/pull/3"}`)
+			_, _ = io.WriteString(w, `{"number":3,"html_url":"https://github.com/org/repo/pull/3"}`)
 		default:
 			t.Errorf("unexpected GitHub API request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -66,7 +66,7 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	t.Cleanup(upstream.Close)
 	gh := "#!/bin/sh\ncase \"$*\" in\n" +
 		"'auth token --hostname github.com --user owner-login') [ -z \"$GH_TOKEN\" ] && printf '%s\\n' '" + token + "' ;;\n" +
-		"'pr view 3 --json state --repo github.com/example/demo') [ \"$GH_TOKEN\" = '" + token + "' ] && echo '{\"state\":\"OPEN\"}' ;;\n" +
+		"'pr view 3 --json state --repo github.com/org/repo') [ \"$GH_TOKEN\" = '" + token + "' ] && echo '{\"state\":\"OPEN\"}' ;;\n" +
 		"*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(base, "gh"), []byte(gh), 0o700); err != nil {
 		t.Fatal(err)
@@ -85,6 +85,7 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	t.Setenv("AI_CREW_GITHUB_REMOTE", upstream.URL)
 	p.host = startHost(t)
 	run := spec("run-a")
+	run.Repository = "org/repo"
 	run.GitHubUser = "owner-login"
 	registration, err := p.host.client.Create(context.Background(), run)
 	if err != nil {
@@ -94,10 +95,10 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	for _, refused := range []struct{ path, body string }{
 		{"/github/token", ""},
 		{"/github/read", `["pr","merge","3"]`},
-		{"/github/read", `["pr","view","3","--repo","example/other"]`},
+		{"/github/read", `["pr","view","3","--repo","org/other-repo"]`},
 		{"/github/read", `["pr","view","3","--jq","env"]`},
-		{"/github/fetch/example/demo.git/git-receive-pack", ""},
-		{"/github/fetch/example/other.git/git-upload-pack", ""},
+		{"/github/fetch/org/repo.git/git-receive-pack", ""},
+		{"/github/fetch/org/other-repo.git/git-upload-pack", ""},
 	} {
 		status, body := post(t, p.client, refused.path, "", "application/json", refused.body)
 		if status < 400 || strings.Contains(body, token) {
@@ -113,7 +114,7 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 		Transport: p.client.Transport,
 	})
 	t.Cleanup(bridge.Close)
-	git(t, checkout, "fetch", "--quiet", bridge.URL+"/github/fetch/example/demo.git", "main")
+	git(t, checkout, "fetch", "--quiet", bridge.URL+"/github/fetch/org/repo.git", "main")
 	if fetched := git(t, checkout, "rev-parse", "FETCH_HEAD"); fetched != main {
 		t.Fatalf("broker served %s, want %s", fetched, main)
 	}
