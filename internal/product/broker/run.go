@@ -16,6 +16,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/agents"
 	"github.com/maryzam/ai-crew-localdev/internal/product/checks"
 	"github.com/maryzam/ai-crew-localdev/internal/product/evidence"
+	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 	"github.com/maryzam/ai-crew-localdev/internal/product/phoenix"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 	"github.com/maryzam/ai-crew-localdev/internal/product/wirecapture"
@@ -35,6 +36,7 @@ type RunSpec struct {
 	Task        string            `json:"task"`
 	Project     string            `json:"project"`
 	Repository  string            `json:"repository,omitempty"`
+	GitHubUser  string            `json:"github_user,omitempty"`
 	Branch      string            `json:"branch,omitempty"`
 	ImageDigest string            `json:"image_digest,omitempty"`
 	AWSRole     string            `json:"aws_role,omitempty"`
@@ -78,6 +80,11 @@ func (d *Daemon) socketDir(spec RunSpec) (string, error) {
 	dir := filepath.Join(d.runtimeDir, "runs", spec.Run)
 	if socket := filepath.Join(dir, RunSocketName); len(socket) > maxSocketPath {
 		return "", fmt.Errorf("run socket path %s exceeds %d bytes; set a shorter XDG_RUNTIME_DIR", socket, maxSocketPath)
+	}
+	if spec.GitHubUser != "" {
+		if err := errors.Join(github.ValidateUser(spec.GitHubUser), github.ValidateRepository(spec.Repository)); err != nil {
+			return "", err
+		}
 	}
 	return dir, errors.Join(spec.telemetryContext().Validate(), spec.Checks.Validate())
 }

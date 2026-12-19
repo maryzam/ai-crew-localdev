@@ -87,6 +87,9 @@ func (s Shim) gh(ctx context.Context, args []string) int {
 	if action, hosted := hostPullAction(args); hosted {
 		return s.hostPull(ctx, action, args[2:])
 	}
+	if os.Getenv("AI_CREW_GITHUB_BROKERED") == "1" {
+		return s.ghRead(ctx, args)
+	}
 	token, err := s.githubToken(ctx)
 	if err != nil {
 		_, _ = fmt.Fprintf(s.Err, "ai: gh did not run: %v\n", err)

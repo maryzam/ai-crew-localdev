@@ -37,7 +37,7 @@ type pullRecord struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
-type pullWrite func(context.Context, *github.App, github.Token) (int, string, error)
+type pullWrite func(context.Context, *github.API, github.Token) (int, string, error)
 
 func text(value *string) string {
 	if value == nil {
@@ -64,15 +64,12 @@ func (g *githubAccess) servePull(action string) http.HandlerFunc {
 		acting, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestBudget)
 		defer cancel()
 		record := pullRecord{Action: action, Number: asked.Number, Bytes: len(text(asked.Body))}
-		var app *github.App
+		api := github.NewAPI(g.daemon.githubAPI)
 		var write pullWrite
 		err = gateway.FitsPull(asked.Head, text(asked.Base), text(asked.Title), text(asked.Body))
 		if err == nil {
 			record.Head, record.Base, record.Title = asked.Head, text(asked.Base), text(asked.Title)
-			app, err = g.daemon.githubApp()
-		}
-		if err == nil {
-			write, err = g.planPull(acting, app, read, action, asked, &record)
+			write, err = g.planPull(acting, api, read, action, asked, &record)
 		}
 		var refusal gateway.Refusal
 		if errors.As(err, &refusal) {
@@ -86,7 +83,7 @@ func (g *githubAccess) servePull(action string) http.HandlerFunc {
 		}
 		authorized := false
 		if err == nil {
-			authorized, err = g.writePull(acting, app, write, &record)
+			authorized, err = g.writePull(acting, api, read, write, &record)
 		}
 		if err != nil {
 			record.Reason = err.Error()
@@ -97,7 +94,7 @@ func (g *githubAccess) servePull(action string) http.HandlerFunc {
 	}
 }
 
-func (g *githubAccess) planPull(ctx context.Context, app *github.App, read github.Token, action string, asked pullRequest, record *pullRecord) (pullWrite, error) {
+func (g *githubAccess) planPull(ctx context.Context, app *github.API, read github.Token, action string, asked pullRequest, record *pullRecord) (pullWrite, error) {
 	target, found, err := g.findPull(ctx, app, read, asked)
 	if err != nil {
 		return nil, err
@@ -120,7 +117,7 @@ func (g *githubAccess) planPull(ctx context.Context, app *github.App, read githu
 		return nil, gateway.Refusal{Reason: "a comment needs a body"}
 	case action == pullComment:
 		record.Outcome = "commented on"
-		return func(ctx context.Context, app *github.App, write github.Token) (int, string, error) {
+		return func(ctx context.Context, app *github.API, write github.Token) (int, string, error) {
 			url, err := app.CommentOnPull(ctx, write, target.Number, *asked.Body)
 			return target.Number, url, err
 		}, nil
@@ -129,7 +126,7 @@ func (g *githubAccess) planPull(ctx context.Context, app *github.App, read githu
 			return nil, err
 		}
 		record.Outcome = "updated draft"
-		return func(ctx context.Context, app *github.App, write github.Token) (int, string, error) {
+		return func(ctx context.Context, app *github.API, write github.Token) (int, string, error) {
 			updated, err := app.UpdatePull(ctx, write, target.Number, github.PullChange{Title: asked.Title, Body: asked.Body, Base: asked.Base})
 			return target.Number, updated.URL, err
 		}, nil
@@ -137,13 +134,13 @@ func (g *githubAccess) planPull(ctx context.Context, app *github.App, read githu
 		return nil, gateway.Refusal{Reason: "a new pull request needs a title"}
 	}
 	record.Outcome = "created draft"
-	return func(ctx context.Context, app *github.App, write github.Token) (int, string, error) {
+	return func(ctx context.Context, app *github.API, write github.Token) (int, string, error) {
 		created, err := app.CreateDraftPull(ctx, write, asked.Head, base, *asked.Title, text(asked.Body))
 		return created.Number, created.URL, err
 	}, nil
 }
 
-func (g *githubAccess) pullBase(ctx context.Context, app *github.App, read github.Token, asked string) (string, error) {
+func (g *githubAccess) pullBase(ctx context.Context, app *github.API, read github.Token, asked string) (string, error) {
 	if asked != "" && gateway.OwnsBranch(g.spec.Branch, asked) == nil {
 		return asked, nil
 	}
@@ -157,7 +154,7 @@ func (g *githubAccess) pullBase(ctx context.Context, app *github.App, read githu
 	return trunk, nil
 }
 
-func (g *githubAccess) findPull(ctx context.Context, app *github.App, read github.Token, asked pullRequest) (github.Pull, bool, error) {
+func (g *githubAccess) findPull(ctx context.Context, app *github.API, read github.Token, asked pullRequest) (github.Pull, bool, error) {
 	if asked.Number > 0 {
 		target, err := app.Pull(ctx, read, asked.Number)
 		if err != nil {
@@ -175,16 +172,23 @@ func (g *githubAccess) findPull(ctx context.Context, app *github.App, read githu
 	return target, true, gateway.OwnsPull(g.spec.Repository, g.spec.Branch, target)
 }
 
-func (g *githubAccess) writePull(ctx context.Context, app *github.App, write pullWrite, record *pullRecord) (authorized bool, err error) {
+func (g *githubAccess) writePull(ctx context.Context, api *github.API, read github.Token, write pullWrite, record *pullRecord) (authorized bool, err error) {
 	if err := g.daemon.audit.charged(g.spec.Run, "github.pull_authorized", record); err != nil {
 		return false, err
 	}
-	token, err := app.PullToken(ctx, g.spec.Repository)
-	if err != nil {
-		return true, err
+	token := read
+	if read.User == "" {
+		app, err := g.daemon.githubApp()
+		if err != nil {
+			return true, err
+		}
+		token, err = app.PullToken(ctx, g.spec.Repository)
+		if err != nil {
+			return true, err
+		}
 	}
 	defer g.revoke(token)
-	if record.Number, record.URL, err = write(ctx, app, token); err != nil {
+	if record.Number, record.URL, err = write(ctx, api, token); err != nil {
 		return true, err
 	}
 	return true, g.daemon.audit.run(g.spec.Run, "github.pull_written", record)

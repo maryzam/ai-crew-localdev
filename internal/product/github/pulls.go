@@ -51,7 +51,7 @@ func (a *App) PullToken(ctx context.Context, repository string) (Token, error) {
 	return a.token(ctx, found.ID, repository, map[string]string{"metadata": "read", "pull_requests": "write"})
 }
 
-func (a *App) DefaultBranch(ctx context.Context, token Token) (string, error) {
+func (a *API) DefaultBranch(ctx context.Context, token Token) (string, error) {
 	var repository struct {
 		DefaultBranch string `json:"default_branch"`
 	}
@@ -61,7 +61,7 @@ func (a *App) DefaultBranch(ctx context.Context, token Token) (string, error) {
 	return repository.DefaultBranch, nil
 }
 
-func (a *App) OpenPull(ctx context.Context, token Token, branch string) (Pull, bool, error) {
+func (a *API) OpenPull(ctx context.Context, token Token, branch string) (Pull, bool, error) {
 	owner, _, _ := strings.Cut(token.Repository, "/")
 	query := url.Values{"state": {"open"}, "head": {owner + ":" + branch}}
 	var found []wirePull
@@ -76,7 +76,7 @@ func (a *App) OpenPull(ctx context.Context, token Token, branch string) (Pull, b
 	return Pull{}, false, nil
 }
 
-func (a *App) Pull(ctx context.Context, token Token, number int) (Pull, error) {
+func (a *API) Pull(ctx context.Context, token Token, number int) (Pull, error) {
 	var found wirePull
 	if err := a.send(ctx, token.Value, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", token.Repository, number), nil, http.StatusOK, &found); err != nil {
 		return Pull{}, fmt.Errorf("look up pull request #%d: %w", number, err)
@@ -84,7 +84,7 @@ func (a *App) Pull(ctx context.Context, token Token, number int) (Pull, error) {
 	return found.pull(), nil
 }
 
-func (a *App) CreateDraftPull(ctx context.Context, token Token, head, base, title, body string) (Pull, error) {
+func (a *API) CreateDraftPull(ctx context.Context, token Token, head, base, title, body string) (Pull, error) {
 	request := map[string]any{"head": head, "base": base, "title": title, "body": body, "draft": true}
 	var created wirePull
 	if err := a.send(ctx, token.Value, http.MethodPost, "/repos/"+token.Repository+"/pulls", request, http.StatusCreated, &created); err != nil {
@@ -93,7 +93,7 @@ func (a *App) CreateDraftPull(ctx context.Context, token Token, head, base, titl
 	return created.pull(), nil
 }
 
-func (a *App) UpdatePull(ctx context.Context, token Token, number int, change PullChange) (Pull, error) {
+func (a *API) UpdatePull(ctx context.Context, token Token, number int, change PullChange) (Pull, error) {
 	var updated wirePull
 	if err := a.send(ctx, token.Value, http.MethodPatch, fmt.Sprintf("/repos/%s/pulls/%d", token.Repository, number), change, http.StatusOK, &updated); err != nil {
 		return Pull{}, fmt.Errorf("update pull request #%d: %w", number, err)
@@ -101,7 +101,7 @@ func (a *App) UpdatePull(ctx context.Context, token Token, number int, change Pu
 	return updated.pull(), nil
 }
 
-func (a *App) CommentOnPull(ctx context.Context, token Token, number int, body string) (string, error) {
+func (a *API) CommentOnPull(ctx context.Context, token Token, number int, body string) (string, error) {
 	var created struct {
 		HTMLURL string `json:"html_url"`
 	}

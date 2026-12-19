@@ -21,16 +21,20 @@ import (
 var baseContainerfile []byte
 
 const (
-	CodexPlaceholderEnv = "AI_CREW_CODEX_PLACEHOLDER"
-	modelBase           = telemetry.ContainerEndpoint + "/model/"
-	baseImage           = "localhost/ai-crew-task-base"
-	shimPath            = "/usr/local/bin/ai"
-	ghWrapperPath       = "/usr/local/bin/gh"
-	gitConfigPath       = "/etc/gitconfig"
-	awsConfigPath       = "/etc/ai-crew/aws-config"
-	gitConfig           = "[credential \"https://github.com\"]\n\thelper = " + shimPath + " shim git-credential\n" +
+	CodexPlaceholderEnv    = "AI_CREW_CODEX_PLACEHOLDER"
+	modelBase              = telemetry.ContainerEndpoint + "/model/"
+	baseImage              = "localhost/ai-crew-task-base"
+	shimPath               = "/usr/local/bin/ai"
+	ghWrapperPath          = "/usr/local/bin/gh"
+	gitConfigPath          = "/etc/gitconfig"
+	gitHostLoginConfigPath = "/etc/ai-crew/gitconfig-host-login"
+	awsConfigPath          = "/etc/ai-crew/aws-config"
+	gitConfig              = "[credential \"https://github.com\"]\n\thelper = " + shimPath + " shim git-credential\n" +
 		"[url \"https://github.com/\"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n" +
-		"[url \"" + shim.RemoteScheme + "://github.com/\"]\n\tpushInsteadOf = https://github.com/\n\tpushInsteadOf = git@github.com:\n\tpushInsteadOf = ssh://git@github.com/\n"
+		gitPushConfig
+	gitHostLoginConfig = "[url \"" + telemetry.ContainerEndpoint + "/github/fetch/\"]\n\tinsteadOf = https://github.com/\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n" +
+		gitPushConfig
+	gitPushConfig    = "[url \"" + shim.RemoteScheme + "://github.com/\"]\n\tpushInsteadOf = https://github.com/\n\tpushInsteadOf = git@github.com:\n\tpushInsteadOf = ssh://git@github.com/\n"
 	remoteHelperPath = "/usr/local/bin/git-remote-" + shim.RemoteScheme
 )
 
@@ -88,6 +92,7 @@ func managedFiles() (map[string]telemetry.ImageFile, error) {
 	files[ghWrapperPath] = telemetry.ImageFile{Content: []byte("#!/bin/sh\nexec " + shimPath + " shim gh \"$@\"\n"), Mode: 0o755}
 	files[remoteHelperPath] = telemetry.ImageFile{Content: []byte("#!/bin/sh\nexec " + shimPath + " shim git-remote \"$@\"\n"), Mode: 0o755}
 	files[gitConfigPath] = telemetry.ImageFile{Content: []byte(gitConfig), Mode: 0o644}
+	files[gitHostLoginConfigPath] = telemetry.ImageFile{Content: []byte(gitHostLoginConfig), Mode: 0o644}
 	files[awsConfigPath] = telemetry.ImageFile{Content: []byte("[default]\ncredential_process = " + shimPath + " shim aws-credentials\n"), Mode: 0o644}
 	return files, nil
 }
