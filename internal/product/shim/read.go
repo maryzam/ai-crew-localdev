@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +14,14 @@ import (
 
 func (s Shim) ghRead(ctx context.Context, args []string) int {
 	var filter string
-	if !slices.Equal(args, []string{"api", "user", "--jq", ".login"}) {
+	if len(args) > 0 && args[0] == "api" {
+		if len(args) >= 3 && slices.Equal(args[:3], []string{"api", "--hostname", "github.com"}) {
+			args = slices.Delete(slices.Clone(args), 1, 3)
+		}
+		if !slices.Equal(args, []string{"api", "user"}) && !slices.Equal(args, []string{"api", "user", "--jq", ".login"}) {
+			return s.fail(errors.New("host GitHub login supports only github.com's gh api user with optional --jq .login"))
+		}
+	} else {
 		if i := slices.Index(args, "--jq"); i >= 0 && i+1 < len(args) {
 			filter = args[i+1]
 			args = slices.Delete(slices.Clone(args), i, i+2)

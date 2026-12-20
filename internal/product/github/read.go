@@ -75,7 +75,7 @@ func ValidateRead(args []string) error {
 func ReadWithCLI(ctx context.Context, config string, token Token, args []string) (ReadResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestBudget)
 	defer cancel()
-	command := exec.CommandContext(ctx, "gh", append(slices.Clone(args), "--repo", "github.com/"+token.Repository)...)
+	command := exec.CommandContext(ctx, "gh", scopedReadArgs(args, token.Repository)...)
 	command.Dir = "/"
 	command.Env = []string{"PATH=/usr/bin:/bin", "GH_TOKEN=" + token.Value, "GH_CONFIG_DIR=" + config,
 		"GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1"}
@@ -104,4 +104,12 @@ func ReadWithCLI(ctx context.Context, config string, token Token, args []string)
 		return ReadResult{Output: string(output), Code: exit.ExitCode()}, nil
 	}
 	return ReadResult{Output: string(output)}, nil
+}
+
+func scopedReadArgs(args []string, repository string) []string {
+	repository = "github.com/" + repository
+	if args[0] == "repo" {
+		return slices.Insert(slices.Clone(args), 2, repository)
+	}
+	return append(slices.Clone(args), "--repo", repository)
 }

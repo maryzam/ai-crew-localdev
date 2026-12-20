@@ -24,7 +24,7 @@ make install
 
 **Model logins.** Run `ai login claude`, `ai login codex`, or both, from an interactive terminal.
 
-**GitHub, if agents should read or publish.** Use an existing host `gh` login or a GitHub App. For a host login, sign in with `gh auth login --hostname github.com` on the host and select the account with `ai init --repository owner/name --github-user your-login`. The broker verifies the saved account and uses it for this repository. It refuses pushes that introduce workflow changes. The host account may have wider GitHub privileges than an App, so the broker enforces the operation and repository limits.
+**GitHub, if agents should read or publish.** Use an existing host `gh` login or a GitHub App. For a host login, sign in with `gh auth login --hostname github.com` on the host and select the account with `ai init --repository owner/name --github-user your-login`. The broker verifies the saved account and uses it for this repository. It refuses newly authored workflow changes and permits merges that inherit all workflow files from one parent. GitHub attributes activity to the selected account and applies that account's repository permissions and ruleset exemptions. The broker enforces its own operation and repository limits.
 
 For App mode, create a GitHub App you own, install it on the repositories agents will work on, and download its private key. Grant it repository permissions *Contents: read and write*, *Pull requests: read and write*, and *Metadata: read*. Do not grant *Workflows*: without it GitHub rejects any agent push that changes workflow files. Then tell the broker about the App in `${XDG_CONFIG_HOME:-~/.config}/ai-crew/github-app.json`, readable only by you:
 
@@ -81,7 +81,7 @@ One task container runs per checkout. `ai up` with the same task label attaches 
 
 Inside the container, agents publish with ordinary commands: `git push origin HEAD:ai/<task>/<name>`, then `gh pr create`, `gh pr edit`, and `gh pr comment`. Published history is append-only: a rewritten branch, a push outside the prefix, or a pull request aimed at anything but the default branch or the run's own branches is refused with the supported alternative. In App mode, other `gh` commands run with the read-only token.
 
-In host-login mode, Git fetches for the configured repository are brokered, as are `gh pr view`, `gh pr list`, `gh pr diff`, `gh pr checks`, `gh run list`, `gh run view`, `gh repo view`, and `gh api user`. JSON filters run inside the task container. Use `ai init --github-user=""` to restore App mode. Replace a running task container after changing its GitHub profile.
+In host-login mode, Git fetches for the configured repository are brokered. Git fetches for other GitHub repositories use HTTPS directly and have no access to the host login. The broker also supports `gh pr view`, `gh pr list`, `gh pr diff`, `gh pr checks`, `gh run list`, `gh run view`, `gh repo view`, and `gh api user`. JSON filters run inside the task container. Use `ai init --github-user=""` to restore App mode. Replace a running task container after changing its GitHub profile.
 
 If a subscription usage limit stops a command started as `ai up -- <agent command>`, `ai up` waits for a readable provider reset time and resumes the same session, at most five times and never for a reset more than eight days away. An unreadable reset is recorded without automatic continuation. For Codex automatic continuation, put the prompt last, after all options. Interrupt `ai up` to cancel the wait. Claude Code waits by itself inside a running session.
 

@@ -175,10 +175,8 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 		}
 	}
 	if push.ProtectWorkflows {
-		changed, err := inspect.run(ctx, quarantine, "log", "--full-history", "-m", "--format=%H", "-1",
-			decision.New, "--not", "--glob=refs/remotes/origin/*", "--", ":(icase).github/workflows")
-		if err != nil || changed != "" {
-			return decision, refuse("host GitHub login cannot publish commits that change GitHub workflows")
+		if err := inspect.protectWorkflows(ctx, quarantine, decision.New); err != nil {
+			return decision, err
 		}
 	}
 	writeToken, err := push.Authorize(decision)

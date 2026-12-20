@@ -28,6 +28,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/podman"
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
+	"github.com/maryzam/ai-crew-localdev/internal/product/shim"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 )
 
@@ -299,7 +300,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		"--volume", registration.SocketDir + ":/run/ai-crew:ro,Z",
 		"--env", "AI_CREW_RUN=" + spec.Run, "--workdir", workspace}
 	if spec.GitHubUser != "" {
-		args = append(args, "--env", "AI_CREW_GITHUB_BROKERED=1", "--env", "GIT_CONFIG_SYSTEM="+gitHostLoginConfigPath)
+		args = append(args, "--env", shim.GitHubRepositoryEnv+"="+spec.Repository, "--env", "GIT_CONFIG_SYSTEM="+gitHostLoginConfigPath)
 	}
 	placeholderEnv := map[string]string{"claude": "CLAUDE_CODE_OAUTH_TOKEN", "codex": CodexPlaceholderEnv}
 	for agent := range supported {

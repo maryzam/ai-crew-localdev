@@ -10,7 +10,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/github"
 )
 
-func (g *Gateway) FetchPack(ctx context.Context, repository, token string, protocolV2 bool, input io.Reader, budget time.Duration) (*http.Response, error) {
+func (g *Gateway) FetchPack(ctx context.Context, repository, token, protocol string, input io.Reader, budget time.Duration) (*http.Response, error) {
 	if err := github.ValidateRepository(repository); err != nil {
 		return nil, err
 	}
@@ -28,8 +28,8 @@ func (g *Gateway) FetchPack(ctx context.Context, repository, token string, proto
 	if input != nil {
 		request.Header.Set("Content-Type", "application/x-git-upload-pack-request")
 	}
-	if protocolV2 {
-		request.Header.Set("Git-Protocol", "version=2")
+	if protocol == "version=1" || protocol == "version=2" {
+		request.Header.Set("Git-Protocol", protocol)
 	}
 	client := http.Client{Timeout: budget, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	result, err := client.Do(request)

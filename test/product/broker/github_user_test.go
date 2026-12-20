@@ -1,6 +1,7 @@
 package broker_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -12,7 +13,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/maryzam/ai-crew-localdev/internal/product/broker"
+	"github.com/maryzam/ai-crew-localdev/internal/product/shim"
 )
 
 func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
@@ -30,6 +35,11 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	main := p.commit("base")
 	git(t, checkout, "push", "--quiet", remote, "main")
 	git(t, checkout, "update-ref", "refs/remotes/origin/main", main)
+	tree := git(t, checkout, "rev-parse", "HEAD^{tree}")
+	for i := range 32 {
+		tip := git(t, remote, "commit-tree", tree, "-p", main, "-m", fmt.Sprintf("fixture branch %d", i))
+		git(t, remote, "update-ref", fmt.Sprintf("refs/heads/fixture-%02d", i), tip)
+	}
 	execPath := git(t, checkout, "--exec-path")
 	backend := &cgi.Handler{Path: filepath.Join(execPath, "git-http-backend"), Env: []string{"GIT_PROJECT_ROOT=" + base, "GIT_HTTP_EXPORT_ALL=1"}}
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -67,6 +77,7 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	gh := "#!/bin/sh\ncase \"$*\" in\n" +
 		"'auth token --hostname github.com --user owner-login') [ -z \"$GH_TOKEN\" ] && printf '%s\\n' '" + token + "' ;;\n" +
 		"'pr view 3 --json state --repo github.com/org/repo') [ \"$GH_TOKEN\" = '" + token + "' ] && echo '{\"state\":\"OPEN\"}' ;;\n" +
+		"'repo view github.com/org/repo --json name') [ \"$GH_TOKEN\" = '" + token + "' ] && echo '{\"name\":\"repo\"}' ;;\n" +
 		"*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(base, "gh"), []byte(gh), 0o700); err != nil {
 		t.Fatal(err)
@@ -92,6 +103,12 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.client = runClient(registration)
+	t.Setenv(shim.GitHubRepositoryEnv, run.Repository)
+	var reply, complaint bytes.Buffer
+	clientShim := shim.Shim{Socket: filepath.Join(registration.SocketDir, broker.RunSocketName), Out: &reply, Err: &complaint}
+	if code := clientShim.Run(context.Background(), []string{"gh", "api", "--hostname", "github.com", "user", "--jq", ".login"}); code != 0 || reply.String() != "owner-login\n" {
+		t.Fatalf("the publication identity check failed: %d %q %q", code, reply.String(), complaint.String())
+	}
 	for _, refused := range []struct{ path, body string }{
 		{"/github/token", ""},
 		{"/github/read", `["pr","merge","3"]`},
@@ -109,14 +126,29 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	if status != 200 || !strings.Contains(body, "OPEN") || strings.Contains(body, token) {
 		t.Fatalf("scoped read failed: %d %s", status, body)
 	}
+	status, body = post(t, p.client, "/github/read", "", "application/json", `["repo","view","--json","name"]`)
+	if status != 200 || !strings.Contains(body, `"code":0`) || !strings.Contains(body, "repo") {
+		t.Fatalf("repository view failed: %d %s", status, body)
+	}
+	var compressed atomic.Bool
 	bridge := httptest.NewServer(&httputil.ReverseProxy{
-		Director:  func(r *http.Request) { r.URL.Scheme, r.URL.Host = "http", "run" },
+		Director: func(r *http.Request) {
+			r.URL.Scheme, r.URL.Host = "http", "run"
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				compressed.Store(true)
+			}
+		},
 		Transport: p.client.Transport,
 	})
 	t.Cleanup(bridge.Close)
-	git(t, checkout, "fetch", "--quiet", bridge.URL+"/github/fetch/org/repo.git", "main")
-	if fetched := git(t, checkout, "rev-parse", "FETCH_HEAD"); fetched != main {
+	fresh := t.TempDir()
+	git(t, fresh, "init", "--quiet")
+	git(t, fresh, "-c", "protocol.version=2", "fetch", "--quiet", bridge.URL+"/github/fetch/org/repo.git", "refs/heads/*:refs/remotes/origin/*")
+	if fetched := git(t, fresh, "rev-parse", "refs/remotes/origin/main"); fetched != main {
 		t.Fatalf("broker served %s, want %s", fetched, main)
+	}
+	if !compressed.Load() {
+		t.Fatal("Git did not exercise gzip upload-pack negotiation")
 	}
 	git(t, checkout, "switch", "--quiet", "--create", "local-work")
 	commit := p.commit("ordinary change")
@@ -142,6 +174,23 @@ func TestHostGitHubUserCredentialStaysInTheBroker(t *testing.T) {
 	status, body = p.push("ai/check/work", p.bundle("local-work", "^"+commit))
 	if status != 403 || !strings.Contains(body, "workflows") || p.published("ai/check/work") != commit {
 		t.Fatalf("a reverted workflow edit was accepted: %d %s", status, body)
+	}
+	git(t, checkout, "switch", "--quiet", "main")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("name: from main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, checkout, "add", ".github/workflows/new.yml")
+	git(t, checkout, "commit", "--quiet", "-m", "Owner updates workflow")
+	git(t, checkout, "push", "--quiet", remote, "main")
+	git(t, checkout, "switch", "--quiet", "--create", "sync-main", commit)
+	git(t, checkout, "merge", "--no-edit", "main")
+	merge := git(t, checkout, "rev-parse", "HEAD")
+	status, body = p.push("ai/check/work", p.bundle("sync-main", "^"+commit, "^main"))
+	if status != 200 || p.published("ai/check/work") != merge {
+		t.Fatalf("a merge inheriting the published workflow was refused: %d %s", status, body)
 	}
 	audit, err := os.ReadFile(filepath.Join(p.host.evidence, "runs", "run-a", "audit.jsonl"))
 	if err != nil || strings.Contains(string(audit), token) || !strings.Contains(string(audit), fmt.Sprintf(`"user":%q`, run.GitHubUser)) {

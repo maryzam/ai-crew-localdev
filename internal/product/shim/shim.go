@@ -48,6 +48,8 @@ func (s Shim) Run(ctx context.Context, args []string) int {
 		return s.gh(ctx, args[1:])
 	case "git-remote":
 		return s.gitRemote(ctx, args[1:])
+	case "git-fetch":
+		return s.gitFetch(ctx, args[1:])
 	case "aws-credentials":
 		return s.awsCredentials(ctx)
 	case "hook":
@@ -87,7 +89,7 @@ func (s Shim) gh(ctx context.Context, args []string) int {
 	if action, hosted := hostPullAction(args); hosted {
 		return s.hostPull(ctx, action, args[2:])
 	}
-	if os.Getenv("AI_CREW_GITHUB_BROKERED") == "1" {
+	if os.Getenv(GitHubRepositoryEnv) != "" {
 		return s.ghRead(ctx, args)
 	}
 	token, err := s.githubToken(ctx)
