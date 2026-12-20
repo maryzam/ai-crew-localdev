@@ -64,11 +64,15 @@ func newLoginCommand(registry agents.Registry, service loginService, out io.Writ
 
 func newInitCommand(out io.Writer) *cobra.Command {
 	var options project.InitOptions
+	var githubUser string
 	command := &cobra.Command{
 		Use:   "init",
 		Short: "Create or update the AI Crew profile for this checkout",
 		Args:  cobra.NoArgs,
-		RunE: func(*cobra.Command, []string) error {
+		RunE: func(command *cobra.Command, _ []string) error {
+			if command.Flags().Changed("github-user") {
+				options.GitHubUser = &githubUser
+			}
 			checkout, err := project.Init(".", options)
 			if err == nil {
 				_, err = fmt.Fprintf(out, "project %s profile saved for %s\n", checkout.Profile.Project, checkout.Root)
@@ -79,7 +83,9 @@ func newInitCommand(out io.Writer) *cobra.Command {
 			if err == nil && options.ApproveChecks {
 				err = printChecks(out, checkout.Profile)
 			}
-			if err == nil && checkout.Profile.Repository != "" {
+			if err == nil && checkout.Profile.GitHubUser != "" {
+				_, err = fmt.Fprintf(out, "broker uses host GitHub account %s for %s\n", checkout.Profile.GitHubUser, checkout.Profile.Repository)
+			} else if err == nil && checkout.Profile.Repository != "" {
 				_, err = fmt.Fprintf(out, "task containers get read-only GitHub access to %s\n", checkout.Profile.Repository)
 			}
 			if err == nil && len(checkout.Profile.Caches) > 0 {
@@ -94,6 +100,7 @@ func newInitCommand(out io.Writer) *cobra.Command {
 	command.Flags().BoolVar(&options.ApproveContainerfile, "containerfile", false, "create or approve .ai-crew/Containerfile, layered on the task image")
 	command.Flags().BoolVar(&options.ApproveChecks, "checks", false, "approve .ai-crew/checks.json, pinning each check image to its local image ID")
 	command.Flags().StringVar(&options.Repository, "repository", "", "GitHub repository as owner/name that task containers may read")
+	command.Flags().StringVar(&githubUser, "github-user", "", "use this saved host gh login through the broker; pass an empty value to use the GitHub App")
 	command.Flags().StringVar(&options.AWSRole, "aws-role", "", "IAM role ARN that task containers may use through short read-only sessions")
 	command.Flags().StringVar(&options.AWSProfile, "aws-profile", "", "host AWS CLI profile the broker uses to assume the role")
 	command.Flags().StringVar(&options.AWSRegion, "aws-region", "", "AWS region set in task containers")

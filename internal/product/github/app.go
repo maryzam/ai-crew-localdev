@@ -43,14 +43,23 @@ var (
 )
 
 type App struct {
-	id   string
-	key  *rsa.PrivateKey
+	id  string
+	key *rsa.PrivateKey
+	*API
+}
+
+type API struct {
 	api  *url.URL
 	http *http.Client
 }
 
+func NewAPI(api *url.URL) *API {
+	return &API{api: api, http: &http.Client{Timeout: requestBudget, CheckRedirect: refuseRedirect}}
+}
+
 type Token struct {
 	Value       string            `json:"-"`
+	User        string            `json:"user,omitempty"`
 	Repository  string            `json:"repository"`
 	Permissions map[string]string `json:"permissions"`
 	ExpiresAt   time.Time         `json:"expires_at"`
@@ -94,7 +103,7 @@ func Load(configDir string, api *url.URL) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("GitHub App private key %s: %w", config.PrivateKey, err)
 	}
-	return &App{id: config.AppID, key: key, api: api, http: &http.Client{Timeout: requestBudget, CheckRedirect: refuseRedirect}}, nil
+	return &App{id: config.AppID, key: key, API: NewAPI(api)}, nil
 }
 
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -204,7 +213,7 @@ func (a *App) call(ctx context.Context, method, path string, body any, want int,
 	return a.send(ctx, assertion, method, path, body, want, out)
 }
 
-func (a *App) send(ctx context.Context, bearer, method, path string, body any, want int, out any) error {
+func (a *API) send(ctx context.Context, bearer, method, path string, body any, want int, out any) error {
 	var payload io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)

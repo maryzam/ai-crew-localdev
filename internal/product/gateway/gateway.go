@@ -58,12 +58,13 @@ type Gateway struct {
 }
 
 type Push struct {
-	Repository string
-	Prefix     string
-	Branch     string
-	Bundle     io.Reader
-	ReadToken  string
-	Authorize  func(Decision) (string, error)
+	Repository       string
+	Prefix           string
+	Branch           string
+	Bundle           io.Reader
+	ReadToken        string
+	ProtectWorkflows bool
+	Authorize        func(Decision) (string, error)
 }
 
 type Decision struct {
@@ -171,6 +172,11 @@ func (g *Gateway) Push(ctx context.Context, push Push) (Decision, error) {
 		}
 		if !descends {
 			return decision, refuse("%s does not descend from the published branch %s; published history is append-only, so add a new or revert commit", decision.New, push.Branch)
+		}
+	}
+	if push.ProtectWorkflows {
+		if err := inspect.protectWorkflows(ctx, quarantine, decision.New); err != nil {
+			return decision, err
 		}
 	}
 	writeToken, err := push.Authorize(decision)

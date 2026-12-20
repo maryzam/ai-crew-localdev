@@ -40,6 +40,9 @@ type pushOutcome struct {
 
 func (g *githubAccess) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /github/token", g.serveToken)
+	mux.HandleFunc("GET /github/fetch/{owner}/{repository}/info/refs", g.serveFetch)
+	mux.HandleFunc("POST /github/fetch/{owner}/{repository}/git-upload-pack", g.serveFetch)
+	mux.HandleFunc("POST /github/read", g.serveRead)
 	mux.HandleFunc("GET /github/heads", g.serveHeads)
 	mux.HandleFunc("POST /github/push", g.servePush)
 	mux.HandleFunc("POST /github/pulls", g.servePull(pullCreate))
@@ -48,6 +51,14 @@ func (g *githubAccess) routes(mux *http.ServeMux) {
 }
 
 func (g *githubAccess) serveToken(w http.ResponseWriter, r *http.Request) {
+	if g.spec.GitHubUser != "" {
+		if err := g.daemon.audit.charged(g.spec.Run, "github.token_refused", map[string]string{"user": g.spec.GitHubUser}); err != nil {
+			http.Error(w, unrecorded(err).Error(), http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "host GitHub login stays in the broker", http.StatusForbidden)
+		return
+	}
 	token, status, err := g.obtain(r.Context(), "github.token_released")
 	if err != nil {
 		http.Error(w, "ai broker: "+err.Error(), status)
@@ -99,9 +110,14 @@ func (g *githubAccess) servePush(w http.ResponseWriter, r *http.Request) {
 	var write github.Token
 	decision, err := g.daemon.gateway.Push(publishing, gateway.Push{
 		Repository: g.spec.Repository, Prefix: g.spec.Branch, Branch: r.URL.Query().Get("branch"), Bundle: r.Body, ReadToken: read.Value,
+		ProtectWorkflows: read.User != "",
 		Authorize: func(decision gateway.Decision) (string, error) {
 			if err := g.daemon.audit.charged(g.spec.Run, "github.push_authorized", decision); err != nil {
 				return "", err
+			}
+			if read.User != "" {
+				write = read
+				return write.Value, nil
 			}
 			app, err := g.daemon.githubApp()
 			if err != nil {
@@ -143,6 +159,9 @@ func unrecorded(err error) error {
 }
 
 func (g *githubAccess) revoke(token github.Token) {
+	if token.User != "" {
+		return
+	}
 	app, err := g.daemon.githubApp()
 	if err == nil {
 		revoking, cancel := context.WithTimeout(context.Background(), requestBudget)
@@ -182,13 +201,22 @@ func (g *githubAccess) obtain(ctx context.Context, event string) (github.Token, 
 	if err := g.daemon.audit.charged(g.spec.Run, event, githubRelease{Token: token, Minted: minted}); err != nil {
 		return github.Token{}, http.StatusServiceUnavailable, unrecorded(err)
 	}
-	g.held = token
+	if token.User == "" {
+		g.held = token
+	}
 	return token, 0, nil
 }
 
 func (g *githubAccess) current(ctx context.Context) (github.Token, bool, int, error) {
 	if g.spec.Repository == "" {
 		return github.Token{}, false, http.StatusForbidden, errors.New("this run has no GitHub repository; run 'ai init --repository owner/name' on the host and start a new run")
+	}
+	if g.spec.GitHubUser != "" {
+		token, err := github.NewAPI(g.daemon.githubAPI).UserToken(ctx, g.spec.Repository, g.spec.GitHubUser)
+		if err != nil {
+			return github.Token{}, false, http.StatusForbidden, err
+		}
+		return token, false, 0, nil
 	}
 	if time.Until(g.held.ExpiresAt) > githubReuseMargin {
 		return g.held, false, 0, nil

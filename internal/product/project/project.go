@@ -57,6 +57,7 @@ var nameShape = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 type Profile struct {
 	Project             string     `json:"project"`
 	Repository          string     `json:"repository,omitempty"`
+	GitHubUser          string     `json:"github_user,omitempty"`
 	AWSRole             string     `json:"aws_role,omitempty"`
 	AWSProfile          string     `json:"aws_profile,omitempty"`
 	AWSRegion           string     `json:"aws_region,omitempty"`
@@ -77,6 +78,7 @@ type InitOptions struct {
 	ApproveContainerfile bool
 	ApproveChecks        bool
 	Repository           string
+	GitHubUser           *string
 	AWSRole              string
 	AWSProfile           string
 	AWSRegion            string
@@ -84,7 +86,7 @@ type InitOptions struct {
 }
 
 func (o InitOptions) changesProfile() bool {
-	return o.ApproveContainerfile || o.ApproveChecks || o.Repository != "" || o.AWSRole != "" || o.AWSProfile != "" || o.AWSRegion != "" || len(o.Caches) > 0
+	return o.ApproveContainerfile || o.ApproveChecks || o.Repository != "" || o.GitHubUser != nil || o.AWSRole != "" || o.AWSProfile != "" || o.AWSRegion != "" || len(o.Caches) > 0
 }
 
 func Init(dir string, options InitOptions) (Checkout, error) {
@@ -121,6 +123,9 @@ func Init(dir string, options InitOptions) (Checkout, error) {
 	}
 	if len(options.Caches) > 0 {
 		checkout.Profile.Caches = options.Caches
+	}
+	if options.GitHubUser != nil {
+		checkout.Profile.GitHubUser = *options.GitHubUser
 	}
 	if err := checkout.Profile.validate(); err != nil {
 		return Checkout{}, err
@@ -348,6 +353,11 @@ func (c Checkout) verifyChecks() error {
 }
 
 func (p Profile) validate() error {
+	if p.GitHubUser != "" {
+		if err := errors.Join(github.ValidateUser(p.GitHubUser), github.ValidateRepository(p.Repository)); err != nil {
+			return err
+		}
+	}
 	if !nameShape.MatchString(p.Project) {
 		return fmt.Errorf("project %q must be 1 to 40 lowercase letters, digits, or hyphens", p.Project)
 	}

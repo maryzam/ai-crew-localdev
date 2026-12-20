@@ -28,6 +28,7 @@ import (
 	"github.com/maryzam/ai-crew-localdev/internal/product/podman"
 	"github.com/maryzam/ai-crew-localdev/internal/product/project"
 	"github.com/maryzam/ai-crew-localdev/internal/product/securefile"
+	"github.com/maryzam/ai-crew-localdev/internal/product/shim"
 	"github.com/maryzam/ai-crew-localdev/internal/product/telemetry"
 )
 
@@ -123,6 +124,9 @@ func (s *Service) Up(ctx context.Context, options Options) error {
 	}
 	if attached && !reflect.DeepEqual(spec.Checks, checkout.Profile.Checks) {
 		return fmt.Errorf("run %s carries other checks than the ones approved now; stop %s so the next 'ai up' starts a run with them", spec.Run, name)
+	}
+	if attached && (spec.GitHubUser != checkout.Profile.GitHubUser || spec.Repository != checkout.Profile.Repository) {
+		return fmt.Errorf("run %s carries a different GitHub profile; stop %s so the next 'ai up' starts a run with it", spec.Run, name)
 	}
 	if attached {
 		if err := root.AppendRunEvent(spec.Run, "run.attached", map[string]any{"container": name, "command": options.Command}); err != nil {
@@ -274,7 +278,7 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 	if _, err := rand.Read(suffix); err != nil {
 		return broker.RunSpec{}, err
 	}
-	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Repository: checkout.Profile.Repository, AWSRole: checkout.Profile.AWSRole, AWSProfile: checkout.Profile.AWSProfile, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported, Checks: checkout.Profile.Checks}
+	spec := broker.RunSpec{Run: task + "-" + hex.EncodeToString(suffix), Task: task, Project: checkout.Profile.Project, Repository: checkout.Profile.Repository, GitHubUser: checkout.Profile.GitHubUser, AWSRole: checkout.Profile.AWSRole, AWSProfile: checkout.Profile.AWSProfile, Branch: project.BranchPrefix + task + "/", ImageDigest: image, EgressMode: EgressOpen, Agents: supported, Checks: checkout.Profile.Checks}
 	registration, err := client.Create(ctx, spec)
 	if err != nil {
 		return broker.RunSpec{}, err
@@ -295,6 +299,9 @@ func (s *Service) start(ctx context.Context, client *broker.Client, root *eviden
 		"--volume", checkout.Root + ":" + workspace + ":Z",
 		"--volume", registration.SocketDir + ":/run/ai-crew:ro,Z",
 		"--env", "AI_CREW_RUN=" + spec.Run, "--workdir", workspace}
+	if spec.GitHubUser != "" {
+		args = append(args, "--env", shim.GitHubRepositoryEnv+"="+spec.Repository, "--env", "GIT_CONFIG_SYSTEM="+gitHostLoginConfigPath)
+	}
 	placeholderEnv := map[string]string{"claude": "CLAUDE_CODE_OAUTH_TOKEN", "codex": CodexPlaceholderEnv}
 	for agent := range supported {
 		args = append(args, "--volume", namespace+"-home-"+agent+":"+containerHome+agent, "--env", placeholderEnv[agent]+"="+broker.Placeholder(agent))
